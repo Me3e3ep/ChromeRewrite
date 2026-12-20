@@ -1,1 +1,3 @@
-//! Module implementation is owned by its assigned contributor.
+//! Public boundary for the benchmarks module.
+
+pub use contracts::services::{Measurement, MetricsSink};

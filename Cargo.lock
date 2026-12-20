@@ -20,15 +20,7 @@ dependencies = [
 name = "browser"
 version = "0.1.0"
 dependencies = [
- "benchmarks",
- "blocking",
  "contracts",
- "engine",
- "identity",
- "library",
- "memory",
- "recovery",
- "shell",
  "tabs",
 ]
 

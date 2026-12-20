@@ -1,1 +1,3 @@
-//! Module implementation is owned by its assigned contributor.
+//! Public boundary for the shell module.
+
+pub use contracts::{Command, WindowSnapshot};
