@@ -442,3 +442,40 @@ impl Tabs {
         vec![Effect::Page(PageRequest::Release(key, rev))]
     }
 }
+
+impl Tabs {
+    /// Restore into new windows, preserving existing work. Old IDs belong to
+    /// the saved session. Only the selected page gets a live renderer.
+    pub fn append_session(&mut self, snapshots: Vec<WindowSnapshot>) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        for mut window in snapshots {
+            if window.tabs.is_empty() {
+                continue;
+            }
+            let selected = window
+                .tabs
+                .iter()
+                .position(|t| Some(t.id) == window.selected)
+                .unwrap_or(0);
+            window.id = WindowId(self.id());
+            let mut groups = HashMap::new();
+            for group in &mut window.groups {
+                let fresh = GroupId(self.id());
+                groups.insert(group.id, fresh);
+                group.id = fresh;
+            }
+            for tab in &mut window.tabs {
+                tab.id = TabId(self.id());
+                tab.group = tab.group.and_then(|g| groups.get(&g).copied());
+                tab.state = PageState::Unloaded;
+                tab.revision = Revision(0);
+                tab.load = LoadId(self.id());
+            }
+            window.selected = Some(window.tabs[selected].id);
+            self.open_saved(&mut window.tabs[selected], &mut effects);
+            self.windows.insert(window.id, window);
+        }
+        self.finish(&mut effects);
+        effects
+    }
+}

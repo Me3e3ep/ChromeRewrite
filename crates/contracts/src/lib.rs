@@ -9,7 +9,7 @@ macro_rules! id {
 }
 id!(WindowId, TabId, GroupId, LoadId, Revision);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PageKey {
     pub tab: TabId,
     pub load: LoadId,

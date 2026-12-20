@@ -3,11 +3,26 @@
 #import <PDFKit/PDFKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
-typedef void (*PageReport)(uint64_t, uint64_t, const char *, const char *, bool);
+typedef void (*PageReport)(uint64_t, uint64_t, const char *, const char *, bool, bool);
 static PageReport report;
 static ShellCommandSink sendCommand;
 static bool smoke;
 static int result;
+static WKContentRuleList *activeRules;
+static NSArray *bookmarkTree;
+static NSArray *recentPages;
+static NSMenu *historyMenu;
+
+void user_notice(const char *message) {
+    NSString *text = @(message);
+    if (smoke) { fprintf(stderr,"%s\n",message); return; }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = text;
+        [alert runModal];
+    });
+}
+
 
 @interface BrowserPage : NSObject <WKNavigationDelegate>
 @property uint64_t tab, load;
@@ -38,11 +53,14 @@ static void checkSmoke(BrowserPage *page, NSString *title);
     }
 }
 - (void)publish:(NSString *)title failed:(BOOL)failed {
+    [self publish:title failed:failed visit:NO];
+}
+- (void)publish:(NSString *)title failed:(BOOL)failed visit:(BOOL)visit {
     NSString *address = self.address;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (pages[@(self.load)] != self) return;
-        report(self.tab, self.load, address.UTF8String, title.UTF8String, failed);
-        if (smoke) checkSmoke(self, title);
+        report(self.tab, self.load, address.UTF8String, title.UTF8String, failed, visit);
+        if (smoke && visit) checkSmoke(self, title);
     });
 }
 - (void)webView:(WKWebView *)web didCommitNavigation:(WKNavigation *)navigation {
@@ -51,7 +69,7 @@ static void checkSmoke(BrowserPage *page, NSString *title);
 }
 - (void)webView:(WKWebView *)web didFinishNavigation:(WKNavigation *)navigation {
     self.address = web.URL.absoluteString ?: self.address;
-    [self publish:web.title.length ? web.title : (web.URL.host ?: @"New Tab") failed:NO];
+    [self publish:web.title.length ? web.title : (web.URL.host ?: @"New Tab") failed:NO visit:YES];
 }
 - (void)webView:(WKWebView *)web didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     if (error.code != NSURLErrorCancelled) [self fail:error.localizedDescription];
@@ -113,7 +131,7 @@ void page_open(uint64_t tab, uint64_t load, const char *raw) {
         pdf.autoScales = YES;
         page.view = pdf;
         page.address = file.absoluteString;
-        [page publish:file.lastPathComponent failed:NO];
+        [page publish:file.lastPathComponent failed:NO visit:YES];
         return;
     }
     if ([text isEqual:@"about:blank"] || !text.length) {
@@ -121,12 +139,15 @@ void page_open(uint64_t tab, uint64_t load, const char *raw) {
         [page publish:@"New Tab" failed:NO];
         return;
     }
-    WKWebView *web = [[WKWebView alloc] initWithFrame:NSMakeRect(0,0,800,600)];
+    WKWebViewConfiguration *config = [WKWebViewConfiguration new];
+    if (smoke) config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
+    if (activeRules) [config.userContentController addContentRuleList:activeRules];
+    WKWebView *web = [[WKWebView alloc] initWithFrame:NSMakeRect(0,0,800,600) configuration:config];
     web.navigationDelegate = page;
     page.view = web;
     [web addObserver:page forKeyPath:@"title" options:0 context:nil];
     if (smoke) {
-        [web loadHTMLString:@"<title>Offline test</title><p>WebKit</p>" baseURL:nil];
+        [web loadHTMLString:@"<title>Offline test</title><p>WebKit</p>" baseURL:[NSURL URLWithString:@"https://offline.invalid/"]];
         return;
     }
     NSURL *url = webURL(text);
@@ -169,6 +190,7 @@ void present_window(const char *snapshot, uint64_t load) {
         windows[wid] = w;
     }
     ShellView *shell = (ShellView *)w.contentView;
+    shell.bookmarkNodes = bookmarkTree ?: @[];
     [shell apply:parts];
     [shell layoutSubtreeIfNeeded];
     BrowserPage *page = pages[@(load)];
@@ -212,6 +234,15 @@ static void navigate(ShellView *shell, NSString *address) {
     command(line);
 }
 
+void update_menus(const char *json) {
+    NSData *data = [@(json) dataUsingEncoding:NSUTF8StringEncoding];
+    NSDictionary *menus = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    bookmarkTree = menus[@"bookmarks"] ?: @[];
+    recentPages = menus[@"recent"] ?: @[];
+    for (NSWindow *w in windows.allValues)
+        ((ShellView *)w.contentView).bookmarkNodes = bookmarkTree;
+}
+
 static void finishSmoke(int code) {
     result = code;
     [NSApp stop:nil];
@@ -223,12 +254,25 @@ static void finishSmoke(int code) {
 // Exercise a real WebKit process, a PDFKit view and the Rust coordinator
 // without network access, credentials or a visible window.
 static void checkSmoke(BrowserPage *page, NSString *title) {
-    if (![title isEqual:@"Offline test"]) return;
+    if (![page.view isKindOfClass:WKWebView.class]) return;
+    if (!activeRules) { finishSmoke(5); return; }
+    if (![title isEqual:@"Offline test"]) {
+        WKWebView *web = (WKWebView *)page.view;
+        [web evaluateJavaScript:@"document.title" completionHandler:^(id value, NSError *error) {
+            if (error || ![value isEqual:@"Offline test"]) { finishSmoke(6); return; }
+            [page publish:value failed:NO];
+            dispatch_async(dispatch_get_main_queue(), ^{ checkSmoke(page, value); });
+        }];
+        return;
+    }
     ShellView *shell = (ShellView *)windows.allValues.firstObject.contentView;
     NSView *original = page.view;
     if (original.superview != shell.content || ![shell.tabs.firstObject[1] isEqual:title]) {
         finishSmoke(2); return;
     }
+    command([@"bookmark\t" stringByAppendingString:shell.wid]);
+    if (recentPages.count != 1 || shell.bookmarkNodes.count != 1) { finishSmoke(7); return; }
+    command(@"session-save");
     NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:
         [NSUUID.UUID.UUIDString stringByAppendingString:@".pdf"]];
     NSTextField *label = [NSTextField labelWithString:@"Test PDF"];
@@ -242,11 +286,18 @@ static void checkSmoke(BrowserPage *page, NSString *title) {
     command([NSString stringWithFormat:@"close\t%@\t%@", shell.wid,shell.selected]);
     [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
     BOOL resumed = original.superview == shell.content && pages.count == 1 && shell.tabs.count == 1;
-    if (opened && resumed) puts("WebKit → PDFKit → original WebKit tab passed");
+    if (opened && resumed) {
+        command(@"diagnostics");
+        command(@"session-restore");
+        if (windows.count != 2 || pages.count != 2 || original.superview != shell.content) {
+            finishSmoke(9); return;
+        }
+        puts("WebKit rules, history, bookmark, PDFKit, tab return and session restore passed");
+    }
     finishSmoke(opened && resumed ? 0 : 4);
 }
 
-@interface BrowserHost : NSObject <NSApplicationDelegate,NSWindowDelegate>
+@interface BrowserHost : NSObject <NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate>
 @end
 @implementation BrowserHost
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
@@ -264,7 +315,17 @@ static void checkSmoke(BrowserPage *page, NSString *title) {
     [edit.submenu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
     [edit.submenu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
     [edit.submenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+    [file.submenu addItemWithTitle:@"Bookmark This Tab" action:@selector(bookmark:) keyEquivalent:@"d"].target = self;
+    [file.submenu addItem:[NSMenuItem separatorItem]];
+    [file.submenu addItemWithTitle:@"Save Tab Session…" action:@selector(saveSession:) keyEquivalent:@""].target = self;
+    [file.submenu addItemWithTitle:@"Restore Saved Tabs" action:@selector(restoreSession:) keyEquivalent:@""].target = self;
+    [app.submenu insertItemWithTitle:@"Tab Diagnostics" action:@selector(diagnostics:) keyEquivalent:@"" atIndex:0].target = self;
+    NSMenuItem *history = [menu addItemWithTitle:@"History" action:nil keyEquivalent:@""];
+    historyMenu = [[NSMenu alloc] initWithTitle:@"History"];
+    history.submenu = historyMenu;
+    historyMenu.delegate = self;
     NSApp.mainMenu = menu;
+    command(@"menus");
     command(@"window");
     if (smoke) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20*NSEC_PER_SEC),dispatch_get_main_queue(), ^{
@@ -272,6 +333,35 @@ static void checkSmoke(BrowserPage *page, NSString *title) {
         });
         navigate((ShellView *)windows.allValues.firstObject.contentView, @"https://example.invalid");
     } else [NSApp activateIgnoringOtherApps:YES];
+}
+- (void)bookmark:(id)sender {
+    ShellView *shell = (ShellView *)NSApp.keyWindow.contentView;
+    if ([shell isKindOfClass:ShellView.class])
+        command([@"bookmark\t" stringByAppendingString:shell.wid]);
+}
+- (void)saveSession:(id)sender { command(@"session-save"); }
+- (void)restoreSession:(id)sender { command(@"session-restore"); }
+- (void)diagnostics:(id)sender { command(@"diagnostics"); }
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    if (menu != historyMenu) return;
+    command(@"menus");
+    [menu removeAllItems];
+    if (!recentPages.count) [menu addItemWithTitle:@"No Recent Visits" action:nil keyEquivalent:@""];
+    for (NSDictionary *entry in recentPages) {
+        NSString *title = [entry[@"title"] length] ? entry[@"title"] : entry[@"url"];
+        NSMenuItem *item = [menu addItemWithTitle:title action:@selector(openRecent:) keyEquivalent:@""];
+        item.target = self;
+        item.representedObject = entry[@"url"];
+        item.toolTip = entry[@"url"];
+    }
+}
+- (void)openRecent:(NSMenuItem *)item {
+    ShellView *shell = (ShellView *)NSApp.keyWindow.contentView;
+    if (![shell isKindOfClass:ShellView.class]) {
+        command(@"window");
+        shell = (ShellView *)NSApp.keyWindow.contentView;
+    }
+    if ([shell isKindOfClass:ShellView.class]) navigate(shell,item.representedObject);
 }
 - (void)newWindow:(id)sender { command(@"window"); }
 - (void)openPDF:(id)sender {
@@ -294,7 +384,7 @@ static void checkSmoke(BrowserPage *page, NSString *title) {
 }
 @end
 
-int browser_run(ShellCommandSink sink, PageReport callback, bool test) {
+int browser_run(ShellCommandSink sink, PageReport callback, bool test, const char *rules) {
     @autoreleasepool {
         smoke = test;
         sendCommand = sink;
@@ -306,6 +396,22 @@ int browser_run(ShellCommandSink sink, PageReport callback, bool test) {
         __attribute__((objc_precise_lifetime)) BrowserHost *host = [BrowserHost new];
         app.delegate = host;
         [app setActivationPolicy:smoke ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
+        // Install a single compiled ruleset before any WebKit view is created.
+        __block BOOL complete = NO;
+        WKContentRuleListStore *store = [WKContentRuleListStore defaultStore];
+        NSString *identifier = smoke ? @"ChromeRewrite.offline-test" : @"ChromeRewrite.starter-1";
+        [store compileContentRuleListForIdentifier:identifier encodedContentRuleList:@(rules)
+            completionHandler:^(WKContentRuleList *list, NSError *error) {
+                activeRules = list;
+                complete = YES;
+            }];
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:10];
+        while (!complete && deadline.timeIntervalSinceNow > 0)
+            [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        if (!activeRules) {
+            fprintf(stderr,"Could not initialize content filtering.\n");
+            return 8;
+        }
         [app run];
         return result;
     }

@@ -286,3 +286,34 @@ fn retiring_the_last_empty_window_preserves_the_reopen_stack() {
     tabs.command(Command::Reopen);
     assert_eq!(tabs.windows()[0].selected, Some(tab));
 }
+
+#[test]
+fn append_session_keeps_current_work_and_loads_only_selected_tabs() {
+    let (mut tabs, w, first) = setup();
+    tabs.command(Command::NewTab(w));
+    let second = selected(&tabs, w);
+    tabs.command(Command::SetGroup(
+        w,
+        vec![first, second],
+        "Study".into(),
+        "blue".into(),
+    ));
+    let saved = tabs.windows();
+    let events = tabs.append_session(saved.clone());
+    assert_eq!(tabs.window(w), Some(&saved[0]));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Effect::Page(PageRequest::Open(..))))
+            .count(),
+        1
+    );
+    let new = &tabs.windows()[1];
+    assert_ne!(new.id, w);
+    assert_ne!(new.tabs[0].id, first);
+    assert_ne!(new.groups[0].id, saved[0].groups[0].id);
+    assert_eq!(new.tabs[0].group, Some(new.groups[0].id));
+    assert_eq!(new.selected, Some(new.tabs[1].id));
+    assert_eq!(new.tabs[0].state, PageState::Unloaded);
+    assert_eq!(new.tabs[1].state, PageState::Loading);
+}
