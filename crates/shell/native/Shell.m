@@ -80,6 +80,26 @@ static NSImage *siteIcon(NSURL *url) {
     });
     return icons[host];
 }
+static NSImage *bookmarkFolderIcon(void) {
+    static NSImage *icon;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        icon=[NSImage imageWithSize:NSMakeSize(16,14) flipped:NO drawingHandler:^BOOL(NSRect rect) {
+            NSBezierPath *p=[NSBezierPath bezierPath];
+            [p moveToPoint:NSMakePoint(1,2)];
+            [p lineToPoint:NSMakePoint(1,11)];
+            [p curveToPoint:NSMakePoint(3,13) controlPoint1:NSMakePoint(1,12) controlPoint2:NSMakePoint(2,13)];
+            [p lineToPoint:NSMakePoint(6,13)]; [p lineToPoint:NSMakePoint(8,11)];
+            [p lineToPoint:NSMakePoint(14,11)];
+            [p curveToPoint:NSMakePoint(15,9) controlPoint1:NSMakePoint(15,11) controlPoint2:NSMakePoint(15,10)];
+            [p lineToPoint:NSMakePoint(15,2)]; [p lineToPoint:NSMakePoint(1,2)];
+            [p closePath]; p.lineWidth=1.5; p.lineJoinStyle=NSLineJoinStyleRound;
+            [NSColor.blackColor setStroke]; [p stroke]; return YES;
+        }];
+        icon.template=YES;
+    });
+    return icon;
+}
 @interface TabStripView : NSView
 @end
 @implementation TabStripView
@@ -743,8 +763,7 @@ static CGFloat chipWidth(NSString *name) {
         button.tag=1000+index; button.bordered=NO; button.contentTintColor=NSColor.whiteColor;
         button.font=[NSFont systemFontOfSize:13]; button.alignment=NSTextAlignmentLeft;
         if ([node[@"children"] isKindOfClass:NSArray.class]) {
-            button.image=[NSImage imageWithSystemSymbolName:@"folder" accessibilityDescription:nil];
-            button.image=[button.image imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:15 weight:NSFontWeightRegular]];
+            button.image=bookmarkFolderIcon();
             button.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
             button.imagePosition=NSImageLeft;
         }
