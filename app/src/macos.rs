@@ -1,9 +1,9 @@
 //! AppKit owns the main loop. All callbacks arrive on the main thread.
 //! The native adapter copies borrowed strings and queues completions to avoid reentry.
-use crate::services::Services;
+use crate::services::{web_candidate, Services};
 use contracts::{Activity, Command, Effect, LoadId, PageKey, PageRequest, SaveResult, TabId};
 use engine::{Backend, Engine};
-use recovery::{DraftIdentity, ReadingPosition};
+use recovery::{DraftIdentity, NavigationState, ReadingPosition};
 use shell::{parse_command, parse_page_control, render_line, PageControl};
 use std::{
     cell::RefCell,
@@ -19,6 +19,7 @@ type DraftAction = extern "C" fn(
     *mut std::ffi::c_void,
     DraftReply,
 ) -> bool;
+type WebReady = extern "C" fn(u64, u64, *const c_char, f64, f64, f64, bool);
 type Report = extern "C" fn(u64, u64, *const c_char, *const c_char, bool, bool);
 unsafe extern "C" {
     fn browser_run(
@@ -28,11 +29,15 @@ unsafe extern "C" {
         smoke: bool,
         rules: *const c_char,
         youtube: *const c_char,
+        passive: *const c_char,
     ) -> i32;
     fn update_menus(json: *const c_char);
     fn user_notice(message: *const c_char);
     fn page_open(tab: u64, load: u64, url: *const c_char);
     fn page_activity(load: u64) -> u32;
+    fn web_probe(load: u64, simulate: bool, ready: WebReady);
+    fn web_certified(load: u64) -> bool;
+    fn web_scroll(load: u64, x: f64, y: f64, zoom: f64);
     fn pdf_eligible(load: u64) -> bool;
     fn pdf_capture(load: u64, pos: *mut ReadingPosition) -> *const c_char;
     fn pdf_park(load: u64, pos: *const ReadingPosition);
@@ -63,7 +68,7 @@ impl Backend for Native {
         Ok(())
     }
     fn capture(&self, key: &PageKey, _revision: contracts::Revision) -> Option<Vec<u8>> {
-        unsafe { pdf_eligible(key.load.0) }.then(Vec::new)
+        unsafe { pdf_eligible(key.load.0) || web_certified(key.load.0) }.then(Vec::new)
     }
     fn close(&mut self, key: &PageKey) -> Result<(), String> {
         unsafe { page_close(key.load.0) };
@@ -76,6 +81,7 @@ struct Browser {
     tabs: Tabs,
     engine: Engine<Native>,
     // Keep a tiny per-tab checkpoint even when multiple tabs read the same URL.
+    web: std::collections::HashMap<TabId, (PageKey, NavigationState)>,
     positions: std::collections::HashMap<TabId, (LoadId, String, ReadingPosition)>,
 }
 
@@ -114,6 +120,13 @@ impl Browser {
         self.services.observe_activity(&windows, activity);
         for key in self.services.candidates(simulate) {
             let Some((load, url, pos)) = self.positions.get(&key.tab) else {
+                if windows
+                    .iter()
+                    .flat_map(|w| &w.tabs)
+                    .any(|t| t.id == key.tab && t.load == key.load && web_candidate(&t.url))
+                {
+                    unsafe { web_probe(key.load.0, simulate, web_ready) };
+                }
                 continue;
             };
             if *load != key.load || !unsafe { pdf_eligible(load.0) } {
@@ -161,9 +174,69 @@ impl Browser {
             self.process(effects);
         }
     }
+    // A WebKit probe can finish after selection, navigation, or close. Recheck
+    // the current load, full idle interval and activity before writing anything.
+    fn release_web(&mut self, key: PageKey, state: NavigationState, simulate: bool) {
+        let windows = self.tabs.windows();
+        self.services.observe_activity(&windows, activity);
+        if !self.services.candidates(simulate).contains(&key)
+            || !unsafe { web_certified(key.load.0) }
+        {
+            return;
+        }
+        let Some(tab) = windows
+            .iter()
+            .filter(|w| w.selected != Some(key.tab))
+            .flat_map(|w| &w.tabs)
+            .find(|t| {
+                t.id == key.tab
+                    && t.load == key.load
+                    && t.url == state.current
+                    && t.state == contracts::PageState::Ready
+            })
+        else {
+            return;
+        };
+        for event in self
+            .engine
+            .observe(&key, false, activity(&key), tab.revision, None)
+        {
+            self.tabs.event(event);
+        }
+        let requests = self.tabs.request_save(key.tab);
+        let [Effect::Page(PageRequest::Save(request, revision))] = requests.as_slice() else {
+            return;
+        };
+        if request != &key
+            || !self.services.save_web(&key, *revision, &state)
+            || !self.engine.confirm_saved(&key, *revision)
+        {
+            self.tabs.saved(SaveResult::Failed(key));
+            return;
+        }
+        let effects = self.tabs.saved(SaveResult::Saved(key.clone(), *revision));
+        if matches!(effects.as_slice(), [Effect::Page(PageRequest::Release(..))]) {
+            self.web.insert(key.tab, (key, state));
+            self.process(effects);
+        }
+    }
+    fn forget_web(&mut self, id: TabId) {
+        if let Some((key, _)) = self.web.remove(&id) {
+            self.services.forget_web(&key);
+        }
+    }
     fn render(&mut self) {
         let windows = self.tabs.windows();
         self.services.observe_activity(&windows, activity);
+        for id in self.web.keys().copied().collect::<Vec<_>>() {
+            if !windows
+                .iter()
+                .flat_map(|w| &w.tabs)
+                .any(|t| t.id == id && t.url == self.web[&id].1.current)
+            {
+                self.forget_web(id);
+            }
+        }
         self.positions
             .retain(|id, _| windows.iter().any(|w| w.tabs.iter().any(|t| t.id == *id)));
         for w in windows {
@@ -284,7 +357,13 @@ fn smoke_mode() -> bool {
     std::env::args().any(|a| a == "--smoke-test")
 }
 thread_local! {
-    static APP:RefCell<Browser>=RefCell::new(Browser{services:Services::new(smoke_mode()),tabs:Tabs::default(),engine:Engine::new(Native),positions:Default::default()});
+    static APP: RefCell<Browser> = RefCell::new(Browser {
+        services: Services::new(smoke_mode()),
+        tabs: Tabs::default(),
+        engine: Engine::new(Native),
+        web: Default::default(),
+        positions: Default::default(),
+    });
 }
 
 // Only the native menu supplies these strings. Copy the reply synchronously
@@ -351,6 +430,34 @@ extern "C" fn command(input: *const c_char) {
     });
 }
 
+extern "C" fn web_ready(
+    tab: u64,
+    load: u64,
+    url: *const c_char,
+    x: f64,
+    y: f64,
+    zoom: f64,
+    simulate: bool,
+) {
+    let key = PageKey {
+        tab: TabId(tab),
+        load: LoadId(load),
+    };
+    let current = unsafe { CStr::from_ptr(url) }
+        .to_string_lossy()
+        .into_owned();
+    let state = NavigationState {
+        current,
+        scroll_x: x,
+        scroll_y: y,
+        zoom,
+        back: vec![],
+        forward: vec![],
+        pdf_page: None,
+    };
+    APP.with_borrow_mut(|app| app.release_web(key, state, simulate));
+}
+
 extern "C" fn report(
     tab: u64,
     load: u64,
@@ -379,6 +486,12 @@ extern "C" fn report(
                 .flat_map(|w| &w.tabs)
                 .any(|t| t.id == key.tab && t.load == key.load)
         {
+            if let Some((previous, state)) = app.web.get(&key.tab) {
+                if previous.load != key.load && state.current == url {
+                    unsafe { web_scroll(load, state.scroll_x, state.scroll_y, state.zoom) };
+                }
+                app.forget_web(key.tab);
+            }
             app.services.visit(key.clone(), &url, &title);
         }
         let event = if failed {
@@ -397,6 +510,7 @@ pub fn run() {
     let smoke = smoke_mode();
     let rules = APP.with_borrow_mut(|app| CString::new(app.services.rules()).unwrap());
     let youtube = CString::new(include_str!("../native/youtube.js")).unwrap();
+    let passive = CString::new(include_str!("../native/passive.js")).unwrap();
     let status = unsafe {
         browser_run(
             command,
@@ -405,6 +519,7 @@ pub fn run() {
             smoke,
             rules.as_ptr(),
             youtube.as_ptr(),
+            passive.as_ptr(),
         )
     };
     if status != 0 {
