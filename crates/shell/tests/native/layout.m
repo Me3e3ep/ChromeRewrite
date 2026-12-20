@@ -3,6 +3,9 @@
 #import "../../native/Shell.m"
 #include <assert.h>
 
+static NSString *lastCommand;
+static void recordCommand(const char *line) { lastCommand=@(line); }
+
 // Render the full hierarchy together. Clipping each child separately masks
 // a page painting over its siblings during a full-window redraw.
 static void checkToolbar(void) {
@@ -47,6 +50,30 @@ static void checkToolbar(void) {
     assert([member isKindOfClass:TabButton.class] && [member.gid isEqual:@"10"]);
     assert(member.groupColor && member.siteImage);
     assert(NSMinX(member.frame)>=NSMaxX(shell.strip.subviews.firstObject.frame));
+
+    ShellSetCommandSink(recordCommand);
+    NSArray *destinations=@[@"https://mail.google.com",@"https://www.youtube.com",
+                            @"https://maps.google.com",@"https://drive.google.com"];
+    [page layoutSubtreeIfNeeded];
+    for (NSUInteger i=0;i<destinations.count;i++) {
+        NSButton *link=(NSButton *)[page viewWithTag:100+i];
+        assert(link.image && !link.hidden && link.imagePosition==NSImageAbove);
+        assert(NSContainsRect(page.bounds,link.frame));
+        [link performClick:nil];
+        NSString *expected=[@"nav\t1\t1\t" stringByAppendingString:encode(destinations[i])];
+        assert([lastCommand isEqual:expected]);
+    }
+    [shell apply:@[@"S",@"1",@"1",@"1|41||41|626c7565|10|0",
+        @"2|42||41|726564|11|1",@"3|43||41|726564|11|1"]];
+    NSMenu *groups=shell.tabGroupsMenu;
+    assert(groups.numberOfItems==4);
+    NSMenu *collapsed=groups.itemArray.lastObject.submenu;
+    assert(collapsed.numberOfItems==2);
+    [collapsed performActionForItemAtIndex:1];
+    assert([lastCommand isEqual:@"select\t1\t3"]);
+    [groups performActionForItemAtIndex:0];
+    assert([lastCommand isEqual:@"groupnew\t1\t1\t\t626c7565"]);
+    ShellSetCommandSink(NULL);
 }
 
 int main(void) {
@@ -58,6 +85,27 @@ int main(void) {
         assert(siteIcon([NSURL URLWithString:@"https://www.youtube.com/watch?v=sample"]) != nil);
         assert(siteIcon([NSURL URLWithString:@"https://github.com.example.org"]) == nil);
         assert(siteIcon([NSURL URLWithString:@"http://github.com"]) == nil);
+        for (NSNumber *width in @[@440,@1470]) {
+            ShellView *shell=[[ShellView alloc] initWithFrame:NSMakeRect(0,0,width.doubleValue,850)];
+            [shell layout];
+            NSView *star=[shell viewWithTag:31];
+            assert(star && !NSIntersectsRect(star.frame,shell.address.frame));
+            assert(NSContainsRect(shell.addressPill,star.frame));
+            assert(NSMinX([shell viewWithTag:33].frame)-NSMaxX(shell.addressPill)>=10);
+            NSButton *groups=(NSButton *)[shell viewWithTag:35];
+            assert(groups.image && groups.action==@selector(showGroups:) && NSMaxX(groups.frame)<43);
+            assert(bookmarkFolderIcon().size.width>=16+8);
+            assert(NSContainsRect(shell.addressPill,shell.address.frame));
+            NSMutableArray *bookmarks=[NSMutableArray array];
+            for (NSUInteger i=0;i<20;i++) [bookmarks addObject:@{@"title":[NSString stringWithFormat:@"Folder %lu",(unsigned long)i],@"children":@[]}];
+            shell.bookmarkNodes=bookmarks;
+            BookmarkButton *overflow=(BookmarkButton *)[shell viewWithTag:34];
+            assert(overflow && [overflow.payload count]>0);
+            NSMenu *remaining=[shell bookmarkMenu:overflow.payload];
+            assert(remaining.numberOfItems==[overflow.payload count] && remaining.itemArray.firstObject.submenu);
+            shell.address.stringValue=@"https://example.org/a/very/long/path?query=abcdefghijklmnopqrstuvwxyz0123456789";
+            assert(shell.address.stringValue.length > 60);
+        }
         TabButton *tab=[[TabButton alloc] initWithFrame:NSMakeRect(0,0,30,34)];
         tab.hovered=YES;
         assert(NSIsEmptyRect(tab.closeRect));
