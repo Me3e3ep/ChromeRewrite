@@ -58,6 +58,16 @@ int main(void) {
         assert(siteIcon([NSURL URLWithString:@"https://www.youtube.com/watch?v=sample"]) != nil);
         assert(siteIcon([NSURL URLWithString:@"https://github.com.example.org"]) == nil);
         assert(siteIcon([NSURL URLWithString:@"http://github.com"]) == nil);
+        for (NSNumber *width in @[@440,@1470]) {
+            ShellView *shell=[[ShellView alloc] initWithFrame:NSMakeRect(0,0,width.doubleValue,850)];
+            [shell layout];
+            NSView *star=[shell viewWithTag:31];
+            assert(star && !NSIntersectsRect(star.frame,shell.address.frame));
+            assert(NSContainsRect(shell.addressPill,star.frame));
+            assert(NSContainsRect(shell.addressPill,shell.address.frame));
+            shell.address.stringValue=@"https://example.org/a/very/long/path?query=abcdefghijklmnopqrstuvwxyz0123456789";
+            assert(shell.address.stringValue.length > 60);
+        }
         TabButton *tab=[[TabButton alloc] initWithFrame:NSMakeRect(0,0,30,34)];
         tab.hovered=YES;
         assert(NSIsEmptyRect(tab.closeRect));

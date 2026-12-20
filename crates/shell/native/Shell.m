@@ -59,7 +59,7 @@ static NSImage *siteIcon(NSURL *url) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSMutableDictionary *loaded=[NSMutableDictionary dictionary];
-        NSDictionary *encoded=@{@"google.com":googleIconPNG,@"github.com":githubIconPNG,@"youtube.com":youtubeIconPNG};
+        NSDictionary *encoded=@{@"google.com":googleIconPNG,@"github.com":githubIconPNG,@"youtube.com":youtubeIconPNG,@"wikipedia.org":wikipediaIconPNG,@"apple.com":appleIconPNG,@"microsoft.com":microsoftIconPNG,@"duckduckgo.com":duckduckgoIconPNG};
         for (NSString *key in encoded) {
             NSData *data=[[NSData alloc] initWithBase64EncodedString:encoded[key] options:0];
             NSImage *image=[[NSImage alloc] initWithData:data];
@@ -111,18 +111,25 @@ static NSImage *bookmarkFolderIcon(void) {
 @property(nonatomic,strong) NSImage *siteImage;
 @property(nonatomic,strong) NSColor *groupColor;
 @property(nonatomic) BOOL hovered;
+@property(nonatomic) BOOL closeHovered;
+@property(nonatomic) BOOL animationGhost;
 @property(nonatomic) BOOL separator;
 @property(nonatomic,strong) NSTrackingArea *tracking;
 @end
 @implementation TabButton
+-(NSView *)hitTest:(NSPoint)point { return self.animationGhost ? nil : [super hitTest:point]; }
 -(void)updateTrackingAreas {
     [super updateTrackingAreas];
     if (self.tracking) [self removeTrackingArea:self.tracking];
-    self.tracking=[[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseEnteredAndExited|NSTrackingActiveInKeyWindow|NSTrackingInVisibleRect owner:self userInfo:nil];
+    self.tracking=[[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseEnteredAndExited|NSTrackingMouseMoved|NSTrackingActiveInKeyWindow|NSTrackingInVisibleRect owner:self userInfo:nil];
     [self addTrackingArea:self.tracking];
 }
 -(void)mouseEntered:(NSEvent *)event { self.hovered=YES; [self setNeedsDisplay:YES]; }
--(void)mouseExited:(NSEvent *)event { self.hovered=NO; [self setNeedsDisplay:YES]; }
+-(void)mouseExited:(NSEvent *)event { self.hovered=NO; self.closeHovered=NO; [self setNeedsDisplay:YES]; }
+-(void)mouseMoved:(NSEvent *)event {
+    BOOL inside=NSPointInRect([self convertPoint:event.locationInWindow fromView:nil],self.closeRect);
+    if (inside!=self.closeHovered) { self.closeHovered=inside; [self setNeedsDisplay:YES]; }
+}
 -(NSRect)closeRect {
     CGFloat w=self.bounds.size.width;
     if (w<68 || !(self.hovered || [self.tid isEqual:self.shell.selected])) return NSZeroRect;
@@ -191,6 +198,10 @@ static NSImage *bookmarkFolderIcon(void) {
         [self.title drawInRect:NSMakeRect(42,9,titleWidth,18) withAttributes:text];
     }
     if (!active && self.groupColor) { [self.groupColor setFill]; NSRectFill(NSMakeRect(0,self.isFlipped ? NSHeight(r)-2 : 0,NSWidth(r),2)); }
+    if (self.closeHovered && !NSIsEmptyRect(self.closeRect)) {
+        [shade(75,75,75) setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:self.closeRect] fill];
+    }
     if (!NSIsEmptyRect(self.closeRect)) [@"×" drawAtPoint:NSMakePoint(r.size.width-26,9) withAttributes:attrs];
 }
 -(void)mouseDown:(NSEvent *)e {
@@ -214,7 +225,7 @@ static NSImage *bookmarkFolderIcon(void) {
                         NSString *group=@"-";
                         for (NSView *v in dest.strip.subviews) {
                             if (NSPointInRect(q,v.frame) && v.identifier && [v.identifier hasPrefix:@"group:"]) group=[v.identifier substringFromIndex:6];
-                            if ([v isKindOfClass:TabButton.class] && NSPointInRect(q,v.frame)) group=((TabButton *)v).gid.length ? ((TabButton *)v).gid : @"-";
+                            if ([v isKindOfClass:TabButton.class] && !((TabButton *)v).animationGhost && NSPointInRect(q,v.frame)) group=((TabButton *)v).gid.length ? ((TabButton *)v).gid : @"-";
                         }
                         emit(@[@"drop",dest.wid,self.tid,@(index).stringValue,group]);
                     } else emit(@[@"moveto",self.shell.wid,self.tid,dest.wid,@(index).stringValue]);
@@ -303,6 +314,17 @@ static NSImage *bookmarkFolderIcon(void) {
     [shade(43,43,43) setFill];
     [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(w/2-24-48*[[NSUserDefaults standardUserDefaults] arrayForKey:@"ShellNewTabShortcuts"].count,top-354,48,48)] fill];
     NSDictionary *white=@{NSFontAttributeName:[NSFont systemFontOfSize:14],NSForegroundColorAttributeName:NSColor.whiteColor};
+    NSArray *shortcuts=[NSUserDefaults.standardUserDefaults arrayForKey:@"ShellNewTabShortcuts"];
+    for (NSUInteger i=0;i<shortcuts.count;i++) {
+        NSString *name=shortcuts[i][@"name"];
+        if (![name isKindOfClass:NSString.class]) continue;
+        CGFloat center=w/2-48*shortcuts.count+96*(i+1);
+        NSSize size=[name sizeWithAttributes:white];
+        [NSGraphicsContext saveGraphicsState];
+        NSRectClip(NSMakeRect(center-44,top-382,88,22));
+        [name drawAtPoint:NSMakePoint(center-size.width/2,top-379) withAttributes:white];
+        [NSGraphicsContext restoreGraphicsState];
+    }
     [@"Add shortcut" drawAtPoint:NSMakePoint(w/2-38-48*[[NSUserDefaults standardUserDefaults] arrayForKey:@"ShellNewTabShortcuts"].count,top-379) withAttributes:white];
 }
 -(void)layout {
@@ -310,18 +332,31 @@ static NSImage *bookmarkFolderIcon(void) {
     NSRect pill=self.searchRect;
     CGFloat top=self.logoTop, w=self.bounds.size.width;
     for (NSView *v in self.subviews) {
-        v.hidden=v.tag>=100 ? top<435 : (v.tag==2 || v.tag>=10) && top<379;
+        if (v.tag==5) v.hidden=![(NSTextField *)[self viewWithTag:1] stringValue].length;
+        else v.hidden=v.tag>=100 ? top<435 : (v.tag==2 || v.tag>=10) && top<379;
         if (v.tag>=10 && v.tag<100) {
             NSUInteger count=[[NSUserDefaults standardUserDefaults] arrayForKey:@"ShellNewTabShortcuts"].count;
             v.frame=NSMakeRect(w/2-24-48*count+96*(v.tag-9),top-354,48,48);
         }
-        if (v.tag==1) v.frame=NSMakeRect(NSMinX(pill)+52,NSMinY(pill)+16,NSWidth(pill)-76,24);
+        if (v.tag==1) v.frame=NSMakeRect(NSMinX(pill)+52,NSMinY(pill)+16,MAX(1,NSWidth(pill)-96),24);
+        if (v.tag==5) v.frame=NSMakeRect(NSMaxX(pill)-38,NSMidY(pill)-12,24,24);
         if (v.tag==2) v.frame=NSMakeRect(w/2-24-48*[[NSUserDefaults standardUserDefaults] arrayForKey:@"ShellNewTabShortcuts"].count,top-354,48,48);
         if (v.tag==3) v.frame=NSMakeRect(w-150,self.bounds.size.height-44,60,28);
         if (v.tag>=100) v.frame=NSMakeRect(w/2-180+90*(v.tag-100),top-435,86,32);
         if (v.tag==4) v.frame=NSMakeRect(w-88,self.bounds.size.height-44,70,28);
     }
     [self setNeedsDisplay:YES];
+}
+-(void)controlTextDidChange:(NSNotification *)notification {
+    NSTextField *field=notification.object;
+    [self viewWithTag:5].hidden=!field.stringValue.length;
+}
+-(void)clearSearch:(id)sender {
+    NSTextField *field=(NSTextField *)[self viewWithTag:1];
+    field.stringValue=@"";
+    if (field.currentEditor) field.currentEditor.string=@"";
+    [self viewWithTag:5].hidden=YES;
+    [self.window makeFirstResponder:field];
 }
 -(void)submit:(NSTextField *)field {
     self.shell.address.stringValue=field.stringValue;
@@ -375,7 +410,11 @@ static NSImage *bookmarkFolderIcon(void) {
         field.textColor=shade(32,33,36); field.bordered=NO; field.drawsBackground=NO;
         field.placeholderAttributedString=[[NSAttributedString alloc] initWithString:@"Ask Google" attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:16],NSForegroundColorAttributeName:shade(100,100,100)}];
         field.font=[NSFont systemFontOfSize:16];
+        field.delegate=(id<NSTextFieldDelegate>)self;
         field.target=self; field.action=@selector(submit:); [self addSubview:field];
+        NSButton *clear=[NSButton buttonWithTitle:@"×" target:self action:@selector(clearSearch:)];
+        clear.tag=5; clear.bordered=NO; clear.contentTintColor=shade(32,33,36);
+        clear.toolTip=@"Clear search"; clear.hidden=YES; [self addSubview:clear];
         NSButton *add=[NSButton buttonWithTitle:@"+" target:self action:@selector(addShortcut:)];
         add.tag=2; add.bordered=NO; add.contentTintColor=NSColor.whiteColor; add.font=[NSFont systemFontOfSize:24]; [self addSubview:add];
         for (NSString *name in @[@"Gmail",@"Images"]) {
@@ -626,6 +665,12 @@ static CGFloat chipWidth(NSString *name) {
         star.image=[NSImage imageWithSystemSymbolName:@"star" accessibilityDescription:@"Bookmark this tab"];
         star.imagePosition=NSImageOnly; star.contentTintColor=NSColor.whiteColor;
         star.toolTip=@"Bookmark this tab"; [self addSubview:star];
+        NSButton *downloads=[NSButton buttonWithTitle:@"" target:self action:@selector(openDownloadsFolder:)];
+        downloads.tag=33; downloads.bordered=NO;
+        downloads.image=[NSImage imageWithSystemSymbolName:@"arrow.down.to.line" accessibilityDescription:@"Open Downloads folder"];
+        downloads.imagePosition=NSImageOnly; downloads.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        downloads.contentTintColor=NSColor.whiteColor; downloads.toolTip=@"Open Downloads folder";
+        [self addSubview:downloads];
         NSButton *profile=[NSButton buttonWithTitle:@"" target:self action:@selector(localProfile:)];
         profile.tag=32; profile.bordered=NO; profile.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
         profile.image=[NSImage imageWithSystemSymbolName:@"person.crop.circle" accessibilityDescription:@"Local profile"];
@@ -643,12 +688,15 @@ static CGFloat chipWidth(NSString *name) {
         [self addSubview:self.content];
     } return self;
 }
+-(NSRect)addressPill {
+    return NSMakeRect(120,NSHeight(self.bounds)-81,MAX(20,NSWidth(self.bounds)-230),36);
+}
 -(void)drawRect:(NSRect)dirty {
     [surface() setFill]; NSRectFill(dirty);
     CGFloat h=self.bounds.size.height,w=self.bounds.size.width;
     [shade(5,5,5) setFill]; NSRectFill(NSMakeRect(0,h-40,w,40));
     [shade(32,33,36) setFill];
-    NSBezierPath *bar=[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(120,h-81,MAX(20,w-230),36) xRadius:17 yRadius:17]; [bar fill];
+    NSBezierPath *bar=[NSBezierPath bezierPathWithRoundedRect:self.addressPill xRadius:17 yRadius:17]; [bar fill];
     [shade(53,53,53) setFill];
     [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(126,h-75,24,24)] fill];
     if (self.address.currentEditor) {
@@ -668,10 +716,14 @@ static CGFloat chipWidth(NSString *name) {
         self.fullscreenButtons[i].frame=NSMakeRect(9+i*20,h-30,20,20);
     self.siteButton.frame=NSMakeRect(126,h-75,24,24);
     CGFloat textHeight=ceil(self.address.intrinsicContentSize.height);
-    self.address.frame=NSMakeRect(158,round(h-63-textHeight/2),MAX(20,w-248),textHeight);
+    NSRect pill=self.addressPill;
+    NSRect star=NSMakeRect(NSMaxX(pill)-62,NSMidY(pill)-14,28,28);
+    CGFloat left=NSMinX(pill)+38;
+    self.address.frame=NSMakeRect(left,round(NSMidY(pill)-textHeight/2),MAX(1,NSMinX(star)-8-left),textHeight);
     for (NSButton *button in self.subviews) if ([button isKindOfClass:NSButton.class] && button.tag >= 21 && button.tag <= 23)
         button.frame=NSMakeRect(7+(button.tag-21)*36,h-77,32,28);
-    [self viewWithTag:31].frame=NSMakeRect(w-140,h-77,28,28);
+    [self viewWithTag:31].frame=star;
+    [self viewWithTag:33].frame=NSMakeRect(w-118,h-77,28,28);
     [self viewWithTag:32].frame=NSMakeRect(w-86,h-77,28,28);
     [self viewWithTag:30].frame=NSMakeRect(w-46,h-79,36,32);
     [self viewWithTag:10].frame=NSMakeRect(MAX(0,w-130),h-115,120,24);
@@ -729,6 +781,12 @@ static CGFloat chipWidth(NSString *name) {
 }
 -(void)apply:(NSArray *)p {
     NSArray *oldTabs=self.tabs;
+    NSMutableDictionary *oldFrames=[NSMutableDictionary dictionary];
+    NSMutableArray<TabButton *> *oldViews=[NSMutableArray array];
+    for (NSView *v in self.strip.subviews) if ([v isKindOfClass:TabButton.class] && !((TabButton *)v).animationGhost) {
+        oldFrames[((TabButton *)v).tid]=[NSValue valueWithRect:v.frame];
+        [oldViews addObject:(TabButton *)v];
+    }
     NSString *old=self.selected;
     self.wid=p[1]; self.selected=p[2];
     NSMutableArray *tabs=[NSMutableArray array];
@@ -747,6 +805,37 @@ static CGFloat chipWidth(NSString *name) {
     if (![old isEqual:self.selected] || !self.address.currentEditor) self.address.stringValue=url;
     [self rebuild];
     if (oldTabs.count && !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
+        NSMutableSet *visibleIDs=[NSMutableSet set];
+        for (NSView *v in self.strip.subviews) if ([v isKindOfClass:TabButton.class])
+            [visibleIDs addObject:((TabButton *)v).tid];
+        for (TabButton *ghost in oldViews) {
+            if ([visibleIDs containsObject:ghost.tid]) continue;
+            ghost.animationGhost=YES;
+            [self.strip addSubview:ghost];
+            [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
+                context.duration=0.12;
+                ghost.animator.alphaValue=0;
+            } completionHandler:^{ [ghost removeFromSuperview]; }];
+        }
+        BOOL reordered=oldTabs.count==tabs.count;
+        if (reordered) {
+            NSMutableSet *oldIDs=[NSMutableSet set], *newIDs=[NSMutableSet set];
+            for (NSArray *t in oldTabs) [oldIDs addObject:t[0]];
+            for (NSArray *t in tabs) [newIDs addObject:t[0]];
+            reordered=[oldIDs isEqual:newIDs] && ![[oldTabs valueForKey:@"description"] isEqual:[tabs valueForKey:@"description"]];
+        }
+        if (reordered) for (NSView *v in self.strip.subviews) {
+            if (![v isKindOfClass:TabButton.class]) continue;
+            NSValue *value=oldFrames[((TabButton *)v).tid];
+            if (!value) continue;
+            NSRect destination=v.frame, start=value.rectValue;
+            if (NSEqualRects(start,destination) || start.size.width!=destination.size.width) continue;
+            v.frame=start;
+            [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
+                context.duration=0.16;
+                v.animator.frame=destination;
+            } completionHandler:nil];
+        }
         NSMutableSet *previous=[NSMutableSet set];
         for (NSArray *tab in oldTabs) [previous addObject:tab[0]];
         for (NSView *view in self.strip.subviews) {
@@ -832,6 +921,10 @@ static CGFloat chipWidth(NSString *name) {
 -(void)openBookmark:(NSMenuItem *)item {
     if (self.selected.length) emit(@[@"nav",self.wid,self.selected,encode(item.representedObject)]);
 }
+-(void)openDownloadsFolder:(id)sender {
+    NSURL *url=[NSFileManager.defaultManager URLForDirectory:NSDownloadsDirectory inDomain:NSUserDomainMask appropriateForURL:nil create:NO error:nil];
+    if (url) [NSWorkspace.sharedWorkspace openURL:url];
+}
 -(void)localProfile:(NSButton *)sender {
     NSMenu *menu=[NSMenu new];
     NSMenuItem *heading=[[NSMenuItem alloc] initWithTitle:@"Local profile" action:nil keyEquivalent:@""];
@@ -871,7 +964,7 @@ static CGFloat chipWidth(NSString *name) {
     NSString *c=e.charactersIgnoringModifiers.lowercaseString;
     if (!f && self.stripFocus && self.window.firstResponder==self) {
         NSArray *items=[self.strip.subviews filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSView *v, NSDictionary *bindings) {
-            return [v isKindOfClass:TabButton.class] || [v isKindOfClass:GroupButton.class];
+            return ([v isKindOfClass:TabButton.class] && !((TabButton *)v).animationGhost) || [v isKindOfClass:GroupButton.class];
         }]];
         items=[items sortedArrayUsingComparator:^NSComparisonResult(NSView *a, NSView *b) {
             return NSMinX(a.frame)<NSMinX(b.frame) ? NSOrderedAscending : NSOrderedDescending;
