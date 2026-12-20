@@ -1,3 +1,127 @@
-//! Public boundary for the shell module.
-
+//! Snapshot-driven macOS browser chrome. The native view owns no tab state.
 pub use contracts::{Command, WindowSnapshot};
+use contracts::{TabId, WindowId};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focus {
+    Strip,
+    Address,
+    Editor,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    NewTab,
+    Close,
+    Reopen,
+    Left,
+    Right,
+}
+
+/// None leaves the event to the native text system.
+pub fn shortcut(window: &WindowSnapshot, focus: Focus, key: Key) -> Option<Command> {
+    let tab = window.selected;
+    match key {
+        Key::NewTab => Some(Command::NewTab(window.id)),
+        Key::Reopen => Some(Command::Reopen),
+        Key::Close => tab.map(|t| Command::CloseTab(window.id, t)),
+        Key::Left | Key::Right if focus == Focus::Strip => {
+            let index = window.tabs.iter().position(|t| Some(t.id) == tab)?;
+            let next = if key == Key::Left {
+                index.checked_sub(1)?
+            } else {
+                index.checked_add(1)?
+            };
+            if next >= window.tabs.len() {
+                return None;
+            }
+            Some(Command::Move(window.id, tab?, next))
+        }
+        _ => None,
+    }
+}
+
+fn hex(s: &str) -> String {
+    s.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
+}
+/// Line protocol consumed by native/Shell.swift. Strings are UTF-8 encoded as hex.
+pub fn render_line(w: &WindowSnapshot) -> String {
+    let mut fields = vec![
+        "S".into(),
+        w.id.0.to_string(),
+        w.selected
+            .map(|t| t.0.to_string())
+            .unwrap_or_else(|| "-".into()),
+    ];
+    for t in &w.tabs {
+        let group = t.group.and_then(|id| w.groups.iter().find(|g| g.id == id));
+        fields.push(format!(
+            "{}|{}|{}|{}|{}",
+            t.id.0,
+            hex(&t.title),
+            hex(&t.url),
+            group.map(|g| hex(&g.name)).unwrap_or_default(),
+            group.map(|g| hex(&g.color)).unwrap_or_default()
+        ));
+    }
+    fields.join("\t")
+}
+fn unhex(s: &str) -> Option<String> {
+    if !s.len().is_multiple_of(2) || !s.is_ascii() {
+        return None;
+    }
+    let bytes: Option<Vec<u8>> = (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect();
+    String::from_utf8(bytes?).ok()
+}
+/// Decode native gestures into the shared command path.
+pub fn parse_command(line: &str) -> Option<Command> {
+    let p: Vec<_> = line.trim_end().split('\t').collect();
+    let w = || Some(WindowId(p.get(1)?.parse().ok()?));
+    let t = || Some(TabId(p.get(2)?.parse().ok()?));
+    match *p.first()? {
+        "new" => Some(Command::NewTab(w()?)),
+        "window" => Some(Command::NewWindow),
+        "closewindow" => Some(Command::CloseWindow(w()?)),
+        "close" => Some(Command::CloseTab(w()?, t()?)),
+        "select" => Some(Command::Select(w()?, t()?)),
+        "reopen" => Some(Command::Reopen),
+        "move" => Some(Command::Move(w()?, t()?, p.get(3)?.parse().ok()?)),
+        "moveto" => Some(Command::MoveTo(
+            w()?,
+            t()?,
+            WindowId(p.get(3)?.parse().ok()?),
+            p.get(4)?.parse().ok()?,
+        )),
+        "nav" => Some(Command::Navigate(t()?, unhex(p.get(3)?)?)),
+        _ => None,
+    }
+}
+
+/// Page controls require engine history operations from the application host.
+/// They are separate from tab commands because the shared contract has no history commands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageControl {
+    Back,
+    Forward,
+    Reload,
+}
+
+pub fn parse_page_control(line: &str) -> Option<(WindowId, TabId, PageControl)> {
+    let fields: Vec<_> = line.trim_end().split('\t').collect();
+    let [action, window, tab] = fields.as_slice() else {
+        return None;
+    };
+    let action = match *action {
+        "back" => PageControl::Back,
+        "forward" => PageControl::Forward,
+        "reload" => PageControl::Reload,
+        _ => return None,
+    };
+    Some((
+        WindowId(window.parse().ok()?),
+        TabId(tab.parse().ok()?),
+        action,
+    ))
+}
