@@ -60,9 +60,39 @@ fn checkpoint_survives_unload_and_resume_with_a_fresh_load_id() {
     tabs.command(Command::Select(window.id, tab.id));
     let resumed = &tabs.window(window.id).unwrap().tabs[0];
     assert_ne!(resumed.load, key.load);
+    let next = PageKey {
+        tab: tab.id,
+        load: resumed.load,
+    };
     assert_eq!(store.restore(&key, Revision(2)).unwrap(), None);
     assert_eq!(
         store.restore(&key, *revision).unwrap().as_deref(),
         Some("draft")
+    );
+
+    // The restored editor has a new load. Its first save must start at zero
+    // even when the previous load ended with unsaved edits.
+    tabs.event(EngineEvent::Committed(
+        next.clone(),
+        "https://example.org".into(),
+        "Editor".into(),
+    ));
+    tabs.command(Command::NewTab(window.id));
+    assert_eq!(
+        tabs.request_save(tab.id),
+        vec![Effect::Page(PageRequest::Save(next.clone(), Revision(0)))]
+    );
+    let saved = store.save(&next, Revision(0), "restored draft".into());
+    assert_eq!(
+        tabs.saved(saved),
+        vec![Effect::Page(PageRequest::Release(
+            next.clone(),
+            Revision(0)
+        ))]
+    );
+    tabs.event(EngineEvent::Released(next));
+    assert_eq!(
+        tabs.window(window.id).unwrap().tabs[0].state,
+        PageState::Unloaded
     );
 }

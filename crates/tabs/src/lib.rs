@@ -128,6 +128,7 @@ impl Tabs {
     }
     fn open_saved(&mut self, t: &mut TabSnapshot, effects: &mut Vec<Effect>) {
         t.load = LoadId(self.id());
+        t.revision = Revision(0);
         t.state = PageState::Loading;
         effects.push(Effect::Page(PageRequest::Open(
             PageKey {
