@@ -203,3 +203,128 @@ fn interrupted_write_and_window_navigation_roundtrip() {
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn pdf_navigation_changes_without_draft_edits() {
+    let tmp = Temp::new();
+    let mut store = RecoveryStore::new(tmp.file(), Keys(Some(7)));
+    let navigation = |page| NavigationState {
+        back: vec![],
+        current: "file:///synthetic.pdf".into(),
+        forward: vec![],
+        scroll_x: 0.0,
+        scroll_y: 0.0,
+        zoom: 1.0,
+        pdf_page: Some(page),
+    };
+    store
+        .save_navigation(&page(), Revision(0), navigation(1))
+        .unwrap();
+    store
+        .save_navigation(&page(), Revision(0), navigation(2))
+        .unwrap();
+    drop(store);
+    let store = RecoveryStore::new(tmp.file(), Keys(Some(7)));
+    assert_eq!(
+        store
+            .restore_navigation(&page(), Revision(0))
+            .unwrap()
+            .unwrap()
+            .pdf_page,
+        Some(2)
+    );
+}
+
+#[test]
+fn navigation_rejects_older_revision() {
+    let tmp = Temp::new();
+    let mut store = RecoveryStore::new(tmp.file(), Keys(Some(7)));
+    let nav = || NavigationState {
+        back: vec![],
+        current: "file:///synthetic.pdf".into(),
+        forward: vec![],
+        scroll_x: 0.0,
+        scroll_y: 0.0,
+        zoom: 1.0,
+        pdf_page: Some(2),
+    };
+    store.save_navigation(&page(), Revision(2), nav()).unwrap();
+    assert_eq!(
+        store.save_navigation(&page(), Revision(1), nav()),
+        Err(Error::Stale)
+    );
+}
+
+#[test]
+fn discarded_draft_cannot_be_resurrected_after_restart() {
+    let tmp = Temp::new();
+    let mut store = RecoveryStore::new(tmp.file(), Keys(Some(7)));
+    store
+        .save_draft(&page(), Revision(2), draft("synthetic"))
+        .unwrap();
+    store.discard(&page()).unwrap();
+    assert_eq!(
+        store.save_draft(&page(), Revision(2), draft("synthetic")),
+        Err(Error::Stale)
+    );
+    drop(store);
+    let mut store = RecoveryStore::new(tmp.file(), Keys(Some(7)));
+    assert_eq!(
+        store
+            .offer_draft(&page(), Revision(2), &identity(), "")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store.save_draft(&page(), Revision(1), draft("older")),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        store.save_draft(&page(), Revision(2), draft("delayed")),
+        Err(Error::Stale)
+    );
+    store
+        .save_draft(&page(), Revision(3), draft("new edit"))
+        .unwrap();
+    assert_eq!(
+        store
+            .offer_draft(&page(), Revision(3), &identity(), "")
+            .unwrap()
+            .as_deref(),
+        Some("new edit")
+    );
+}
+
+#[test]
+fn sequenced_navigation_rejects_delayed_callbacks_at_same_edit_revision() {
+    let tmp = Temp::new();
+    let mut store = RecoveryStore::new(tmp.file(), Keys(Some(7)));
+    let nav = |page| NavigationState {
+        back: vec![],
+        current: "file:///synthetic.pdf".into(),
+        forward: vec![],
+        scroll_x: 0.0,
+        scroll_y: 0.0,
+        zoom: 1.0,
+        pdf_page: Some(page),
+    };
+    store
+        .save_navigation_sequenced(&page(), Revision(0), 2, nav(2))
+        .unwrap();
+    assert_eq!(
+        store.save_navigation_sequenced(&page(), Revision(0), 1, nav(1)),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        store.save_navigation(&page(), Revision(0), nav(1)),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        store
+            .restore_navigation(&page(), Revision(0))
+            .unwrap()
+            .unwrap()
+            .pdf_page,
+        Some(2)
+    );
+}

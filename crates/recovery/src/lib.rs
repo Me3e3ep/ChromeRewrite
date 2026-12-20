@@ -85,6 +85,8 @@ struct Session {
     pages: BTreeMap<String, Record>,
     #[serde(default)]
     navigation: BTreeMap<String, NavigationRecord>,
+    #[serde(default)]
+    discarded: BTreeMap<String, u64>,
 }
 
 /// Engine-owned navigation information. The adapter must exclude credentials and form data.
@@ -102,6 +104,8 @@ pub struct NavigationState {
 #[derive(Serialize, Deserialize)]
 struct NavigationRecord {
     revision: u64,
+    #[serde(default)]
+    sequence: Option<u64>,
     state: NavigationState,
 }
 
@@ -330,6 +334,28 @@ impl<K: KeyProvider> RecoveryStore<K> {
         revision: Revision,
         state: NavigationState,
     ) -> Result<(), Error> {
+        self.save_navigation_inner(page, revision, None, state)
+    }
+
+    /// Use a monotonically increasing engine sequence to reject out-of-order
+    /// navigation callbacks even when the draft revision is unchanged.
+    pub fn save_navigation_sequenced(
+        &mut self,
+        page: &PageKey,
+        revision: Revision,
+        sequence: u64,
+        state: NavigationState,
+    ) -> Result<(), Error> {
+        self.save_navigation_inner(page, revision, Some(sequence), state)
+    }
+
+    fn save_navigation_inner(
+        &mut self,
+        page: &PageKey,
+        revision: Revision,
+        sequence: Option<u64>,
+        state: NavigationState,
+    ) -> Result<(), Error> {
         if !state.scroll_x.is_finite()
             || !state.scroll_y.is_finite()
             || !state.zoom.is_finite()
@@ -340,7 +366,14 @@ impl<K: KeyProvider> RecoveryStore<K> {
         let mut session = self.read()?;
         let key = page_index(page);
         if let Some(old) = session.navigation.get(&key) {
-            if revision.0 < old.revision || (revision.0 == old.revision && old.state != state) {
+            // Navigation can change without a draft edit. Reject older edit revisions.
+            if revision.0 < old.revision
+                || match (old.sequence, sequence) {
+                    (Some(previous), Some(next)) => next <= previous,
+                    (Some(_), None) => true,
+                    _ => false,
+                }
+            {
                 return Err(Error::Stale);
             }
         }
@@ -348,6 +381,7 @@ impl<K: KeyProvider> RecoveryStore<K> {
             key,
             NavigationRecord {
                 revision: revision.0,
+                sequence,
                 state,
             },
         );
@@ -391,8 +425,15 @@ impl<K: KeyProvider> RecoveryStore<K> {
     /// Call on confirmed submission, discard or site-data removal.
     pub fn discard(&mut self, page: &PageKey) -> Result<(), Error> {
         let mut session = self.read()?;
-        session.pages.remove(&page_index(page));
-        session.navigation.remove(&page_index(page));
+        let key = page_index(page);
+        if let Some(record) = session.pages.remove(&key) {
+            let floor = session
+                .discarded
+                .entry(key.clone())
+                .or_insert(record.revision);
+            *floor = (*floor).max(record.revision);
+        }
+        session.navigation.remove(&key);
         self.write(&session)
     }
 
@@ -410,6 +451,13 @@ impl<K: KeyProvider> RecoveryStore<K> {
         }
         let mut session = self.read()?;
         let key = page_index(page);
+        if session
+            .discarded
+            .get(&key)
+            .is_some_and(|floor| revision.0 <= *floor)
+        {
+            return Err(Error::Stale);
+        }
         if let Some(old) = session.pages.get(&key) {
             if revision.0 < old.revision
                 || (revision.0 == old.revision

@@ -15,3 +15,14 @@ Window snapshots preserve order, selection, groups and IDs. NavigationState carr
 ## Checks
 
 Run cargo test -p recovery --locked and cargo clippy -p recovery --all-targets --locked -- -D warnings. Tests use synthetic identities, keys and temporary directories. They cover restart, abandoned partial writes, ciphertext tampering, missing keys, unsupported fields, changed accounts and conversations, stale revisions and newer editor text. Real Keychain, WebKit editor capture, native navigation restoration and power-loss testing remain integration work.
+
+Navigation may change while the draft revision stays constant. For asynchronous
+engine callbacks use save_navigation_sequenced with a monotonically increasing
+sequence per PageKey. The unsequenced API accepts equal revisions in arrival
+order and cannot detect reordered callbacks at the same revision. Once a
+sequenced record exists, unsequenced writes to it are rejected.
+
+Discard persists the last saved draft revision as a tombstone. Delayed saves
+at or below that revision are rejected after restart. The engine must advance
+the revision for genuinely new edits. A discard without a saved draft has no
+known revision to tombstone.
