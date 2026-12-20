@@ -2,6 +2,7 @@
 
 typedef void (*ShellCommandSink)(const char *line);
 void ShellSetCommandSink(ShellCommandSink sink);
+NSView *ShellCreateNewTabView(void);
 
 @interface ShellView : NSView <NSTextFieldDelegate>
 // Bookmark nodes are dictionaries with title, url, and optional children arrays.

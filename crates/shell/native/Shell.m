@@ -25,11 +25,37 @@ static void emit(NSArray *a) {
 }
 #import "Shell.h"
 #include "DragIndex.h"
+static NSColor *shade(CGFloat r, CGFloat g, CGFloat b) {
+    return [NSColor colorWithSRGBRed:r/255 green:g/255 blue:b/255 alpha:1];
+}
+static NSColor *surface(void) { return shade(53,53,53); }
 @interface TabButton : NSButton
 @property(nonatomic,weak) ShellView *shell;
 @property(nonatomic,copy) NSString *tid;
 @end
 @implementation TabButton
+-(void)drawRect:(NSRect)dirty {
+    NSRect r=self.bounds;
+    BOOL active=[self.tid isEqual:self.shell.selected];
+    if (active) {
+        NSBezierPath *p=[NSBezierPath bezierPath];
+        [p moveToPoint:NSMakePoint(0,0)];
+        [p curveToPoint:NSMakePoint(8,10) controlPoint1:NSMakePoint(6,0) controlPoint2:NSMakePoint(8,4)];
+        [p lineToPoint:NSMakePoint(8,20)];
+        [p curveToPoint:NSMakePoint(19,34) controlPoint1:NSMakePoint(8,28) controlPoint2:NSMakePoint(12,34)];
+        [p lineToPoint:NSMakePoint(r.size.width-19,34)];
+        [p curveToPoint:NSMakePoint(r.size.width-8,20) controlPoint1:NSMakePoint(r.size.width-12,34) controlPoint2:NSMakePoint(r.size.width-8,28)];
+        [p lineToPoint:NSMakePoint(r.size.width-8,10)];
+        [p curveToPoint:NSMakePoint(r.size.width,0) controlPoint1:NSMakePoint(r.size.width-8,4) controlPoint2:NSMakePoint(r.size.width-6,0)];
+        [p closePath]; [surface() setFill]; [p fill];
+    }
+    NSDictionary *attrs=@{NSFontAttributeName:[NSFont systemFontOfSize:13],NSForegroundColorAttributeName:NSColor.whiteColor};
+    [NSGraphicsContext saveGraphicsState];
+    NSRectClip(NSMakeRect(15,0,MAX(0,r.size.width-48),30));
+    [self.title drawAtPoint:NSMakePoint(20,9) withAttributes:attrs];
+    [NSGraphicsContext restoreGraphicsState];
+    if (active) [@"×" drawAtPoint:NSMakePoint(r.size.width-26,9) withAttributes:attrs];
+}
 -(void)mouseDown:(NSEvent *)e {
     NSPoint start=e.locationInWindow;
     while (YES) {
@@ -61,6 +87,8 @@ static void emit(NSArray *a) {
                     } else emit(@[@"moveto",self.shell.wid,self.tid,dest.wid,@(index).stringValue]);
                     break;
                 }
+            } else if (NSPointInRect([self convertPoint:p fromView:nil],NSMakeRect(self.bounds.size.width-36,0,36,34))) {
+                emit(@[@"close",self.shell.wid,self.tid]);
             } else {
                 self.shell.stripFocus=YES;
                 [self.window makeFirstResponder:self.shell];
@@ -80,12 +108,151 @@ static void emit(NSArray *a) {
 }
 -(void)closeTab:(id)sender { emit(@[@"close",self.shell.wid,self.tid]); }
 @end
+@interface NewTabView : NSView
+@property(nonatomic,weak) ShellView *shell;
+@end
+@implementation NewTabView
+-(void)viewDidMoveToSuperview {
+    [super viewDidMoveToSuperview];
+    self.shell=nil;
+    for (NSView *v=self.superview;v;v=v.superview) {
+        if ([v isKindOfClass:ShellView.class]) { self.shell=(ShellView *)v; break; }
+    }
+    [self setNeedsLayout:YES];
+}
+-(CGFloat)logoTop {
+    return self.bounds.size.height * 0.804;
+}
+-(CGFloat)pillWidth { return MIN(746,MAX(20,self.bounds.size.width-48)); }
+-(void)drawRect:(NSRect)dirty {
+    [surface() setFill]; NSRectFill(dirty);
+    CGFloat top=[self logoTop], w=self.bounds.size.width;
+    NSString *logo=@"Google";
+    NSDictionary *a=@{NSFontAttributeName:[NSFont systemFontOfSize:88 weight:NSFontWeightMedium],NSForegroundColorAttributeName:NSColor.whiteColor};
+    NSSize size=[logo sizeWithAttributes:a];
+    [logo drawAtPoint:NSMakePoint((w-size.width)/2,top-82) withAttributes:a];
+    [[NSColor colorWithWhite:0.98 alpha:1] setFill];
+    CGFloat width=[self pillWidth];
+    [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect((w-width)/2,top-176,width,56) xRadius:28 yRadius:28] fill];
+    [shade(32,33,36) setStroke];
+    NSBezierPath *magnifier=[NSBezierPath bezierPathWithOvalInRect:NSMakeRect((w-width)/2+24,top-154,12,12)];
+    magnifier.lineWidth=2; [magnifier stroke];
+    NSBezierPath *handle=[NSBezierPath bezierPath]; [handle moveToPoint:NSMakePoint((w-width)/2+35,top-153)];
+    [handle lineToPoint:NSMakePoint((w-width)/2+41,top-159)]; handle.lineWidth=2; [handle stroke];
+    [shade(43,43,43) setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(w/2-24-48*[[NSUserDefaults standardUserDefaults] arrayForKey:@"ShellNewTabShortcuts"].count,top-354,48,48)] fill];
+    NSDictionary *white=@{NSFontAttributeName:[NSFont systemFontOfSize:14],NSForegroundColorAttributeName:NSColor.whiteColor};
+    [@"Add shortcut" drawAtPoint:NSMakePoint(w/2-38-48*[[NSUserDefaults standardUserDefaults] arrayForKey:@"ShellNewTabShortcuts"].count,top-379) withAttributes:white];
+}
+-(void)layout {
+    [super layout];
+    CGFloat width=[self pillWidth], top=[self logoTop], w=self.bounds.size.width;
+    for (NSView *v in self.subviews) {
+        if (v.tag==1) v.frame=NSMakeRect((w-width)/2+52,top-160,width-76,24);
+        if (v.tag==2) v.frame=NSMakeRect(w/2-24-48*[[NSUserDefaults standardUserDefaults] arrayForKey:@"ShellNewTabShortcuts"].count,top-354,48,48);
+        if (v.tag==3) v.frame=NSMakeRect(w-150,self.bounds.size.height-44,60,28);
+        if (v.tag>=100) v.frame=NSMakeRect(w/2-180+90*(v.tag-100),top-435,86,32);
+        if (v.tag==4) v.frame=NSMakeRect(w-88,self.bounds.size.height-44,70,28);
+    }
+    [self setNeedsDisplay:YES];
+}
+-(void)submit:(NSTextField *)field {
+    self.shell.address.stringValue=field.stringValue;
+    [self.shell performSelector:@selector(navigate:) withObject:field];
+}
+-(void)link:(NSButton *)button {
+    self.shell.address.stringValue=button.tag==3 ? @"https://mail.google.com" : @"https://images.google.com";
+    [self.shell performSelector:@selector(navigate:) withObject:button];
+}
+-(void)addShortcut:(id)sender {
+    NSAlert *alert=[NSAlert new]; alert.messageText=@"Add shortcut";
+    [alert addButtonWithTitle:@"Save"]; [alert addButtonWithTitle:@"Cancel"];
+    NSView *form=[[NSView alloc] initWithFrame:NSMakeRect(0,0,300,58)];
+    NSTextField *name=[[NSTextField alloc] initWithFrame:NSMakeRect(0,32,300,26)];
+    name.placeholderString=@"Name"; [form addSubview:name];
+    NSTextField *url=[[NSTextField alloc] initWithFrame:NSMakeRect(0,0,300,26)];
+    url.placeholderString=@"Website URL"; [form addSubview:url]; alert.accessoryView=form;
+    if ([alert runModal]==NSAlertFirstButtonReturn && url.stringValue.length) {
+        NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
+        NSMutableArray *items=[[defaults arrayForKey:@"ShellNewTabShortcuts"] mutableCopy] ?: [NSMutableArray array];
+        [items addObject:@{@"name":name.stringValue.length ? name.stringValue : url.stringValue,@"url":url.stringValue}];
+        [defaults setObject:items forKey:@"ShellNewTabShortcuts"];
+        [self rebuildShortcuts]; [self setNeedsLayout:YES]; [self setNeedsDisplay:YES];
+    }
+}
+-(void)serviceLink:(NSButton *)sender {
+    self.shell.address.stringValue=sender.identifier;
+    [self.shell performSelector:@selector(navigate:) withObject:sender];
+}
+-(void)openShortcut:(NSButton *)sender {
+    NSArray *items=[NSUserDefaults.standardUserDefaults arrayForKey:@"ShellNewTabShortcuts"];
+    NSUInteger index=sender.tag-10;
+    if (index>=items.count) return;
+    self.shell.address.stringValue=items[index][@"url"];
+    [self.shell performSelector:@selector(navigate:) withObject:sender];
+}
+-(void)rebuildShortcuts {
+    for (NSView *v in self.subviews.copy) if (v.tag>=10 && v.tag<100) [v removeFromSuperview];
+    NSUInteger i=0;
+    for (NSDictionary *item in [NSUserDefaults.standardUserDefaults arrayForKey:@"ShellNewTabShortcuts"]) {
+        NSString *name=item[@"name"];
+        NSButton *b=[NSButton buttonWithTitle:name.length ? [name substringToIndex:1].uppercaseString : @"•" target:self action:@selector(openShortcut:)];
+        b.tag=10+i++; b.toolTip=name; b.bordered=NO; b.contentTintColor=NSColor.whiteColor;
+        [self addSubview:b];
+    }
+}
+-(instancetype)initWithFrame:(NSRect)frame {
+    if ((self=[super initWithFrame:frame])) {
+        NSTextField *field=[NSTextField new]; field.tag=1;
+        field.appearance=[NSAppearance appearanceNamed:NSAppearanceNameAqua];
+        field.textColor=shade(32,33,36); field.bordered=NO; field.drawsBackground=NO;
+        field.placeholderString=@"Ask Google";
+        field.font=[NSFont systemFontOfSize:16];
+        field.target=self; field.action=@selector(submit:); [self addSubview:field];
+        NSButton *add=[NSButton buttonWithTitle:@"+" target:self action:@selector(addShortcut:)];
+        add.tag=2; add.bordered=NO; add.contentTintColor=NSColor.whiteColor; add.font=[NSFont systemFontOfSize:24]; [self addSubview:add];
+        for (NSString *name in @[@"Gmail",@"Images"]) {
+            NSButton *link=[NSButton buttonWithTitle:name target:self action:@selector(link:)];
+            link.tag=[name isEqual:@"Gmail"] ? 3 : 4;
+            link.bordered=NO; link.contentTintColor=NSColor.whiteColor;
+            link.font=[NSFont systemFontOfSize:13]; [self addSubview:link];
+        }
+        NSArray *services=@[@[@"Gmail",@"https://mail.google.com"],@[@"YouTube",@"https://www.youtube.com"],@[@"Maps",@"https://maps.google.com"],@[@"Drive",@"https://drive.google.com"]];
+        for (NSUInteger i=0;i<services.count;i++) {
+            NSButton *b=[NSButton buttonWithTitle:services[i][0] target:self action:@selector(serviceLink:)];
+            b.tag=100+i; b.identifier=services[i][1]; b.bordered=NO; b.contentTintColor=NSColor.whiteColor;
+            [self addSubview:b];
+        }
+        [self rebuildShortcuts];
+    } return self;
+}
+-(void)openLinks:(NSButton *)sender {
+    NSMenu *menu=[NSMenu new];
+    for (NSString *title in @[@"Gmail",@"Images"]) {
+        NSMenuItem *item=[[NSMenuItem alloc] initWithTitle:title action:@selector(openLink:) keyEquivalent:@""];
+        item.target=self; [menu addItem:item];
+    }
+    [menu popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:sender];
+}
+-(void)openLink:(NSMenuItem *)item {
+    self.shell.address.stringValue=[item.title isEqual:@"Gmail"] ? @"https://mail.google.com" : @"https://images.google.com";
+    [self.shell performSelector:@selector(navigate:) withObject:item];
+}
+@end
+NSView *ShellCreateNewTabView(void) {
+    return [[NewTabView alloc] initWithFrame:NSZeroRect];
+}
 @implementation ShellView
 -(BOOL)acceptsFirstResponder { return YES; }
 -(void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
     if (self.keyMonitor) { [NSEvent removeMonitor:self.keyMonitor]; self.keyMonitor=nil; }
     if (!self.window) return;
+    if (!(self.window.styleMask & NSWindowStyleMaskFullSizeContentView)) {
+        self.window.styleMask |= NSWindowStyleMaskFullSizeContentView;
+        self.window.titleVisibility=NSWindowTitleHidden;
+        self.window.titlebarAppearsTransparent=YES;
+    }
     __weak ShellView *weakSelf=self;
     self.keyMonitor=[NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
         ShellView *view=weakSelf;
@@ -98,43 +265,69 @@ static void emit(NSArray *a) {
 }
 -(instancetype)initWithFrame:(NSRect)frame {
     if ((self=[super initWithFrame:frame])) {
-        self.wantsLayer=YES;
-        self.layer.backgroundColor=[NSColor colorWithWhite:0.92 alpha:1].CGColor;
+
         self.strip=[NSView new]; [self addSubview:self.strip];
         self.address=[NSTextField new]; self.address.placeholderString=@"Search Google or type a URL";
+        self.address.bordered=NO; self.address.drawsBackground=NO;
+        self.address.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        self.address.textColor=NSColor.whiteColor; self.address.font=[NSFont systemFontOfSize:14];
         self.address.delegate=self; self.address.target=self; self.address.action=@selector(navigate:);
         [self addSubview:self.address];
-        NSArray *titles=@[@"‹",@"›",@"↻"];
+        NSArray *titles=@[@"←",@"→",@"↻"];
         for (NSUInteger i=0;i<titles.count;i++) {
             NSButton *button=[NSButton buttonWithTitle:titles[i] target:self action:@selector(pageControl:)];
+            button.bordered=NO; button.contentTintColor=NSColor.whiteColor;
+            button.font=[NSFont systemFontOfSize:21];
             button.tag=21+i; button.toolTip=(@[@"Back",@"Forward",@"Reload"])[i];
             [self addSubview:button];
         }
-        self.bookmarkNodes=@[@{@"title":@"Study",@"children":@[@{@"title":@"ChatGPT",@"url":@"https://chatgpt.com"}]}];
-        NSButton *book=[NSButton buttonWithTitle:@"Bookmarks ▾" target:self action:@selector(bookmarks:)];
-        book.bordered=NO; book.frame=NSMakeRect(16,0,130,20); book.tag=10; [self addSubview:book];
+        self.bookmarkNodes=@[];
+        NSButton *book=[NSButton buttonWithTitle:@"All Bookmarks" target:self action:@selector(bookmarks:)];
+        book.bordered=NO; book.contentTintColor=NSColor.whiteColor; book.frame=NSMakeRect(16,0,130,20); book.tag=10; [self addSubview:book];
+        NSButton *menu=[NSButton buttonWithTitle:@"⋮" target:self action:@selector(browserMenu:)];
+        menu.tag=30; menu.bordered=NO; menu.contentTintColor=NSColor.whiteColor;
+        menu.font=[NSFont systemFontOfSize:22]; menu.toolTip=@"Browser menu"; [self addSubview:menu];
         self.content=[NSView new]; [self addSubview:self.content];
     } return self;
+}
+-(void)drawRect:(NSRect)dirty {
+    [surface() setFill]; NSRectFill(dirty);
+    CGFloat h=self.bounds.size.height,w=self.bounds.size.width;
+    [shade(5,5,5) setFill]; NSRectFill(NSMakeRect(0,h-40,w,40));
+    [shade(32,33,36) setFill];
+    NSBezierPath *bar=[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(120,h-81,MAX(20,w-132),36) xRadius:17 yRadius:17]; [bar fill];
+    NSDictionary *indicator=@{NSFontAttributeName:[NSFont boldSystemFontOfSize:17],NSForegroundColorAttributeName:NSColor.whiteColor};
+    [shade(53,53,53) setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(126,h-75,24,24)] fill];
+    [@"G" drawAtPoint:NSMakePoint(131,h-73) withAttributes:indicator];
+    if (self.address.currentEditor) {
+        [shade(113,218,235) setStroke]; bar.lineWidth=2; [bar stroke];
+    }
+    [shade(100,100,100) setFill]; NSRectFill(NSMakeRect(0,h-120,w,1));
+    [shade(15,15,15) setFill]; NSRectFill(NSMakeRect(43,h-110,2,16));
+    NSRectFill(NSMakeRect(MAX(0,w-137),h-110,2,16));
 }
 -(void)layout {
     [super layout];
     CGFloat w=self.bounds.size.width,h=self.bounds.size.height;
-    self.strip.frame=NSMakeRect(10,h-38,w-20,32);
-    self.address.frame=NSMakeRect(112,h-72,w-124,26);
+    self.strip.frame=NSMakeRect(0,h-40,MAX(0,w),40);
+    self.address.frame=NSMakeRect(158,h-75,MAX(20,w-216),24);
     for (NSButton *button in self.subviews) if ([button isKindOfClass:NSButton.class] && button.tag >= 21 && button.tag <= 23)
-        button.frame=NSMakeRect(8+(button.tag-21)*34,h-73,32,28);
-    [self viewWithTag:10].frame=NSMakeRect(16,h-99,130,20);
-    self.content.frame=NSMakeRect(0,0,w,MAX(0,h-106));
+        button.frame=NSMakeRect(7+(button.tag-21)*36,h-77,32,28);
+    [self viewWithTag:30].frame=NSMakeRect(w-46,h-79,36,32);
+    [self viewWithTag:10].frame=NSMakeRect(MAX(0,w-130),h-115,120,24);
+    [self layoutBookmarks];
+    self.content.frame=NSMakeRect(0,0,w,MAX(0,h-120));
     [self rebuild];
 }
 -(void)rebuild {
     for (NSView *v in self.strip.subviews.copy) [v removeFromSuperview];
-    CGFloat width=MIN(190,MAX(30,(self.strip.bounds.size.width-68)/MAX(1,self.tabs.count)));
+    CGFloat width=MIN(232,MAX(30,(self.strip.bounds.size.width-160)/MAX(1,self.tabs.count)));
     NSButton *search=[NSButton buttonWithTitle:@"⌄" target:self action:@selector(searchTabs:)];
-    search.frame=NSMakeRect(0,0,30,30); [self.strip addSubview:search];
+    search.bordered=NO; search.contentTintColor=NSColor.whiteColor; search.frame=NSMakeRect(90,0,32,34); [self.strip addSubview:search];
     NSUInteger i=0;
     for (NSArray *t in self.tabs) {
-        TabButton *b=[[TabButton alloc] initWithFrame:NSMakeRect(32+i*width,0,width-3,30)];
+        TabButton *b=[[TabButton alloc] initWithFrame:NSMakeRect(126+i*width,0,width,34)];
         b.shell=self; b.tid=t[0]; b.title=[t[1] length] ? t[1] : @"New Tab";
         if ([t[3] length]) {
             NSString *color=t[4];
@@ -147,12 +340,12 @@ static void emit(NSArray *a) {
             b.attributedTitle=title;
             b.toolTip=t[3];
         }
-        b.bezelStyle=NSBezelStyleRounded; b.lineBreakMode=NSLineBreakByTruncatingTail;
+        b.bordered=NO; b.lineBreakMode=NSLineBreakByTruncatingTail;
         if ([b.tid isEqual:self.selected]) b.state=NSControlStateValueOn;
         [self.strip addSubview:b]; i++;
     }
-    NSButton *plus=[[NSButton alloc] initWithFrame:NSMakeRect(32+i*width,0,32,30)];
-    plus.title=@"+"; plus.target=self; plus.action=@selector(newTab:); [self.strip addSubview:plus];
+    NSButton *plus=[[NSButton alloc] initWithFrame:NSMakeRect(126+i*width,0,36,34)];
+    plus.bordered=NO; plus.contentTintColor=NSColor.whiteColor; plus.title=@"+"; plus.target=self; plus.action=@selector(newTab:); [self.strip addSubview:plus];
 }
 -(void)apply:(NSArray *)p {
     NSString *old=self.selected;
@@ -167,12 +360,7 @@ static void emit(NSArray *a) {
     for (NSArray *t in tabs) if ([t[0] isEqual:self.selected]) url=t[2];
     if (![old isEqual:self.selected] || !self.address.currentEditor) self.address.stringValue=url;
     [self rebuild];
-    for (NSView *v in self.content.subviews.copy) if (v.tag == 999) [v removeFromSuperview];
-    if (!url.length && self.content.subviews.count == 0) {
-        NSTextField *label=[NSTextField labelWithString:@"New Tab"];
-        label.tag=999; label.font=[NSFont systemFontOfSize:28]; label.frame=NSMakeRect(60,200,220,40);
-        [self.content addSubview:label];
-    }
+    [self layoutBookmarks];
 }
 -(void)searchTabs:(id)sender {
     NSMenu *menu=[NSMenu new];
@@ -188,6 +376,40 @@ static void emit(NSArray *a) {
 }
 -(void)pageControl:(NSButton *)sender {
     if (self.selected.length) emit(@[(@[@"back",@"forward",@"reload"])[sender.tag-21],self.wid,self.selected]);
+}
+-(void)layoutBookmarks {
+    for (NSView *v in self.subviews.copy) if (v.tag >= 1000 && v.tag < 2000) [v removeFromSuperview];
+    CGFloat x=54, y=self.bounds.size.height-115;
+    NSUInteger index=0;
+    for (NSDictionary *node in self.bookmarkNodes) {
+        if (![node isKindOfClass:NSDictionary.class] || ![node[@"title"] isKindOfClass:NSString.class]) { index++; continue; }
+        NSString *title=node[@"title"];
+        CGFloat width=MIN(180,[title sizeWithAttributes:@{NSFontAttributeName:[NSFont systemFontOfSize:13]}].width+42);
+        if (x+width > self.bounds.size.width-140 || index>=1000) break;
+        NSButton *button=[NSButton buttonWithTitle:title target:self action:@selector(bookmarkClicked:)];
+        button.tag=1000+index; button.bordered=NO; button.contentTintColor=NSColor.whiteColor;
+        button.font=[NSFont systemFontOfSize:13]; button.alignment=NSTextAlignmentLeft;
+        if ([node[@"children"] isKindOfClass:NSArray.class]) {
+            button.image=[NSImage imageWithSystemSymbolName:@"folder" accessibilityDescription:nil];
+            button.imagePosition=NSImageLeft;
+        }
+        button.frame=NSMakeRect(x,y,width,24); [self addSubview:button];
+        x+=width+8; index++;
+    }
+}
+-(void)bookmarkClicked:(NSButton *)sender {
+    NSUInteger index=sender.tag-1000;
+    if (index>=self.bookmarkNodes.count) return;
+    NSDictionary *node=self.bookmarkNodes[index];
+    if ([node[@"children"] isKindOfClass:NSArray.class]) {
+        NSMenu *menu=[self bookmarkMenu:node[@"children"]];
+        [menu popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:sender];
+    } else if ([node[@"url"] isKindOfClass:NSString.class] && self.selected.length)
+        emit(@[@"nav",self.wid,self.selected,encode(node[@"url"])]);
+}
+-(void)setBookmarkNodes:(NSArray *)nodes {
+    _bookmarkNodes=[nodes copy];
+    if (self.content) [self layoutBookmarks];
 }
 -(NSMenu *)bookmarkMenu:(NSArray *)nodes {
     NSMenu *menu=[NSMenu new];
@@ -209,11 +431,25 @@ static void emit(NSArray *a) {
 -(void)openBookmark:(NSMenuItem *)item {
     if (self.selected.length) emit(@[@"nav",self.wid,self.selected,encode(item.representedObject)]);
 }
+-(void)browserMenu:(NSButton *)sender {
+    NSMenu *menu=[NSMenu new];
+    for (NSString *title in @[@"New Tab",@"New Window",@"Reopen Closed Tab"]) {
+        NSMenuItem *item=[[NSMenuItem alloc] initWithTitle:title action:@selector(menuCommand:) keyEquivalent:@""];
+        item.target=self; [menu addItem:item];
+    }
+    [menu popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:sender];
+}
+-(void)menuCommand:(NSMenuItem *)item {
+    if ([item.title isEqual:@"New Tab"]) [self newTab:item];
+    else if ([item.title isEqual:@"New Window"]) emit(@[@"window"]);
+    else emit(@[@"reopen"]);
+}
 -(void)newTab:(id)sender { emit(@[@"new",self.wid]); }
 -(void)navigate:(id)sender {
     if (self.selected.length) emit(@[@"nav",self.wid,self.selected,encode(self.address.stringValue)]);
 }
--(void)controlTextDidBeginEditing:(NSNotification *)n { self.stripFocus=NO; }
+-(void)controlTextDidBeginEditing:(NSNotification *)n { self.stripFocus=NO; [self setNeedsDisplay:YES]; }
+-(void)controlTextDidEndEditing:(NSNotification *)n { [self setNeedsDisplay:YES]; }
 -(BOOL)key:(NSEvent *)e {
     NSEventModifierFlags f=e.modifierFlags & (NSEventModifierFlagCommand|NSEventModifierFlagShift|NSEventModifierFlagOption|NSEventModifierFlagControl);
     NSString *c=e.charactersIgnoringModifiers.lowercaseString;
