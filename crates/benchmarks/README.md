@@ -18,3 +18,5 @@ Record numeric samples by run, workload, configuration, phase and timestamp outs
 ## Status
 
 The [macOS study pilot](study-pilot.md) includes one full idle and revisit run and two shorter repeats with signed-out live sites. The [follow-up tests](study-followup.md) compare PDF surface retention, thumbnail requests and three new paired browser trials. Sustained savings remain unproven. Keep raw samples and disposable profiles out of Git.
+
+The [webpage unloading check](web-idle-study.md) covers a five-minute live reading test and three paired study reruns.
