@@ -29,6 +29,12 @@ static NSColor *shade(CGFloat r, CGFloat g, CGFloat b) {
     return [NSColor colorWithSRGBRed:r/255 green:g/255 blue:b/255 alpha:1];
 }
 static NSColor *surface(void) { return shade(53,53,53); }
+// Empty tab-strip space remains available for dragging the native window.
+@interface TabStripView : NSView
+@end
+@implementation TabStripView
+-(void)mouseDown:(NSEvent *)event { [self.window performWindowDragWithEvent:event]; }
+@end
 @interface TabButton : NSButton
 @property(nonatomic,weak) ShellView *shell;
 @property(nonatomic,copy) NSString *tid;
@@ -264,7 +270,7 @@ static NSColor *surface(void) { return shade(53,53,53); }
         NSTextField *field=[NSTextField new]; field.tag=1;
         field.appearance=[NSAppearance appearanceNamed:NSAppearanceNameAqua];
         field.textColor=shade(32,33,36); field.bordered=NO; field.drawsBackground=NO;
-        field.placeholderString=@"Ask Google";
+        field.placeholderAttributedString=[[NSAttributedString alloc] initWithString:@"Ask Google" attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:16],NSForegroundColorAttributeName:shade(100,100,100)}];
         field.font=[NSFont systemFontOfSize:16];
         field.target=self; field.action=@selector(submit:); [self addSubview:field];
         NSButton *add=[NSButton buttonWithTitle:@"+" target:self action:@selector(addShortcut:)];
@@ -313,6 +319,8 @@ NSView *ShellCreateNewTabView(void) {
     }
     self.window.titleVisibility=NSWindowTitleHidden;
     self.window.titlebarAppearsTransparent=YES;
+    __weak ShellView *positionedView=self;
+    dispatch_async(dispatch_get_main_queue(), ^{ [positionedView positionWindowButtons]; });
     __weak ShellView *weakSelf=self;
     self.keyMonitor=[NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
         ShellView *view=weakSelf;
@@ -320,13 +328,25 @@ NSView *ShellCreateNewTabView(void) {
         return event;
     }];
 }
+-(void)positionWindowButtons {
+    NSWindow *window=self.window;
+    if (!window || (window.styleMask & NSWindowStyleMaskFullScreen)) return;
+    for (NSNumber *kind in @[@(NSWindowCloseButton),@(NSWindowMiniaturizeButton),@(NSWindowZoomButton)]) {
+        NSButton *button=[window standardWindowButton:kind.integerValue];
+        if (!button.superview) continue;
+        NSPoint center=[button.superview convertPoint:NSMakePoint(0,NSMaxY(self.bounds)-20) fromView:self];
+        NSRect frame=button.frame;
+        frame.origin.y=center.y-frame.size.height/2;
+        if (!NSEqualRects(button.frame,frame)) [button setFrame:frame];
+    }
+}
 -(void)dealloc {
     if (_keyMonitor) [NSEvent removeMonitor:_keyMonitor];
 }
 -(instancetype)initWithFrame:(NSRect)frame {
     if ((self=[super initWithFrame:frame])) {
 
-        self.strip=[NSView new]; [self addSubview:self.strip];
+        self.strip=[TabStripView new]; [self addSubview:self.strip];
         self.address=[NSTextField new]; self.address.placeholderString=@"Search Google or type a URL";
         self.address.bordered=NO; self.address.drawsBackground=NO;
         self.address.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
@@ -337,6 +357,7 @@ NSView *ShellCreateNewTabView(void) {
         for (NSUInteger i=0;i<titles.count;i++) {
             NSButton *button=[NSButton buttonWithTitle:@"" target:self action:@selector(pageControl:)];
             button.image=[NSImage imageWithSystemSymbolName:titles[i] accessibilityDescription:nil];
+            button.image=[button.image imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:17 weight:NSFontWeightRegular]];
             button.imagePosition=NSImageOnly;
             button.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
             button.bordered=NO; button.contentTintColor=NSColor.whiteColor;
@@ -359,7 +380,7 @@ NSView *ShellCreateNewTabView(void) {
     CGFloat h=self.bounds.size.height,w=self.bounds.size.width;
     [shade(5,5,5) setFill]; NSRectFill(NSMakeRect(0,h-40,w,40));
     [shade(32,33,36) setFill];
-    NSBezierPath *bar=[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(120,h-81,MAX(20,w-132),36) xRadius:17 yRadius:17]; [bar fill];
+    NSBezierPath *bar=[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(120,h-81,MAX(20,w-174),36) xRadius:17 yRadius:17]; [bar fill];
     NSDictionary *indicator=@{NSFontAttributeName:[NSFont boldSystemFontOfSize:17],NSForegroundColorAttributeName:NSColor.whiteColor};
     [shade(53,53,53) setFill];
     [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(126,h-75,24,24)] fill];
@@ -374,6 +395,7 @@ NSView *ShellCreateNewTabView(void) {
 -(void)layout {
     [super layout];
     CGFloat w=self.bounds.size.width,h=self.bounds.size.height;
+    [self positionWindowButtons];
     self.strip.frame=NSMakeRect(0,h-40,MAX(0,w),40);
     self.address.frame=NSMakeRect(158,h-75,MAX(20,w-216),24);
     for (NSButton *button in self.subviews) if ([button isKindOfClass:NSButton.class] && button.tag >= 21 && button.tag <= 23)
@@ -388,7 +410,7 @@ NSView *ShellCreateNewTabView(void) {
     for (NSView *v in self.strip.subviews.copy) [v removeFromSuperview];
     CGFloat width=MIN(232,MAX(30,(self.strip.bounds.size.width-160)/MAX(1,self.tabs.count)));
     NSButton *search=[NSButton buttonWithTitle:@"⌄" target:self action:@selector(searchTabs:)];
-    search.bordered=NO; search.contentTintColor=NSColor.whiteColor; search.frame=NSMakeRect(90,0,32,34); [self.strip addSubview:search];
+    search.bordered=NO; search.contentTintColor=NSColor.whiteColor; search.frame=NSMakeRect(90,3,32,34); [self.strip addSubview:search];
     NSUInteger i=0;
     for (NSArray *t in self.tabs) {
         TabButton *b=[[TabButton alloc] initWithFrame:NSMakeRect(126+i*width,0,width,34)];
@@ -451,6 +473,8 @@ NSView *ShellCreateNewTabView(void) {
         button.font=[NSFont systemFontOfSize:13]; button.alignment=NSTextAlignmentLeft;
         if ([node[@"children"] isKindOfClass:NSArray.class]) {
             button.image=[NSImage imageWithSystemSymbolName:@"folder" accessibilityDescription:nil];
+            button.image=[button.image imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:15 weight:NSFontWeightRegular]];
+            button.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
             button.imagePosition=NSImageLeft;
         }
         button.frame=NSMakeRect(x,y,width,24); [self addSubview:button];
