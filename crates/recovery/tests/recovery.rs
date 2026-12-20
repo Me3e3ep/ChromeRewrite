@@ -1,0 +1,330 @@
+use contracts::{services::CheckpointStore, *};
+use rand::{rngs::OsRng, RngCore};
+use recovery::*;
+use std::{fs, path::PathBuf};
+use zeroize::Zeroizing;
+
+struct Keys(Option<u8>);
+impl KeyProvider for Keys {
+    fn key(&self) -> Result<Zeroizing<[u8; 32]>, Error> {
+        self.0
+            .map(|k| Zeroizing::new([k; 32]))
+            .ok_or(Error::KeyUnavailable)
+    }
+}
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        let mut id = [0u8; 16];
+        OsRng.fill_bytes(&mut id);
+        let path =
+            std::env::temp_dir().join(format!("recovery-test-{:032x}", u128::from_be_bytes(id)));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+    fn file(&self) -> PathBuf {
+        self.0.join("session")
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn page() -> PageKey {
+    PageKey {
+        tab: TabId(1),
+        load: LoadId(2),
+    }
+}
+fn identity() -> DraftIdentity {
+    DraftIdentity {
+        origin: "https://example.test".into(),
+        account: "account-a".into(),
+        conversation: "conversation-a".into(),
+        field: "composer".into(),
+    }
+}
+fn draft(text: &str) -> Draft {
+    Draft {
+        identity: identity(),
+        kind: FieldKind::SupportedDraft,
+        text: text.into(),
+    }
+}
+
+#[test]
+fn restart_identity_revision_and_newer_text() {
+    let tmp = Temp::new();
+    let mut store = RecoveryStore::new(tmp.file(), Keys(Some(7)));
+    assert_eq!(
+        store.save(&page(), Revision(3), draft("synthetic draft")),
+        SaveResult::Saved(page(), Revision(3))
+    );
+    let bytes = fs::read(tmp.file()).unwrap();
+    assert!(!bytes.windows(15).any(|s| s == b"synthetic draft"));
+    drop(store);
+    let mut store = RecoveryStore::new(tmp.file(), Keys(Some(7)));
+    assert_eq!(
+        store
+            .offer_draft(&page(), Revision(3), &identity(), "")
+            .unwrap()
+            .as_deref(),
+        Some("synthetic draft")
+    );
+    let mut other = identity();
+    other.account = "account-b".into();
+    assert_eq!(
+        store.offer_draft(&page(), Revision(3), &other, "").unwrap(),
+        None
+    );
+    other = identity();
+    other.conversation = "conversation-b".into();
+    assert_eq!(
+        store.offer_draft(&page(), Revision(3), &other, "").unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .offer_draft(&page(), Revision(3), &identity(), "new text")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .offer_draft(&page(), Revision(4), &identity(), "")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store.save_draft(&page(), Revision(2), draft("old")),
+        Err(Error::Stale)
+    );
+    store.discard(&page()).unwrap();
+    assert_eq!(
+        store
+            .offer_draft(&page(), Revision(3), &identity(), "")
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn unsupported_missing_key_and_corruption_fail_closed() {
+    let tmp = Temp::new();
+    let mut store = RecoveryStore::new(tmp.file(), Keys(Some(7)));
+    for kind in [
+        FieldKind::Password,
+        FieldKind::Payment,
+        FieldKind::AuthenticationCode,
+        FieldKind::Unsupported,
+    ] {
+        let mut d = draft("synthetic");
+        d.kind = kind;
+        assert_eq!(
+            store.save(&page(), Revision(1), d),
+            SaveResult::Failed(page())
+        );
+    }
+    store
+        .save_draft(&page(), Revision(1), draft("synthetic"))
+        .unwrap();
+    let mut locked = RecoveryStore::new(tmp.file(), Keys(None));
+    assert_eq!(
+        locked.save(&page(), Revision(2), draft("new")),
+        SaveResult::Failed(page())
+    );
+    assert!(matches!(
+        locked.restore_windows(),
+        Err(Error::KeyUnavailable)
+    ));
+    let mut bytes = fs::read(tmp.file()).unwrap();
+    bytes[20] ^= 1;
+    fs::write(tmp.file(), bytes).unwrap();
+    assert!(matches!(
+        store.restore_windows(),
+        Err(Error::Authentication)
+    ));
+    assert_eq!(
+        store.save(&page(), Revision(2), draft("new")),
+        SaveResult::Failed(page())
+    );
+}
+
+#[test]
+fn interrupted_write_and_window_navigation_roundtrip() {
+    let tmp = Temp::new();
+    let mut store = RecoveryStore::new(tmp.file(), Keys(Some(7)));
+    let windows = vec![WindowSnapshot {
+        id: WindowId(1),
+        selected: Some(TabId(1)),
+        groups: vec![],
+        tabs: vec![TabSnapshot {
+            id: TabId(1),
+            load: LoadId(2),
+            url: "https://example.test".into(),
+            title: "Example".into(),
+            group: None,
+            state: PageState::Ready,
+            revision: Revision(3),
+        }],
+    }];
+    store.save_windows(&windows).unwrap();
+    store
+        .save_navigation(
+            &page(),
+            Revision(3),
+            NavigationState {
+                back: vec!["https://example.test/a".into()],
+                current: "https://example.test/b".into(),
+                forward: vec![],
+                scroll_x: 0.0,
+                scroll_y: 200.0,
+                zoom: 1.5,
+                pdf_page: Some(2),
+            },
+        )
+        .unwrap();
+    // An abandoned temporary file models interruption before rename.
+    fs::write(tmp.0.join(".recovery-interrupted.tmp"), b"partial").unwrap();
+    drop(store);
+    let store = RecoveryStore::new(tmp.file(), Keys(Some(7)));
+    assert_eq!(store.restore_windows().unwrap(), windows);
+    assert_eq!(
+        store
+            .restore_navigation(&page(), Revision(3))
+            .unwrap()
+            .unwrap()
+            .pdf_page,
+        Some(2)
+    );
+    assert!(store
+        .restore_navigation(&page(), Revision(4))
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn pdf_navigation_changes_without_draft_edits() {
+    let tmp = Temp::new();
+    let mut store = RecoveryStore::new(tmp.file(), Keys(Some(7)));
+    let navigation = |page| NavigationState {
+        back: vec![],
+        current: "file:///synthetic.pdf".into(),
+        forward: vec![],
+        scroll_x: 0.0,
+        scroll_y: 0.0,
+        zoom: 1.0,
+        pdf_page: Some(page),
+    };
+    store
+        .save_navigation(&page(), Revision(0), navigation(1))
+        .unwrap();
+    store
+        .save_navigation(&page(), Revision(0), navigation(2))
+        .unwrap();
+    drop(store);
+    let store = RecoveryStore::new(tmp.file(), Keys(Some(7)));
+    assert_eq!(
+        store
+            .restore_navigation(&page(), Revision(0))
+            .unwrap()
+            .unwrap()
+            .pdf_page,
+        Some(2)
+    );
+}
+
+#[test]
+fn navigation_rejects_older_revision() {
+    let tmp = Temp::new();
+    let mut store = RecoveryStore::new(tmp.file(), Keys(Some(7)));
+    let nav = || NavigationState {
+        back: vec![],
+        current: "file:///synthetic.pdf".into(),
+        forward: vec![],
+        scroll_x: 0.0,
+        scroll_y: 0.0,
+        zoom: 1.0,
+        pdf_page: Some(2),
+    };
+    store.save_navigation(&page(), Revision(2), nav()).unwrap();
+    assert_eq!(
+        store.save_navigation(&page(), Revision(1), nav()),
+        Err(Error::Stale)
+    );
+}
+
+#[test]
+fn discarded_draft_cannot_be_resurrected_after_restart() {
+    let tmp = Temp::new();
+    let mut store = RecoveryStore::new(tmp.file(), Keys(Some(7)));
+    store
+        .save_draft(&page(), Revision(2), draft("synthetic"))
+        .unwrap();
+    store.discard(&page()).unwrap();
+    assert_eq!(
+        store.save_draft(&page(), Revision(2), draft("synthetic")),
+        Err(Error::Stale)
+    );
+    drop(store);
+    let mut store = RecoveryStore::new(tmp.file(), Keys(Some(7)));
+    assert_eq!(
+        store
+            .offer_draft(&page(), Revision(2), &identity(), "")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store.save_draft(&page(), Revision(1), draft("older")),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        store.save_draft(&page(), Revision(2), draft("delayed")),
+        Err(Error::Stale)
+    );
+    store
+        .save_draft(&page(), Revision(3), draft("new edit"))
+        .unwrap();
+    assert_eq!(
+        store
+            .offer_draft(&page(), Revision(3), &identity(), "")
+            .unwrap()
+            .as_deref(),
+        Some("new edit")
+    );
+}
+
+#[test]
+fn sequenced_navigation_rejects_delayed_callbacks_at_same_edit_revision() {
+    let tmp = Temp::new();
+    let mut store = RecoveryStore::new(tmp.file(), Keys(Some(7)));
+    let nav = |page| NavigationState {
+        back: vec![],
+        current: "file:///synthetic.pdf".into(),
+        forward: vec![],
+        scroll_x: 0.0,
+        scroll_y: 0.0,
+        zoom: 1.0,
+        pdf_page: Some(page),
+    };
+    store
+        .save_navigation_sequenced(&page(), Revision(0), 2, nav(2))
+        .unwrap();
+    assert_eq!(
+        store.save_navigation_sequenced(&page(), Revision(0), 1, nav(1)),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        store.save_navigation(&page(), Revision(0), nav(1)),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        store
+            .restore_navigation(&page(), Revision(0))
+            .unwrap()
+            .unwrap()
+            .pdf_page,
+        Some(2)
+    );
+}
