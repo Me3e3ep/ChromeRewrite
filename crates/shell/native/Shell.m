@@ -24,7 +24,7 @@ static void emit(NSArray *a) {
     else { puts(line.UTF8String); fflush(stdout); }
 }
 #import "Shell.h"
-
+#import "SiteIcons.h"
 static NSColor *shade(CGFloat r, CGFloat g, CGFloat b) {
     return [NSColor colorWithSRGBRed:r/255 green:g/255 blue:b/255 alpha:1];
 }
@@ -49,6 +49,37 @@ static void scrollDuringDrag(NSView *strip, NSEvent *event) {
     if (q.x<NSMinX(visible)+12) [strip scrollPoint:NSMakePoint(NSMinX(visible)-24,0)];
     else if (q.x>NSMaxX(visible)-12) [strip scrollPoint:NSMakePoint(NSMinX(visible)+24,0)];
 }
+// Bundled icons avoid network requests and retain a generic fallback for other hosts.
+static NSImage *siteIcon(NSURL *url) {
+    if (![url.scheme.lowercaseString isEqual:@"https"]) return nil;
+    NSString *host=url.host.lowercaseString;
+    if (!host.length) return nil;
+    if ([host hasPrefix:@"www."]) host=[host substringFromIndex:4];
+    static NSDictionary<NSString *,NSImage *> *icons;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableDictionary *loaded=[NSMutableDictionary dictionary];
+        NSDictionary *encoded=@{@"google.com":googleIconPNG,@"github.com":githubIconPNG,@"youtube.com":youtubeIconPNG};
+        for (NSString *key in encoded) {
+            NSData *data=[[NSData alloc] initWithBase64EncodedString:encoded[key] options:0];
+            NSImage *image=[[NSImage alloc] initWithData:data];
+            if (!image) continue;
+            if ([key isEqual:@"github.com"]) {
+                // The bundled monochrome mark is nearly black on inactive tabs.
+                NSImage *mark=image;
+                image=[NSImage imageWithSize:NSMakeSize(16,16) flipped:NO drawingHandler:^BOOL(NSRect rect) {
+                    [NSColor.whiteColor setFill];
+                    [[NSBezierPath bezierPathWithOvalInRect:rect] fill];
+                    [mark drawInRect:NSInsetRect(rect,1,1)];
+                    return YES;
+                }];
+            }
+            loaded[key]=image;
+        }
+        icons=[loaded copy];
+    });
+    return icons[host];
+}
 @interface TabStripView : NSView
 @end
 @implementation TabStripView
@@ -57,7 +88,7 @@ static void scrollDuringDrag(NSView *strip, NSEvent *event) {
 @interface TabButton : NSButton
 @property(nonatomic,weak) ShellView *shell;
 @property(nonatomic,copy) NSString *tid, *gid;
-@property(nonatomic) BOOL youtube;
+@property(nonatomic,strong) NSImage *siteImage;
 @property(nonatomic,strong) NSColor *groupColor;
 @property(nonatomic) BOOL hovered;
 @property(nonatomic) BOOL separator;
@@ -119,12 +150,8 @@ static void scrollDuringDrag(NSView *strip, NSEvent *event) {
         NSAffineTransform *shift=[NSAffineTransform transform];
         [shift translateXBy:r.size.width/2-27 yBy:0]; [shift concat];
     }
-    if (self.youtube) {
-        [shade(255,0,51) setFill];
-        [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(19,10,16,12) xRadius:3 yRadius:3] fill];
-        NSBezierPath *play=[NSBezierPath bezierPath]; [play moveToPoint:NSMakePoint(25,12)];
-        [play lineToPoint:NSMakePoint(25,20)]; [play lineToPoint:NSMakePoint(31,16)]; [play closePath];
-        [NSColor.whiteColor setFill]; [play fill];
+    if (self.siteImage) {
+        [self.siteImage drawInRect:NSMakeRect(19,8,16,16) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
     } else {
         [shade(190,195,200) setStroke];
         NSBezierPath *globe=[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(20,9,14,14)];
@@ -507,8 +534,10 @@ static CGFloat chipWidth(NSString *name) {
     for (NSNumber *kind in @[@(NSWindowCloseButton),@(NSWindowMiniaturizeButton),@(NSWindowZoomButton)]) {
         NSButton *button=[window standardWindowButton:kind.integerValue];
         if (!button.superview) continue;
-        NSPoint center=[button.superview convertPoint:NSMakePoint(0,NSMaxY(self.bounds)-20) fromView:self];
+        CGFloat x=kind.integerValue==NSWindowCloseButton ? 19 : kind.integerValue==NSWindowMiniaturizeButton ? 39 : 59;
+        NSPoint center=[button.superview convertPoint:NSMakePoint(x,NSMaxY(self.bounds)-20) fromView:self];
         NSRect frame=button.frame;
+        frame.origin.x=center.x-frame.size.width/2;
         frame.origin.y=center.y-frame.size.height/2;
         if (!NSEqualRects(button.frame,frame)) [button setFrame:frame];
     }
@@ -650,7 +679,7 @@ static CGFloat chipWidth(NSString *name) {
         if ([t[6] boolValue]) { i++; continue; }
         TabButton *b=[[TabButton alloc] initWithFrame:NSMakeRect(x,0,width,34)];
         b.shell=self; b.tid=t[0]; b.gid=t[5]; NSURL *url=[NSURL URLWithString:t[2]];
-        b.youtube=[url.scheme.lowercaseString isEqual:@"https"] && [url.host.lowercaseString isEqual:@"www.youtube.com"];
+        b.siteImage=siteIcon(url);
         b.separator=(i+1<self.tabs.count && ![self.tabs[i+1][0] isEqual:self.selected]); b.title=[t[1] length] ? t[1] : @"New Tab";
         if ([t[5] length]) {
             b.groupColor=groupColor(t[4]);

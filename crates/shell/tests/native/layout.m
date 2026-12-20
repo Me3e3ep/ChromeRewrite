@@ -41,11 +41,23 @@ static void checkToolbar(void) {
     [shell.siteButton performClick:nil];
     assert(clicks==2);
     for (NSButton *button in shell.fullscreenButtons) assert(button.hidden);
+    [shell apply:@[@"S",@"1",@"1",[NSString stringWithFormat:@"1|%@|%@|%@|%@|10|0",
+        encode(@"Source"),encode(@"https://github.com/"),encode(@"Work"),encode(@"blue")]]];
+    TabButton *member=(TabButton *)shell.strip.subviews.lastObject;
+    assert([member isKindOfClass:TabButton.class] && [member.gid isEqual:@"10"]);
+    assert(member.groupColor && member.siteImage);
+    assert(NSMinX(member.frame)>=NSMaxX(shell.strip.subviews.firstObject.frame));
 }
 
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
+        assert(siteIcon([NSURL URLWithString:@"https://github.com"]) != nil);
+        assert(siteIcon([NSURL URLWithString:@"https://www.google.com/"]) != nil);
+        assert(siteIcon([NSURL URLWithString:@"https:/missing-host"]) == nil);
+        assert(siteIcon([NSURL URLWithString:@"https://www.youtube.com/watch?v=sample"]) != nil);
+        assert(siteIcon([NSURL URLWithString:@"https://github.com.example.org"]) == nil);
+        assert(siteIcon([NSURL URLWithString:@"http://github.com"]) == nil);
         TabButton *tab=[[TabButton alloc] initWithFrame:NSMakeRect(0,0,30,34)];
         tab.hovered=YES;
         assert(NSIsEmptyRect(tab.closeRect));
