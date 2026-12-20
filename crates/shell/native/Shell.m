@@ -621,6 +621,16 @@ static CGFloat chipWidth(NSString *name) {
             button.accessibilityLabel=button.toolTip;
             [self addSubview:button];
         }
+        NSButton *star=[NSButton buttonWithTitle:@"" target:self action:@selector(bookmarkCurrent:)];
+        star.tag=31; star.bordered=NO; star.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        star.image=[NSImage imageWithSystemSymbolName:@"star" accessibilityDescription:@"Bookmark this tab"];
+        star.imagePosition=NSImageOnly; star.contentTintColor=NSColor.whiteColor;
+        star.toolTip=@"Bookmark this tab"; [self addSubview:star];
+        NSButton *profile=[NSButton buttonWithTitle:@"" target:self action:@selector(localProfile:)];
+        profile.tag=32; profile.bordered=NO; profile.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        profile.image=[NSImage imageWithSystemSymbolName:@"person.crop.circle" accessibilityDescription:@"Local profile"];
+        profile.imagePosition=NSImageOnly; profile.contentTintColor=NSColor.whiteColor;
+        profile.toolTip=@"Local profile"; [self addSubview:profile];
         self.bookmarkNodes=@[];
         NSButton *book=[NSButton buttonWithTitle:@"All Bookmarks" target:self action:@selector(bookmarks:)];
         book.bordered=NO; book.contentTintColor=NSColor.whiteColor; book.frame=NSMakeRect(16,0,130,20); book.tag=10; [self addSubview:book];
@@ -638,7 +648,7 @@ static CGFloat chipWidth(NSString *name) {
     CGFloat h=self.bounds.size.height,w=self.bounds.size.width;
     [shade(5,5,5) setFill]; NSRectFill(NSMakeRect(0,h-40,w,40));
     [shade(32,33,36) setFill];
-    NSBezierPath *bar=[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(120,h-81,MAX(20,w-174),36) xRadius:17 yRadius:17]; [bar fill];
+    NSBezierPath *bar=[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(120,h-81,MAX(20,w-230),36) xRadius:17 yRadius:17]; [bar fill];
     [shade(53,53,53) setFill];
     [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(126,h-75,24,24)] fill];
     if (self.address.currentEditor) {
@@ -658,9 +668,11 @@ static CGFloat chipWidth(NSString *name) {
         self.fullscreenButtons[i].frame=NSMakeRect(9+i*20,h-30,20,20);
     self.siteButton.frame=NSMakeRect(126,h-75,24,24);
     CGFloat textHeight=ceil(self.address.intrinsicContentSize.height);
-    self.address.frame=NSMakeRect(158,round(h-63-textHeight/2),MAX(20,w-216),textHeight);
+    self.address.frame=NSMakeRect(158,round(h-63-textHeight/2),MAX(20,w-248),textHeight);
     for (NSButton *button in self.subviews) if ([button isKindOfClass:NSButton.class] && button.tag >= 21 && button.tag <= 23)
         button.frame=NSMakeRect(7+(button.tag-21)*36,h-77,32,28);
+    [self viewWithTag:31].frame=NSMakeRect(w-140,h-77,28,28);
+    [self viewWithTag:32].frame=NSMakeRect(w-86,h-77,28,28);
     [self viewWithTag:30].frame=NSMakeRect(w-46,h-79,36,32);
     [self viewWithTag:10].frame=NSMakeRect(MAX(0,w-130),h-115,120,24);
     [self layoutBookmarks];
@@ -716,6 +728,7 @@ static CGFloat chipWidth(NSString *name) {
     self.lastVisibleSelection=self.selected;
 }
 -(void)apply:(NSArray *)p {
+    NSArray *oldTabs=self.tabs;
     NSString *old=self.selected;
     self.wid=p[1]; self.selected=p[2];
     NSMutableArray *tabs=[NSMutableArray array];
@@ -733,6 +746,20 @@ static CGFloat chipWidth(NSString *name) {
     self.siteButton.imagePosition=site ? NSImageOnly : NSNoImage;
     if (![old isEqual:self.selected] || !self.address.currentEditor) self.address.stringValue=url;
     [self rebuild];
+    if (oldTabs.count && !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
+        NSMutableSet *previous=[NSMutableSet set];
+        for (NSArray *tab in oldTabs) [previous addObject:tab[0]];
+        for (NSView *view in self.strip.subviews) {
+            if (![view isKindOfClass:TabButton.class]) continue;
+            TabButton *tab=(TabButton *)view;
+            if ([previous containsObject:tab.tid]) continue;
+            tab.alphaValue=0;
+            [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
+                context.duration=0.15;
+                tab.animator.alphaValue=1;
+            } completionHandler:nil];
+        }
+    }
     [self layoutBookmarks];
 }
 -(void)searchTabs:(id)sender {
@@ -804,6 +831,21 @@ static CGFloat chipWidth(NSString *name) {
 }
 -(void)openBookmark:(NSMenuItem *)item {
     if (self.selected.length) emit(@[@"nav",self.wid,self.selected,encode(item.representedObject)]);
+}
+-(void)localProfile:(NSButton *)sender {
+    NSMenu *menu=[NSMenu new];
+    NSMenuItem *heading=[[NSMenuItem alloc] initWithTitle:@"Local profile" action:nil keyEquivalent:@""];
+    heading.enabled=NO; [menu addItem:heading];
+    [menu addItem:NSMenuItem.separatorItem];
+    for (NSArray *entry in @[@[@"Save Tab Session",@"session-save"],@[@"Restore Saved Tabs",@"session-restore"],@[@"Tab Diagnostics",@"diagnostics"]]) {
+        NSMenuItem *item=[[NSMenuItem alloc] initWithTitle:entry[0] action:@selector(profileCommand:) keyEquivalent:@""];
+        item.target=self; item.representedObject=entry[1]; [menu addItem:item];
+    }
+    [menu popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:sender];
+}
+-(void)profileCommand:(NSMenuItem *)item { emit(@[item.representedObject]); }
+-(void)bookmarkCurrent:(id)sender {
+    if (self.wid.length && self.selected.length) emit(@[@"bookmark",self.wid]);
 }
 -(void)browserMenu:(NSButton *)sender {
     NSMenu *menu=[NSMenu new];
