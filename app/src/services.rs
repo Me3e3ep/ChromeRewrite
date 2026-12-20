@@ -284,7 +284,19 @@ impl Services {
                 .map_err(|_| "Unable to read the draft.")
         }
     }
-    pub fn observe(&mut self, windows: &[WindowSnapshot]) {
+    pub fn candidates(&self, simulate: bool) -> Vec<PageKey> {
+        let extra = if self.smoke && simulate {
+            memory::IDLE_THRESHOLD + std::time::Duration::from_secs(1)
+        } else {
+            std::time::Duration::ZERO
+        };
+        self.policy.candidates(self.start.elapsed() + extra)
+    }
+    pub fn observe_activity(
+        &mut self,
+        windows: &[WindowSnapshot],
+        activity: impl Fn(&PageKey) -> Activity,
+    ) {
         let mut live = HashSet::new();
         let now = self.start.elapsed();
         for w in windows {
@@ -296,10 +308,8 @@ impl Services {
                     tab: t.id,
                     load: t.load,
                 };
-                // Measure background time only. Pending native activity and draft
-                // verification, an idle candidate is never permission to release.
                 self.policy
-                    .observe(now, &key, w.selected == Some(t.id), &Activity::default());
+                    .observe(now, &key, w.selected == Some(t.id), &activity(&key));
                 live.insert(key);
             }
         }
@@ -325,7 +335,7 @@ impl Services {
         }
         self.metrics
             .record(now, Measurement::Tabs { loaded, unloaded });
-        format!("Loaded tabs: {loaded}\nUnloaded tabs: {unloaded}\nBackground over 5 minutes: {}\nRule string payload: {} bytes\nAutomatic release is off.",self.policy.candidates(now).len(),self.filter_bytes)
+        format!("Loaded tabs: {loaded}\nUnloaded tabs: {unloaded}\nIdle candidates over 5 minutes: {}\nRule string payload: {} bytes\nAutomatic release: read-only local PDFs only.",self.policy.candidates(now).len(),self.filter_bytes)
     }
 }
 impl Drop for Services {
@@ -436,6 +446,33 @@ mod tests {
     }
 
     #[test]
+    fn activity_and_foreground_tabs_are_excluded_from_idle_sweeps() {
+        let mut s = Services::new(true);
+        let mut tabs = tabs::Tabs::default();
+        tabs.command(contracts::Command::NewWindow);
+        let mut windows = tabs.windows();
+        let w = &mut windows[0];
+        w.tabs[0].state = PageState::Ready;
+        let key = PageKey {
+            tab: w.tabs[0].id,
+            load: w.tabs[0].load,
+        };
+        s.observe_activity(&windows, |_| Activity::default());
+        assert!(s.candidates(true).is_empty());
+        windows[0].selected = None;
+        s.observe_activity(&windows, |_| Activity {
+            playing: true,
+            ..Default::default()
+        });
+        assert!(s.candidates(true).is_empty());
+        s.observe_activity(&windows, |_| Activity::default());
+        assert!(s.candidates(false).is_empty());
+        assert_eq!(s.candidates(true), vec![key]);
+        s.observe_activity(&[], |_| Activity::default());
+        assert!(s.candidates(true).is_empty());
+    }
+
+    #[test]
     fn private_library_and_encrypted_window_round_trip() {
         let mut s = Services::new(true);
         let mut tabs = tabs::Tabs::default();
@@ -472,7 +509,7 @@ mod tests {
         );
         s.save(windows.clone()).unwrap();
         assert_eq!(s.restore().unwrap()[0].selected, windows[0].selected);
-        s.observe(&windows);
+        s.observe_activity(&windows, |_| Activity::default());
         assert!(s.diagnostics(&windows).contains("Loaded tabs: 1"));
     }
 }

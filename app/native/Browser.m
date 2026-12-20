@@ -53,7 +53,11 @@ void user_notice(const char *message) {
 @interface BrowserPage : NSObject <WKNavigationDelegate>
 @property uint64_t tab, load, generation;
 @property ReadingPosition stamp;
-@property BOOL checkedPosition;
+@property(nonatomic, strong) NSNumber *passiveDocument;
+@property(nonatomic, copy) NSString *backupChat, *backupAccount, *lastBackup;
+@property BOOL saving;
+- (void)stopBackup;
+@property BOOL checkedPosition, playing, streaming, checkingMedia, checkingResponse;
 @property(nonatomic, strong) NSView *view;
 @property(nonatomic, copy) NSString *address;
 @end
@@ -65,16 +69,29 @@ static NSMutableDictionary<NSString *, NSWindow *> *windows;
 static void checkSmoke(BrowserPage *page, NSString *title);
 
 @implementation BrowserPage
+- (void)stopBackup {
+    self.backupChat = nil;
+    self.backupAccount = nil;
+    self.lastBackup = nil;
+}
 - (void)detachWebView {
+    [self stopBackup];
     if (![self.view isKindOfClass:WKWebView.class]) return;
     WKWebView *web = (WKWebView *)self.view;
     [web removeObserver:self forKeyPath:@"title"];
+    [web removeObserver:self forKeyPath:@"URL"];
     web.navigationDelegate = nil;
     [web stopLoading];
 }
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
     change:(NSDictionary *)change context:(void *)context {
     WKWebView *web = object;
+    if ([keyPath isEqual:@"URL"]) {
+        self.generation++;
+        [self stopBackup];
+        self.streaming = NO;
+        return;
+    }
     if (web == self.view && web.title.length && web.URL) {
         self.address = web.URL.absoluteString;
         [self publish:web.title failed:NO];
@@ -93,6 +110,8 @@ static void checkSmoke(BrowserPage *page, NSString *title);
 }
 - (void)webView:(WKWebView *)web didCommitNavigation:(WKNavigation *)navigation {
     self.generation++;
+    [self stopBackup];
+    self.playing = self.streaming = NO;
     self.address = web.URL.absoluteString ?: self.address;
     [self publish:web.URL.host ?: @"Loading…" failed:NO];
 }
@@ -176,6 +195,7 @@ void page_open(uint64_t tab, uint64_t load, const char *raw) {
     WKWebView *web = [[WKWebView alloc] initWithFrame:NSMakeRect(0,0,800,600) configuration:config];
     web.navigationDelegate = page;
     page.view = web;
+    [web addObserver:page forKeyPath:@"URL" options:0 context:nil];
     [web addObserver:page forKeyPath:@"title" options:0 context:nil];
     if (smoke) {
         [web loadHTMLString:@"<title>Offline test</title><div contenteditable=true id=prompt-textarea>Offline draft</div>" baseURL:[NSURL URLWithString:@"https://chatgpt.com/c/offline-test"]];
@@ -198,6 +218,57 @@ static PDFView *attachedPDF(BrowserPage *page) {
     if (pdf.document.isLocked || !fingerprint(pdf.document.documentURL, &current) ||
         !sameFile(page.stamp, current)) return nil;
     return pdf;
+}
+
+// Reject interactive and encrypted documents even if PDFKit currently shows no
+// focused field. The host provides no annotation editor. Only links are passive.
+static bool passivePDF(PDFDocument *doc);
+bool pdf_eligible(uint64_t load) {
+    BrowserPage *page = pages[@(load)];
+    if (![page.view isKindOfClass:PDFView.class] || page.view.superview) return false;
+    PDFDocument *doc = ((PDFView *)page.view).document;
+    ReadingPosition current = {0};
+    if (!doc || doc.isLocked || doc.isEncrypted || doc.isFinding || !doc.pageCount ||
+        !fingerprint(doc.documentURL, &current) || !sameFile(page.stamp, current) ||
+        ![[NSFileManager defaultManager] isReadableFileAtPath:doc.documentURL.path]) return false;
+    // The source catalog is immutable. Recheck the live file and view above
+    // on every attempt, but walk a large page tree only once per load.
+    if (!page.passiveDocument) page.passiveDocument = @(passivePDF(doc));
+    return page.passiveDocument.boolValue;
+}
+
+static bool passivePDF(PDFDocument *doc) {
+    CGPDFDocumentRef source = doc.documentRef;
+    CGPDFDictionaryRef catalog = source ? CGPDFDocumentGetCatalog(source) : NULL;
+    CGPDFObjectRef value;
+    if (!catalog || CGPDFDictionaryGetObject(catalog, "AcroForm", &value)) return false;
+    for (NSUInteger i = 1; i <= doc.pageCount; i++) {
+        CGPDFPageRef pdfPage = CGPDFDocumentGetPage(source, i);
+        CGPDFDictionaryRef dict = pdfPage ? CGPDFPageGetDictionary(pdfPage) : NULL;
+        if (!dict) return false;
+        if (!CGPDFDictionaryGetObject(dict, "Annots", &value)) continue;
+        CGPDFArrayRef annotations;
+        if (!CGPDFDictionaryGetArray(dict, "Annots", &annotations)) return false;
+        for (size_t j = 0; j < CGPDFArrayGetCount(annotations); j++) {
+            CGPDFDictionaryRef annotation;
+            const char *type;
+            if (!CGPDFArrayGetDictionary(annotations, j, &annotation) ||
+                !CGPDFDictionaryGetName(annotation, "Subtype", &type) || strcmp(type,"Link")) return false;
+        }
+    }
+    return true;
+}
+
+uint32_t page_activity(uint64_t load) {
+    BrowserPage *page = pages[@(load)];
+    if (![page.view isKindOfClass:WKWebView.class]) return 0;
+    WKWebView *web = (WKWebView *)page.view;
+    uint32_t flags = (page.playing ? 1 : 0) | (web.loading ? 4 : 0) | (page.streaming ? 8 : 0);
+    if (@available(macOS 12.0, *)) {
+        if (web.cameraCaptureState != WKMediaCaptureStateNone ||
+            web.microphoneCaptureState != WKMediaCaptureStateNone) flags |= 2;
+    }
+    return flags;
 }
 
 // Address strings remain owned by the page for the duration of the Rust call.
@@ -320,10 +391,10 @@ void update_menus(const char *json) {
         ((ShellView *)w.contentView).bookmarkNodes = bookmarkTree;
 }
 
-// Only explicit menu actions may access a prompt. The local account label is
+// Prompt access requires explicit opt-in for this document. The local account label is
 // user-provided, so recovered text stays in native UI for manual review.
 static NSString *conversation(BrowserPage *page) {
-    if (![page.view isKindOfClass:WKWebView.class] || !page.view.superview ||
+    if (![page.view isKindOfClass:WKWebView.class] ||
         pages[@(page.load)] != page) return nil;
     WKWebView *web = (WKWebView *)page.view;
     NSString *url = web.URL.absoluteString;
@@ -335,6 +406,32 @@ static NSString *conversation(BrowserPage *page) {
     return chat;
 }
 
+static void sampleActivity(BrowserPage *page) {
+    if (![page.view isKindOfClass:WKWebView.class]) return;
+    WKWebView *web = (WKWebView *)page.view;
+    uint64_t generation = page.generation;
+    if (@available(macOS 12.0, *)) {
+        if (!page.checkingMedia) {
+            page.checkingMedia = YES;
+            [web requestMediaPlaybackStateWithCompletionHandler:^(WKMediaPlaybackState state) {
+                page.checkingMedia = NO;
+                if (generation == page.generation && pages[@(page.load)] == page)
+                    page.playing = state == WKMediaPlaybackStatePlaying;
+            }];
+        }
+    }
+    NSString *chat = conversation(page);
+    if (!chat) { page.streaming = NO; return; }
+    if (page.checkingResponse) return;
+    page.checkingResponse = YES;
+    [web evaluateJavaScript:@"!!document.querySelector('button[data-testid=stop-button]')"
+        inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id value, NSError *error) {
+            page.checkingResponse = NO;
+            if (generation == page.generation && [conversation(page) isEqual:chat])
+                page.streaming = error || [value boolValue];
+        }];
+}
+
 static void copyDraft(void *context, const char *text) {
     [(__bridge NSMutableString *)context setString:@(text)];
 }
@@ -343,7 +440,7 @@ static BOOL transferDraft(NSString *account, NSString *chat, NSString *text, NSM
     return draftAction(account.UTF8String, chat.UTF8String, text.UTF8String, (__bridge void *)review, copyDraft);
 }
 
-static void savePrompt(BrowserPage *page, NSString *account, NSString *chat, void (^done)(BOOL)) {
+static void readPrompt(BrowserPage *page, NSString *account, NSString *chat, BOOL automatic, void (^done)(BOOL)) {
     WKWebView *web = (WKWebView *)page.view;
     uint64_t generation = page.generation;
     uint64_t request = promptRequest;
@@ -355,19 +452,56 @@ static void savePrompt(BrowserPage *page, NSString *account, NSString *chat, voi
          "if (!e.getClientRects().length || e.closest('[autocomplete]:not([autocomplete=off]),[inert],[aria-hidden=true]') ||"
          "    e.querySelector('input,textarea,select,img,video,audio,[contenteditable=false]')) return null;"
          "const t = e.matches('textarea:enabled:not([readonly])') ? e.value :"
-         "    (e.matches('div[contenteditable=true]') && e.isContentEditable ? e.innerText : '');"
-         "return t.trim() && t.length <= 262144 && !t.includes(String.fromCharCode(0)) ? t : null;";
+         "    (e.matches('div[contenteditable=true]') && e.isContentEditable ? e.innerText : null);"
+         "return t !== null && t.length <= 262144 && !t.includes(String.fromCharCode(0)) ? (t.trim() ? t : '') : null;";
     [web callAsyncJavaScript:script arguments:@{@"expected":[@"https://chatgpt.com/c/" stringByAppendingString:chat]}
         inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id value, NSError *error) {
-            if (request != promptRequest) { done(NO); return; }
-            if (error || ![value isKindOfClass:NSString.class] || page.generation != generation ||
-                ![conversation(page) isEqual:chat]) {
-                if (!smoke) user_notice("No supported nonempty prompt found or the page changed. Keep this tab open.");
+            if (request != promptRequest || page.generation != generation ||
+                ![conversation(page) isEqual:chat] || (automatic && ![page.backupAccount isEqual:account])) {
                 done(NO);
                 return;
             }
-            done(transferDraft(account, chat, value, nil));
+            if (error || ![value isKindOfClass:NSString.class] || (!automatic && ![value length])) {
+                if (automatic) [page stopBackup];
+                if (!smoke) user_notice("Unable to back up this prompt. Check the editor and keep this tab open.");
+                done(NO);
+                return;
+            }
+            // Empty text can also mean a transient editor reset. Only explicit
+            // deletion may remove a saved prompt.
+            if (automatic && (![value length] || [page.lastBackup isEqual:value])) { done(YES); return; }
+            BOOL saved = transferDraft(account, chat, value, nil);
+            if (automatic) {
+                if (saved) page.lastBackup = value;
+                else [page stopBackup];
+            }
+            done(saved);
         }];
+}
+
+static void backupTick(BrowserPage *page, void (^done)(BOOL)) {
+    if (!page.backupChat || page.saving) return;
+    if (![conversation(page) isEqual:page.backupChat]) { [page stopBackup]; return; }
+    page.saving = YES;
+    readPrompt(page, page.backupAccount, page.backupChat, YES, ^(BOOL saved) {
+        page.saving = NO;
+        if (done) done(saved);
+    });
+}
+
+static void stopMatchingBackups(NSString *account, NSString *chat) {
+    promptRequest++;
+    for (BrowserPage *other in pages.allValues)
+        if ([other.backupChat isEqual:chat] && [other.backupAccount isEqual:account])
+            [other stopBackup];
+}
+
+static void beginBackup(BrowserPage *page, NSString *account, NSString *chat, void (^done)(BOOL)) {
+    stopMatchingBackups(account, chat);
+    [page stopBackup];
+    page.backupChat = chat;
+    page.backupAccount = account;
+    backupTick(page, done);
 }
 
 static void reviewPrompt(NSString *account, NSString *chat) {
@@ -389,7 +523,25 @@ static void reviewPrompt(NSString *account, NSString *chat) {
     [panel runModal];
 }
 
+static void finishSmoke(int code);
 static void checkPDF(ShellView *, NSView *);
+static void checkProtectedField(BrowserPage *page, NSString *chat, ShellView *shell,
+                                NSView *original, NSString *updated) {
+    [(WKWebView *)original evaluateJavaScript:
+        @"document.body.innerHTML = '<input type=password id=prompt-textarea value=secret>'"
+        completionHandler:^(id value, NSError *error) {
+            if (error) { finishSmoke(12); return; }
+            backupTick(page, ^(BOOL accepted) {
+                NSMutableString *kept = [NSMutableString string];
+                if (accepted || page.backupChat || !transferDraft(@"test", chat, nil, kept) ||
+                    ![kept isEqual:updated] || !transferDraft(@"test", chat, @"", nil)) {
+                    finishSmoke(13); return;
+                }
+                sampleActivity(page);
+                checkPDF(shell, original);
+            });
+        }];
+}
 static void finishSmoke(int code) {
     result = code;
     [NSApp stop:nil];
@@ -419,22 +571,29 @@ static void checkSmoke(BrowserPage *page, NSString *title) {
     }
     NSString *chat = conversation(page);
     if (!chat) { finishSmoke(10); return; }
-    savePrompt(page, @"test", chat, ^(BOOL saved) {
+    readPrompt(page, @"test", chat, NO, ^(BOOL saved) {
         NSMutableString *review = [NSMutableString string];
         if (!saved || !transferDraft(@"test", chat, nil, review) || ![review isEqual:@"Offline draft"]) {
             finishSmoke(11); return;
         }
-        [(WKWebView *)original evaluateJavaScript:
-            @"document.body.innerHTML = '<input type=password id=prompt-textarea value=secret>'"
-            completionHandler:^(id value, NSError *error) {
-                if (error) { finishSmoke(12); return; }
-                savePrompt(page, @"test", chat, ^(BOOL accepted) {
-                    NSMutableString *kept = [NSMutableString string];
-                    if (accepted || !transferDraft(@"test", chat, nil, kept) || ![kept isEqual:review] ||
-                        !transferDraft(@"test", chat, @"", nil)) { finishSmoke(13); return; }
-                    checkPDF(shell, original);
-                });
-            }];
+        beginBackup(page, @"test", chat, ^(BOOL enabled) {
+            if (!enabled) { finishSmoke(14); return; }
+            [(WKWebView *)original evaluateJavaScript:
+                @"document.querySelector('#prompt-textarea').innerText='Updated draft';"
+                 "document.body.insertAdjacentHTML('beforeend','<button data-testid=stop-button>Stop</button>')"
+                completionHandler:^(id value, NSError *error) {
+                    if (error) { finishSmoke(15); return; }
+                    sampleActivity(page);
+                    backupTick(page, ^(BOOL savedEdit) {
+                        NSMutableString *updated = [NSMutableString string];
+                        if (!savedEdit || !transferDraft(@"test",chat,nil,updated) ||
+                            ![updated isEqual:@"Updated draft"] || !(page_activity(page.load) & 8)) {
+                            finishSmoke(16); return;
+                        }
+                        checkProtectedField(page, chat, shell, original, updated);
+                    });
+                }];
+        });
     });
 }
 
@@ -451,45 +610,66 @@ static void checkPDF(ShellView *shell, NSView *original) {
     PDFDocument *second = [[PDFDocument alloc] initWithData:pdf];
     [doc insertPage:[second pageAtIndex:0] atIndex:1];
     if (![doc writeToFile:path]) { finishSmoke(3); return; }
+    NSString *webID = shell.selected;
     command([@"new\t" stringByAppendingString:shell.wid]);
     navigate(shell, path);
-    PDFView *viewer = (PDFView *)shell.content.subviews.firstObject;
-    BOOL opened = [viewer isKindOfClass:PDFView.class] && viewer.document.pageCount == 2;
-    if (opened) {
-        viewer.autoScales = NO;
-        viewer.scaleFactor = 1.5;
-        [viewer layoutDocumentView];
-        [viewer goToDestination:[[PDFDestination alloc] initWithPage:[viewer.document pageAtIndex:1]
-            atPoint:NSMakePoint(0,700)]];
-        PDFDestination *before = viewer.currentDestination;
-        command([NSString stringWithFormat:@"close\t%@\t%@", shell.wid,shell.selected]);
-        command(@"reopen");
-        PDFView *restored = (PDFView *)shell.content.subviews.firstObject;
-        opened = [restored isKindOfClass:PDFView.class] && restored != viewer &&
-            [restored.document indexForPage:restored.currentDestination.page] == 1 &&
-            fabs(restored.scaleFactor - 1.5) < 0.01 &&
-            fabs(before.point.y - restored.currentDestination.point.y) < 2;
-    }
-    command([NSString stringWithFormat:@"close\t%@\t%@", shell.wid,shell.selected]);
-    if (opened) {
-        opened = [doc.dataRepresentation writeToFile:path atomically:YES];
-        command(@"reopen");
-        PDFView *replacement = (PDFView *)shell.content.subviews.firstObject;
-        opened = opened && [replacement isKindOfClass:PDFView.class] && replacement.autoScales &&
-            [replacement.document indexForPage:replacement.currentDestination.page] == 0;
-        command([NSString stringWithFormat:@"close\t%@\t%@", shell.wid,shell.selected]);
-    }
-    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
-    BOOL resumed = original.superview == shell.content && pages.count == 1 && shell.tabs.count == 1;
-    if (opened && resumed) {
-        command(@"diagnostics");
-        command(@"session-restore");
-        if (windows.count != 2 || pages.count != 2 || original.superview != shell.content) {
-            finishSmoke(9); return;
+    // Wait for the normal PDF commit before advancing the policy clock.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        PDFView *viewer = (PDFView *)shell.content.subviews.firstObject;
+        BOOL opened = [viewer isKindOfClass:PDFView.class] && viewer.document.pageCount == 2;
+        if (opened) {
+            viewer.autoScales = NO;
+            viewer.scaleFactor = 1.5;
+            [viewer layoutDocumentView];
+            [viewer goToDestination:[[PDFDestination alloc] initWithPage:[viewer.document pageAtIndex:1]
+                atPoint:NSMakePoint(0,700)]];
+            PDFDestination *before = viewer.currentDestination;
+            NSString *pdfID = shell.selected;
+            command(@"simulate-idle");
+            BOOL protected = pages.count == 2 && viewer.superview == shell.content;
+            command([NSString stringWithFormat:@"select\t%@\t%@", shell.wid,webID]);
+            command(@"idle");
+            protected = protected && pages.count == 2 && original.superview == shell.content;
+            command(@"simulate-idle");
+            BOOL released = pages.count == 1 && shell.tabs.count == 2 && original.superview == shell.content;
+            command([NSString stringWithFormat:@"select\t%@\t%@", shell.wid,pdfID]);
+            PDFView *restored = (PDFView *)shell.content.subviews.firstObject;
+            opened = protected && released && [restored isKindOfClass:PDFView.class] && restored != viewer &&
+                [restored.document indexForPage:restored.currentDestination.page] == 1 &&
+                fabs(restored.scaleFactor - 1.5) < 0.01 &&
+                fabs(before.point.y - restored.currentDestination.point.y) < 2;
         }
-        puts("WebKit rules, prompt backup/review, history, bookmark, PDF position, tab return and session restore passed");
-    }
-    finishSmoke(opened && resumed ? 0 : 4);
+        command([NSString stringWithFormat:@"close\t%@\t%@", shell.wid,shell.selected]);
+        if (opened) {
+            PDFAnnotation *field = [[PDFAnnotation alloc] initWithBounds:NSMakeRect(20,20,100,40)
+                forType:PDFAnnotationSubtypeWidget withProperties:nil];
+            field.widgetFieldType = PDFAnnotationWidgetSubtypeText;
+            [[doc pageAtIndex:0] addAnnotation:field];
+            opened = [doc.dataRepresentation writeToFile:path atomically:YES];
+            command(@"reopen");
+            PDFView *replacement = (PDFView *)shell.content.subviews.firstObject;
+            opened = opened && [replacement isKindOfClass:PDFView.class] && replacement.autoScales &&
+                [replacement.document indexForPage:replacement.currentDestination.page] == 0;
+            NSString *formID = shell.selected;
+            command([NSString stringWithFormat:@"select\t%@\t%@", shell.wid,webID]);
+            BrowserPage *form = nil;
+            for (BrowserPage *candidate in pages.allValues)
+                if (candidate.view == replacement) form = candidate;
+            opened = opened && form && !pdf_eligible(form.load);
+            command([NSString stringWithFormat:@"close\t%@\t%@", shell.wid,formID]);
+        }
+        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+        BOOL resumed = original.superview == shell.content && pages.count == 1 && shell.tabs.count == 1;
+        if (opened && resumed) {
+            command(@"diagnostics");
+            command(@"session-restore");
+            if (windows.count != 2 || pages.count != 2 || original.superview != shell.content) {
+                finishSmoke(9); return;
+            }
+            puts("WebKit rules, automatic prompt backup, activity detection, history, bookmark, idle PDF unloading and restoration, tab return and session restore passed");
+        }
+        finishSmoke(opened && resumed ? 0 : 4);
+    });
 }
 
 @interface BrowserHost : NSObject <NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate>
@@ -512,7 +692,8 @@ static void checkPDF(ShellView *shell, NSView *original) {
     [edit.submenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
     [file.submenu addItemWithTitle:@"Bookmark This Tab" action:@selector(bookmark:) keyEquivalent:@"d"].target = self;
     [file.submenu addItem:[NSMenuItem separatorItem]];
-    NSArray *actions = @[@"Save ChatGPT Draft…", @"Review ChatGPT Draft…", @"Delete ChatGPT Draft…"];
+    NSArray *actions = @[@"Save ChatGPT Draft…", @"Review ChatGPT Draft…", @"Delete ChatGPT Draft…",
+                         @"Start Automatic ChatGPT Backup…", @"Stop Automatic ChatGPT Backup"];
     for (NSInteger i = 0; i < actions.count; i++) {
         NSMenuItem *item = [file.submenu addItemWithTitle:actions[i] action:@selector(prompt:) keyEquivalent:@""];
         item.target = self;
@@ -534,7 +715,16 @@ static void checkPDF(ShellView *shell, NSView *original) {
             fprintf(stderr,"Timed out waiting for WebKit\n"); finishSmoke(1);
         });
         navigate((ShellView *)windows.allValues.firstObject.contentView, @"https://example.invalid");
-    } else [NSApp activateIgnoringOtherApps:YES];
+    } else {
+        [NSTimer scheduledTimerWithTimeInterval:2 repeats:YES block:^(NSTimer *timer) {
+            for (BrowserPage *page in pages.allValues) backupTick(page, nil);
+        }];
+        [NSTimer scheduledTimerWithTimeInterval:5 repeats:YES block:^(NSTimer *timer) {
+            for (BrowserPage *page in pages.allValues) sampleActivity(page);
+            command(@"idle");
+        }];
+        [NSApp activateIgnoringOtherApps:YES];
+    }
 }
 - (void)bookmark:(id)sender {
     ShellView *shell = (ShellView *)NSApp.keyWindow.contentView;
@@ -545,6 +735,12 @@ static void checkPDF(ShellView *shell, NSView *original) {
     BrowserPage *page = nil;
     for (BrowserPage *candidate in pages.allValues)
         if (candidate.view.window == NSApp.keyWindow && candidate.view.superview) { page = candidate; break; }
+    if (item.tag == 4) {
+        promptRequest++;
+        [page stopBackup];
+        user_notice("Automatic backup is off for this tab.");
+        return;
+    }
     NSString *chat = conversation(page);
     if (!chat) { user_notice("Open an existing https://chatgpt.com/c/ conversation first."); return; }
     uint64_t generation = page.generation;
@@ -552,20 +748,29 @@ static void checkPDF(ShellView *shell, NSView *original) {
     panel.messageText = item.title;
     panel.informativeText = @"Enter a local account label. Use the same label for recovery. "
         "Saving replaces this conversation’s backup with plain prompt text only. Delete it manually after sending.";
+    if (item.tag == 3) panel.informativeText = @"Enter a local account label. Every two seconds, nonempty prompt text will replace the backup for this label and conversation until you stop or navigate. Delete the backup manually after sending.";
     NSTextField *label = [[NSTextField alloc] initWithFrame:NSMakeRect(0,0,320,26)];
     label.placeholderString = @"Account label";
     panel.accessoryView = label;
     panel.window.initialFirstResponder = label;
-    [panel addButtonWithTitle:(@[@"Save", @"Review", @"Delete"])[item.tag]];
+    [panel addButtonWithTitle:(@[@"Save", @"Review", @"Delete", @"Start"])[item.tag]];
     [panel addButtonWithTitle:@"Cancel"];
     if ([panel runModal] != NSAlertFirstButtonReturn) return;
     NSString *account = [label.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!account.length || page.generation != generation || ![conversation(page) isEqual:chat]) {
         user_notice("Enter a label and stay on the same conversation."); return;
     }
-    promptRequest++;
+    if (item.tag == 3) {
+        if (page.saving) { user_notice("A draft check is still running. Try again in a moment."); return; }
+        beginBackup(page, account, chat, ^(BOOL ok) {
+            if (ok) user_notice("Automatic prompt backup is on for this conversation.");
+        });
+        return;
+    }
+    if (item.tag == 2) stopMatchingBackups(account, chat);
+    if (item.tag == 0) promptRequest++;
     if (item.tag == 0) {
-        savePrompt(page, account, chat, ^(BOOL saved) { if (saved) user_notice("Prompt text saved locally."); });
+        readPrompt(page, account, chat, NO, ^(BOOL saved) { if (saved) user_notice("Prompt text saved locally."); });
     } else if (item.tag == 1) {
         reviewPrompt(account, chat);
     } else if (transferDraft(account, chat, @"", nil)) {

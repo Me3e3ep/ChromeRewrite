@@ -1,7 +1,7 @@
 //! AppKit owns the main loop. All callbacks arrive on the main thread.
 //! The native adapter copies borrowed strings and queues completions to avoid reentry.
 use crate::services::Services;
-use contracts::{Command, Effect, LoadId, PageKey, TabId};
+use contracts::{Activity, Command, Effect, LoadId, PageKey, PageRequest, SaveResult, TabId};
 use engine::{Backend, Engine};
 use recovery::{DraftIdentity, ReadingPosition};
 use shell::{parse_command, parse_page_control, render_line, PageControl};
@@ -31,6 +31,8 @@ unsafe extern "C" {
     fn update_menus(json: *const c_char);
     fn user_notice(message: *const c_char);
     fn page_open(tab: u64, load: u64, url: *const c_char);
+    fn page_activity(load: u64) -> u32;
+    fn pdf_eligible(load: u64) -> bool;
     fn pdf_capture(load: u64, pos: *mut ReadingPosition) -> *const c_char;
     fn pdf_pending(load: u64) -> *const c_char;
     fn pdf_restore(load: u64, pos: *const ReadingPosition);
@@ -40,12 +42,26 @@ unsafe extern "C" {
     fn dismiss_window(id: u64);
 }
 
+fn activity(key: &PageKey) -> Activity {
+    let flags = unsafe { page_activity(key.load.0) };
+    Activity {
+        playing: flags & 1 != 0,
+        call: flags & 2 != 0,
+        transferring: flags & 4 != 0,
+        streaming: flags & 8 != 0,
+        ..Default::default()
+    }
+}
+
 struct Native;
 impl Backend for Native {
     fn open(&mut self, key: &PageKey, url: &str) -> Result<(), String> {
         let url = CString::new(url).map_err(|_| "Invalid URL")?;
         unsafe { page_open(key.tab.0, key.load.0, url.as_ptr()) };
         Ok(())
+    }
+    fn capture(&self, key: &PageKey, _revision: contracts::Revision) -> Option<Vec<u8>> {
+        unsafe { pdf_eligible(key.load.0) }.then(Vec::new)
     }
     fn close(&mut self, key: &PageKey) -> Result<(), String> {
         unsafe { page_close(key.load.0) };
@@ -57,6 +73,8 @@ struct Browser {
     services: Services,
     tabs: Tabs,
     engine: Engine<Native>,
+    // Keep a tiny per-tab checkpoint even when multiple tabs read the same URL.
+    positions: std::collections::HashMap<TabId, (LoadId, String, ReadingPosition)>,
 }
 
 impl Browser {
@@ -74,21 +92,77 @@ impl Browser {
                 {
                     continue;
                 }
+                self.positions.remove(&t.id);
                 let mut pos = ReadingPosition::default();
                 let raw = unsafe { pdf_capture(t.load.0, &mut pos) };
                 if !raw.is_null() {
                     let url = unsafe { CStr::from_ptr(raw) }.to_string_lossy();
                     if !self.services.save_pdf(&url, pos) {
                         notice("Could not save PDF reading position. Check Keychain and profile access.");
-                        break;
+                        continue;
                     }
+                    self.positions.insert(t.id, (t.load, url.into_owned(), pos));
                 }
             }
         }
     }
+    fn sweep(&mut self, simulate: bool) {
+        let windows = self.tabs.windows();
+        self.services.observe_activity(&windows, activity);
+        for key in self.services.candidates(simulate) {
+            let Some((load, url, pos)) = self.positions.get(&key.tab) else {
+                continue;
+            };
+            if *load != key.load || !unsafe { pdf_eligible(load.0) } {
+                continue;
+            }
+            let Some(tab) = windows
+                .iter()
+                .filter(|w| w.selected != Some(key.tab))
+                .flat_map(|w| &w.tabs)
+                .find(|t| {
+                    t.id == key.tab
+                        && t.load == key.load
+                        && t.url == *url
+                        && t.state == contracts::PageState::Ready
+                })
+            else {
+                continue;
+            };
+            for event in self.engine.observe(
+                &key,
+                false,
+                activity(&key),
+                tab.revision,
+                Some(engine::PdfPosition {
+                    page: pos.page as usize,
+                    scale_milli: (pos.zoom * 1000.).round() as u32,
+                }),
+            ) {
+                self.tabs.event(event);
+            }
+            let requests = self.tabs.request_save(key.tab);
+            let [Effect::Page(PageRequest::Save(request, revision))] = requests.as_slice() else {
+                continue;
+            };
+            // Read the encrypted record back. A newer position for the same file,
+            // a failed write or a changed source must leave the view alive.
+            if request != &key
+                || self.services.pdf(url) != Some(*pos)
+                || !self.engine.confirm_saved(&key, *revision)
+            {
+                self.tabs.saved(SaveResult::Failed(key));
+                continue;
+            }
+            let effects = self.tabs.saved(SaveResult::Saved(key, *revision));
+            self.process(effects);
+        }
+    }
     fn render(&mut self) {
         let windows = self.tabs.windows();
-        self.services.observe(&windows);
+        self.services.observe_activity(&windows, activity);
+        self.positions
+            .retain(|id, _| windows.iter().any(|w| w.tabs.iter().any(|t| t.id == *id)));
         for w in windows {
             let selected = w.tabs.iter().find(|t| Some(t.id) == w.selected);
             if let Some(t) = selected {
@@ -97,7 +171,12 @@ impl Browser {
                 let raw = unsafe { pdf_pending(t.load.0) };
                 if !raw.is_null() {
                     let url = unsafe { CStr::from_ptr(raw) }.to_string_lossy();
-                    if let Some(pos) = self.services.pdf(&url) {
+                    let resume = self
+                        .positions
+                        .remove(&t.id)
+                        .filter(|(_, saved, _)| saved == &url)
+                        .map(|(_, _, pos)| pos);
+                    if let Some(pos) = resume.or_else(|| self.services.pdf(&url)) {
                         unsafe { pdf_restore(t.load.0, &pos) };
                     }
                 }
@@ -157,6 +236,8 @@ impl Browser {
                 self.services.bookmark(&t.url, &t.title)?;
                 self.menus();
             }
+            "idle" => self.sweep(false),
+            "simulate-idle" if smoke_mode() => self.sweep(true),
             "save-positions" => self.save_positions(self.tabs.windows(), false),
             "session-save" => {
                 self.save_positions(self.tabs.windows(), false);
@@ -168,7 +249,25 @@ impl Browser {
                 let effects = self.tabs.append_session(windows);
                 self.process(effects);
             }
-            "diagnostics" => notice(&self.services.diagnostics(&self.tabs.windows())),
+            "diagnostics" => {
+                let windows = self.tabs.windows();
+                self.services.observe_activity(&windows, activity);
+                let busy = windows
+                    .iter()
+                    .flat_map(|w| &w.tabs)
+                    .filter(|t| {
+                        activity(&PageKey {
+                            tab: t.id,
+                            load: t.load,
+                        })
+                        .busy()
+                    })
+                    .count();
+                notice(&format!(
+                    "{}\nTabs reporting activity: {busy}",
+                    self.services.diagnostics(&windows)
+                ));
+            }
             _ => {}
         }
         Ok(())
@@ -182,7 +281,7 @@ fn smoke_mode() -> bool {
     std::env::args().any(|a| a == "--smoke-test")
 }
 thread_local! {
-    static APP:RefCell<Browser>=RefCell::new(Browser{services:Services::new(smoke_mode()),tabs:Tabs::default(),engine:Engine::new(Native)});
+    static APP:RefCell<Browser>=RefCell::new(Browser{services:Services::new(smoke_mode()),tabs:Tabs::default(),engine:Engine::new(Native),positions:Default::default()});
 }
 
 // Only the native menu supplies these strings. Copy the reply synchronously
