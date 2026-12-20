@@ -101,20 +101,29 @@ impl Tabs {
             "about:blank".into(),
         )));
     }
-    fn remove_tab(&mut self, w: WindowId, tab: TabId) -> Option<TabSnapshot> {
+    fn remove_tab(
+        &mut self,
+        w: WindowId,
+        tab: TabId,
+        effects: &mut Vec<Effect>,
+    ) -> Option<TabSnapshot> {
         let win = self.windows.get_mut(&w)?;
         let i = win.tabs.iter().position(|t| t.id == tab)?;
         let t = win.tabs.remove(i);
-        if win.selected == Some(tab) {
-            win.selected = win
-                .tabs
+        let next = if win.selected == Some(tab) {
+            win.selected = None;
+            win.tabs
                 .get(i.min(win.tabs.len().saturating_sub(1)))
-                .map(|t| t.id);
-        }
+                .map(|t| t.id)
+        } else {
+            None
+        };
         win.groups
             .retain(|g| win.tabs.iter().any(|t| t.group == Some(g.id)));
         self.invalidate(tab);
-        self.activity.remove(&tab);
+        if let Some(next) = next {
+            self.select(w, next, effects);
+        }
         Some(t)
     }
     fn open_saved(&mut self, t: &mut TabSnapshot, effects: &mut Vec<Effect>) {
@@ -169,7 +178,8 @@ impl Tabs {
                     })
                 });
                 if let Some((i, g)) = info {
-                    if let Some(tab) = self.remove_tab(w, t) {
+                    if let Some(tab) = self.remove_tab(w, t, &mut e) {
+                        self.activity.remove(&t);
                         if tab.state != PageState::Unloaded {
                             e.push(Effect::Page(PageRequest::Close(PageKey {
                                 tab: t,
@@ -245,7 +255,7 @@ impl Tabs {
                             .and_then(|tab| win.groups.iter().find(|g| Some(g.id) == tab.group))
                             .cloned()
                     });
-                    if let Some(mut tab) = self.remove_tab(w, t) {
+                    if let Some(mut tab) = self.remove_tab(w, t, &mut e) {
                         let dest = self.windows.get_mut(&d).unwrap();
                         if let Some(g) = group {
                             if !dest.groups.iter().any(|x| x.id == g.id) {
@@ -256,8 +266,7 @@ impl Tabs {
                             .group
                             .filter(|id| dest.groups.iter().any(|g| g.id == *id));
                         dest.tabs.insert(index.min(dest.tabs.len()), tab);
-                        dest.selected = Some(t);
-                        self.invalidate(t);
+                        self.select(d, t, &mut e);
                     }
                 }
             }

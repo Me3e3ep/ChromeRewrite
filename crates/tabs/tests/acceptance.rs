@@ -168,3 +168,87 @@ fn activity_and_failed_save_protect_pages() {
     b.saved(SaveResult::Failed(k));
     assert_eq!(b.window(w).unwrap().tabs[0].state, PageState::Ready);
 }
+
+#[test]
+fn close_and_move_select_unloaded_neighbors_and_cancel_pending_saves() {
+    for moving in [false, true] {
+        let (mut b, w, a) = setup();
+        let ak = key(&b, w, a);
+        ready(&mut b, ak.clone());
+        b.command(Command::NewTab(w));
+        let c = selected(&b, w);
+        b.request_save(a);
+        b.saved(SaveResult::Saved(ak.clone(), Revision(0)));
+        b.event(EngineEvent::Released(ak.clone()));
+        let destination = if moving {
+            b.command(Command::NewWindow);
+            Some(b.windows()[1].id)
+        } else {
+            None
+        };
+        let effects = if let Some(d) = destination {
+            b.command(Command::MoveTo(w, c, d, 0))
+        } else {
+            b.command(Command::CloseTab(w, c))
+        };
+        assert_eq!(selected(&b, w), a);
+        assert_ne!(key(&b, w, a), ak);
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, Effect::Page(PageRequest::Open(k, _)) if k.tab == a)));
+    }
+
+    let (mut b, w, a) = setup();
+    let ak = key(&b, w, a);
+    ready(&mut b, ak.clone());
+    b.command(Command::NewTab(w));
+    let c = selected(&b, w);
+    b.request_save(a);
+    b.command(Command::CloseTab(w, c)); // auto-select a
+    b.command(Command::NewTab(w)); // background a again
+    assert!(b.saved(SaveResult::Saved(ak, Revision(0))).is_empty());
+}
+
+#[test]
+fn moving_unloaded_tab_resumes_and_playback_survives_move() {
+    let (mut b, w, a) = setup();
+    let ak = key(&b, w, a);
+    ready(&mut b, ak.clone());
+    b.command(Command::NewTab(w));
+    b.request_save(a);
+    b.saved(SaveResult::Saved(ak.clone(), Revision(0)));
+    b.event(EngineEvent::Released(ak.clone()));
+    b.command(Command::NewWindow);
+    let d = b.windows()[1].id;
+    let effects = b.command(Command::MoveTo(w, a, d, 0));
+    let resumed = key(&b, d, a);
+    assert_ne!(resumed, ak);
+    assert!(effects
+        .iter()
+        .any(|e| matches!(e, Effect::Page(PageRequest::Open(k, _)) if k == &resumed)));
+    ready(&mut b, resumed.clone());
+    b.event(EngineEvent::Activity(
+        resumed,
+        Activity {
+            playing: true,
+            ..Default::default()
+        },
+    ));
+    b.command(Command::MoveTo(d, a, w, 0));
+    b.command(Command::NewTab(w)); // select another tab
+    assert!(b.request_save(a).is_empty());
+}
+
+#[test]
+fn moving_selected_tab_cancels_pending_save_in_destination() {
+    let (mut b, w, a) = setup();
+    let ak = key(&b, w, a);
+    ready(&mut b, ak.clone());
+    b.command(Command::NewTab(w));
+    b.request_save(a);
+    b.command(Command::NewWindow);
+    let d = b.windows()[1].id;
+    b.command(Command::MoveTo(w, a, d, 0));
+    b.command(Command::NewTab(d));
+    assert!(b.saved(SaveResult::Saved(ak, Revision(0))).is_empty());
+}
