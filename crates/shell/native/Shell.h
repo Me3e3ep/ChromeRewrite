@@ -16,6 +16,7 @@ NSView *ShellCreateNewTabView(void);
 @property(nonatomic,copy) NSString *selected;
 @property(nonatomic,copy) NSArray *tabs;
 @property(nonatomic) BOOL stripFocus;
+@property(nonatomic,copy) NSString *focusedGroup;
 @property(nonatomic,strong) id keyMonitor;
 -(void)apply:(NSArray *)parts;
 -(BOOL)key:(NSEvent *)e;
