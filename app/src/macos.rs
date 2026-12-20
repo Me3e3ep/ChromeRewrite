@@ -27,6 +27,7 @@ unsafe extern "C" {
         draft: DraftAction,
         smoke: bool,
         rules: *const c_char,
+        youtube: *const c_char,
     ) -> i32;
     fn update_menus(json: *const c_char);
     fn user_notice(message: *const c_char);
@@ -34,6 +35,7 @@ unsafe extern "C" {
     fn page_activity(load: u64) -> u32;
     fn pdf_eligible(load: u64) -> bool;
     fn pdf_capture(load: u64, pos: *mut ReadingPosition) -> *const c_char;
+    fn pdf_park(load: u64, pos: *const ReadingPosition);
     fn pdf_pending(load: u64) -> *const c_char;
     fn pdf_restore(load: u64, pos: *const ReadingPosition);
     fn page_close(load: u64);
@@ -81,17 +83,15 @@ impl Browser {
     fn save_positions(&mut self, windows: Vec<contracts::WindowSnapshot>, leaving_only: bool) {
         for w in windows {
             if let Some(t) = w.tabs.iter().find(|t| Some(t.id) == w.selected) {
-                if leaving_only
-                    && self.tabs.window(w.id).is_some_and(|now| {
-                        now.selected == Some(t.id)
-                            && now
-                                .tabs
-                                .iter()
-                                .any(|tab| tab.id == t.id && tab.load == t.load)
-                    })
-                {
+                let retained = self.tabs.window(w.id).filter(|now| {
+                    now.tabs
+                        .iter()
+                        .any(|tab| tab.id == t.id && tab.load == t.load)
+                });
+                if leaving_only && retained.is_some_and(|now| now.selected == Some(t.id)) {
                     continue;
                 }
+                let park = leaving_only && retained.is_some();
                 self.positions.remove(&t.id);
                 let mut pos = ReadingPosition::default();
                 let raw = unsafe { pdf_capture(t.load.0, &mut pos) };
@@ -102,6 +102,9 @@ impl Browser {
                         continue;
                     }
                     self.positions.insert(t.id, (t.load, url.into_owned(), pos));
+                    if park {
+                        unsafe { pdf_park(t.load.0, &pos) };
+                    }
                 }
             }
         }
@@ -393,7 +396,17 @@ extern "C" fn report(
 pub fn run() {
     let smoke = smoke_mode();
     let rules = APP.with_borrow_mut(|app| CString::new(app.services.rules()).unwrap());
-    let status = unsafe { browser_run(command, report, draft, smoke, rules.as_ptr()) };
+    let youtube = CString::new(include_str!("../native/youtube.js")).unwrap();
+    let status = unsafe {
+        browser_run(
+            command,
+            report,
+            draft,
+            smoke,
+            rules.as_ptr(),
+            youtube.as_ptr(),
+        )
+    };
     if status != 0 {
         std::process::exit(status)
     }

@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1060" height="510" viewBox="0 0 1060 510" role="img" aria-labelledby="title desc">
+<title id="title">PDF-only memory test</title>
+<desc id="desc">In two separate runs with identical timing, the original browser host rose to over 430 MiB. The optimized host stayed under 64 MiB at sample times. Each run included three passes through five local PDFs.</desc>
+<rect width="1060" height="510" fill="white"/>
+<g font-family="Helvetica Neue, Arial, sans-serif" fill="#132d45">
+<text x="30" y="40" font-size="25" font-weight="700">Memory while cycling through five PDFs</text>
+<text x="30" y="68" font-size="16" fill="#50677b">Browser host footprint in MiB  ·  60 pages per file  ·  Page 15 at 125% zoom</text>
+<path d="M740 43h22" stroke="#a84f21" stroke-width="4"/><text x="770" y="48" font-size="16">Before</text>
+<path d="M858 43h22" stroke="#007b6d" stroke-width="4"/><text x="888" y="48" font-size="16">Optimized</text>
+<rect x="127.5" y="124" width="247.5" height="280" fill="#f2f6f9"/><text x="251.5" y="110" text-anchor="middle" font-size="15">First pass</text>
+<rect x="424.5" y="124" width="247.5" height="280" fill="#f2f6f9"/><text x="548.5" y="110" text-anchor="middle" font-size="15">Second pass</text>
+<rect x="721.5" y="124" width="247.5" height="280" fill="#f2f6f9"/><text x="845.5" y="110" text-anchor="middle" font-size="15">Third pass</text>
+<text x="63" y="409.0" text-anchor="end" font-size="14">0</text><path d="M78 404.0H1003" stroke="#dce4ed"/>
+<text x="63" y="353.0" text-anchor="end" font-size="14">100</text><path d="M78 348.0H1003" stroke="#dce4ed"/>
+<text x="63" y="297.0" text-anchor="end" font-size="14">200</text><path d="M78 292.0H1003" stroke="#dce4ed"/>
+<text x="63" y="240.99999999999997" text-anchor="end" font-size="14">300</text><path d="M78 235.99999999999997H1003" stroke="#dce4ed"/>
+<text x="63" y="184.99999999999997" text-anchor="end" font-size="14">400</text><path d="M78 179.99999999999997H1003" stroke="#dce4ed"/>
+<text x="63" y="129.0" text-anchor="end" font-size="14">500</text><path d="M78 124.0H1003" stroke="#dce4ed"/>
+<text x="78" y="432" text-anchor="middle" font-size="14">0s</text>
+<text x="210" y="432" text-anchor="middle" font-size="14">4s</text>
+<text x="342" y="432" text-anchor="middle" font-size="14">8s</text>
+<text x="474" y="432" text-anchor="middle" font-size="14">12s</text>
+<text x="606" y="432" text-anchor="middle" font-size="14">16s</text>
+<text x="738" y="432" text-anchor="middle" font-size="14">20s</text>
+<text x="870" y="432" text-anchor="middle" font-size="14">24s</text>
+<text x="1002" y="432" text-anchor="middle" font-size="14">28s</text>
+<polyline points="111,396.94 144,370.46 177,370.51 210,329.18 243,287.46 276,283.21 309,246.53 342,207.33 375,203.02 408,183.08 441,196.18 474,196.46 507,187.50 540,178.26 573,178.49 606,169.53 639,159.50 672,159.73 705,138.06 738,160.23 771,160.51 804,160.40 837,160.18 870,160.40 903,160.40 936,160.12 969,160.40 1002,137.89" fill="none" stroke="#a84f21" stroke-width="3.5" stroke-linejoin="round"/>
+<circle cx="111" cy="396.94" fill="#a84f21" r="3"/>
+<circle cx="144" cy="370.46" fill="#a84f21" r="3"/>
+<circle cx="177" cy="370.51" fill="#a84f21" r="3"/>
+<circle cx="210" cy="329.18" fill="#a84f21" r="3"/>
+<circle cx="243" cy="287.46" fill="#a84f21" r="3"/>
+<circle cx="276" cy="283.21" fill="#a84f21" r="3"/>
+<circle cx="309" cy="246.53" fill="#a84f21" r="3"/>
+<circle cx="342" cy="207.33" fill="#a84f21" r="3"/>
+<circle cx="375" cy="203.02" fill="#a84f21" r="3"/>
+<circle cx="408" cy="183.08" fill="#a84f21" r="3"/>
+<circle cx="441" cy="196.18" fill="#a84f21" r="3"/>
+<circle cx="474" cy="196.46" fill="#a84f21" r="3"/>
+<circle cx="507" cy="187.50" fill="#a84f21" r="3"/>
+<circle cx="540" cy="178.26" fill="#a84f21" r="3"/>
+<circle cx="573" cy="178.49" fill="#a84f21" r="3"/>
+<circle cx="606" cy="169.53" fill="#a84f21" r="3"/>
+<circle cx="639" cy="159.50" fill="#a84f21" r="3"/>
+<circle cx="672" cy="159.73" fill="#a84f21" r="3"/>
+<circle cx="705" cy="138.06" fill="#a84f21" r="3"/>
+<circle cx="738" cy="160.23" fill="#a84f21" r="3"/>
+<circle cx="771" cy="160.51" fill="#a84f21" r="3"/>
+<circle cx="804" cy="160.40" fill="#a84f21" r="3"/>
+<circle cx="837" cy="160.18" fill="#a84f21" r="3"/>
+<circle cx="870" cy="160.40" fill="#a84f21" r="3"/>
+<circle cx="903" cy="160.40" fill="#a84f21" r="3"/>
+<circle cx="936" cy="160.12" fill="#a84f21" r="3"/>
+<circle cx="969" cy="160.40" fill="#a84f21" r="3"/>
+<circle cx="1002" cy="137.89" fill="#a84f21" r="3"/>
+<polyline points="111,397.06 144,370.46 177,373.48 210,369.84 243,369.39 276,372.53 309,369.17 342,368.61 375,371.74 408,387.48 441,377.40 474,380.59 507,377.68 540,377.34 573,380.54 606,377.74 639,377.79 672,380.48 705,387.70 738,375.78 771,380.42 804,377.51 837,377.12 870,380.31 903,377.34 936,377.06 969,380.26 1002,386.92" fill="none" stroke="#007b6d" stroke-width="3.5" stroke-linejoin="round"/>
+<circle cx="111" cy="397.06" fill="#007b6d" r="3"/>
+<circle cx="144" cy="370.46" fill="#007b6d" r="3"/>
+<circle cx="177" cy="373.48" fill="#007b6d" r="3"/>
+<circle cx="210" cy="369.84" fill="#007b6d" r="3"/>
+<circle cx="243" cy="369.39" fill="#007b6d" r="3"/>
+<circle cx="276" cy="372.53" fill="#007b6d" r="3"/>
+<circle cx="309" cy="369.17" fill="#007b6d" r="3"/>
+<circle cx="342" cy="368.61" fill="#007b6d" r="3"/>
+<circle cx="375" cy="371.74" fill="#007b6d" r="3"/>
+<circle cx="408" cy="387.48" fill="#007b6d" r="3"/>
+<circle cx="441" cy="377.40" fill="#007b6d" r="3"/>
+<circle cx="474" cy="380.59" fill="#007b6d" r="3"/>
+<circle cx="507" cy="377.68" fill="#007b6d" r="3"/>
+<circle cx="540" cy="377.34" fill="#007b6d" r="3"/>
+<circle cx="573" cy="380.54" fill="#007b6d" r="3"/>
+<circle cx="606" cy="377.74" fill="#007b6d" r="3"/>
+<circle cx="639" cy="377.79" fill="#007b6d" r="3"/>
+<circle cx="672" cy="380.48" fill="#007b6d" r="3"/>
+<circle cx="705" cy="387.70" fill="#007b6d" r="3"/>
+<circle cx="738" cy="375.78" fill="#007b6d" r="3"/>
+<circle cx="771" cy="380.42" fill="#007b6d" r="3"/>
+<circle cx="804" cy="377.51" fill="#007b6d" r="3"/>
+<circle cx="837" cy="377.12" fill="#007b6d" r="3"/>
+<circle cx="870" cy="380.31" fill="#007b6d" r="3"/>
+<circle cx="903" cy="377.34" fill="#007b6d" r="3"/>
+<circle cx="936" cy="377.06" fill="#007b6d" r="3"/>
+<circle cx="969" cy="380.26" fill="#007b6d" r="3"/>
+<circle cx="1002" cy="386.92" fill="#007b6d" r="3"/>
+<text x="30" y="480" font-size="15" fill="#50677b">One run per build. Each document was visible for 1.5 seconds. Unshaded gaps include switches to a blank tab.</text></g></svg>
