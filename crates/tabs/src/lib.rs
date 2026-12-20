@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 enum Closed {
     Tab(WindowId, usize, TabSnapshot, Option<Group>),
     Window(WindowSnapshot),
+    Batch(Vec<Closed>),
 }
 
 #[derive(Default)]
@@ -152,6 +153,12 @@ impl Tabs {
             return;
         };
         win.selected = Some(tab);
+        let group = win.tabs[i].group;
+        for g in &mut win.groups {
+            if Some(g.id) == group {
+                g.collapsed = false;
+            }
+        }
         let unloaded = win.tabs[i].state == PageState::Unloaded;
         self.invalidate(tab);
         if unloaded {
@@ -215,6 +222,13 @@ impl Tabs {
             Command::Reopen => {
                 if let Some(item) = self.closed.pop() {
                     match item {
+                        Closed::Batch(items) => {
+                            // Undo removals in reverse so saved indices stay valid.
+                            for item in items.into_iter().rev() {
+                                self.closed.push(item);
+                                e.extend(self.command(Command::Reopen));
+                            }
+                        }
                         Closed::Window(mut w) => {
                             for t in &mut w.tabs {
                                 if t.state != PageState::Unloaded {
@@ -234,6 +248,13 @@ impl Tabs {
                             if let Some(g) = g {
                                 if !win.groups.iter().any(|x| x.id == g.id) {
                                     win.groups.push(g);
+                                }
+                            }
+                            if let Some(group) = t.group {
+                                for g in &mut win.groups {
+                                    if g.id == group {
+                                        g.collapsed = false;
+                                    }
                                 }
                             }
                             win.selected = Some(t.id);
@@ -302,7 +323,12 @@ impl Tabs {
                     let id = GroupId(self.id());
                     let win = self.windows.get_mut(&w).unwrap();
                     if win.tabs.iter().any(|t| ids.contains(&t.id)) {
-                        win.groups.push(Group { id, name, color });
+                        win.groups.push(Group {
+                            id,
+                            name,
+                            color,
+                            collapsed: false,
+                        });
                         for t in &mut win.tabs {
                             if ids.contains(&t.id) {
                                 t.group = Some(id);
@@ -310,6 +336,134 @@ impl Tabs {
                         }
                         win.groups
                             .retain(|g| win.tabs.iter().any(|t| t.group == Some(g.id)));
+                    }
+                }
+            }
+            Command::DropTab(w, t, index, group) => {
+                if let Some(win) = self.windows.get_mut(&w) {
+                    if group.is_none() || win.groups.iter().any(|g| Some(g.id) == group) {
+                        if let Some(i) = win.tabs.iter().position(|x| x.id == t) {
+                            let mut tab = win.tabs.remove(i);
+                            tab.group = group;
+                            win.tabs.insert(index.min(win.tabs.len()), tab);
+                            win.groups
+                                .retain(|g| win.tabs.iter().any(|x| x.group == Some(g.id)));
+                        }
+                    }
+                }
+            }
+            Command::JoinGroup(w, t, group) => {
+                if let Some(win) = self.windows.get_mut(&w) {
+                    if group.is_none() || win.groups.iter().any(|g| Some(g.id) == group) {
+                        if let Some(i) = win.tabs.iter().position(|x| x.id == t) {
+                            let mut tab = win.tabs.remove(i);
+                            tab.group = group;
+                            let pos = group
+                                .and_then(|g| win.tabs.iter().rposition(|x| x.group == Some(g)))
+                                .map_or(i.min(win.tabs.len()), |n| n + 1);
+                            win.tabs.insert(pos, tab);
+                            win.groups
+                                .retain(|g| win.tabs.iter().any(|x| x.group == Some(g.id)));
+                        }
+                    }
+                }
+            }
+            Command::EditGroup(w, g, name, color) => {
+                if let Some(group) = self
+                    .windows
+                    .get_mut(&w)
+                    .and_then(|win| win.groups.iter_mut().find(|x| x.id == g))
+                {
+                    group.name = name;
+                    group.color = color;
+                }
+            }
+            Command::CollapseGroup(w, g, collapsed) => {
+                if let Some(win) = self.windows.get_mut(&w) {
+                    if let Some(group) = win.groups.iter_mut().find(|x| x.id == g) {
+                        group.collapsed = collapsed;
+                    }
+                    if collapsed
+                        && win
+                            .tabs
+                            .iter()
+                            .any(|t| Some(t.id) == win.selected && t.group == Some(g))
+                    {
+                        let next = win
+                            .tabs
+                            .iter()
+                            .find(|t| {
+                                !win.groups
+                                    .iter()
+                                    .any(|h| Some(h.id) == t.group && h.collapsed)
+                            })
+                            .map(|t| t.id);
+                        if let Some(tab) = next {
+                            self.select(w, tab, &mut e);
+                        } else {
+                            // The host needs a visible selection to present the new strip.
+                            self.insert_blank(w, &mut e);
+                        }
+                    }
+                }
+            }
+            Command::Ungroup(w, g) => {
+                if let Some(win) = self.windows.get_mut(&w) {
+                    for t in &mut win.tabs {
+                        if t.group == Some(g) {
+                            t.group = None;
+                        }
+                    }
+                    win.groups.retain(|x| x.id != g);
+                }
+            }
+            Command::CloseGroup(w, g) => {
+                let ids: Vec<_> = self
+                    .windows
+                    .get(&w)
+                    .into_iter()
+                    .flat_map(|win| win.tabs.iter())
+                    .filter(|t| t.group == Some(g))
+                    .map(|t| t.id)
+                    .collect();
+                let start = self.closed.len();
+                for id in ids {
+                    e.extend(self.command(Command::CloseTab(w, id)));
+                }
+                let items = self.closed.split_off(start);
+                if !items.is_empty() {
+                    self.closed.push(Closed::Batch(items));
+                    if self.windows[&w].tabs.is_empty() {
+                        self.insert_blank(w, &mut e);
+                    }
+                }
+            }
+            Command::GroupTab(w, g) => {
+                if let Some(win) = self.windows.get_mut(&w) {
+                    if win.groups.iter().any(|x| x.id == g) {
+                        if let Some(i) = win.tabs.iter().rposition(|t| t.group == Some(g)) {
+                            let tab = TabId(self.id());
+                            let load = LoadId(self.id());
+                            let win = self.windows.get_mut(&w).unwrap();
+                            win.tabs.insert(
+                                i + 1,
+                                TabSnapshot {
+                                    id: tab,
+                                    load,
+                                    url: "about:blank".into(),
+                                    title: "New Tab".into(),
+                                    group: Some(g),
+                                    state: PageState::Loading,
+                                    revision: Revision(0),
+                                },
+                            );
+                            win.selected = Some(tab);
+                            win.groups.iter_mut().find(|x| x.id == g).unwrap().collapsed = false;
+                            e.push(Effect::Page(PageRequest::Open(
+                                PageKey { tab, load },
+                                "about:blank".into(),
+                            )));
+                        }
                     }
                 }
             }
@@ -327,6 +481,27 @@ impl Tabs {
                     }
                 }
             }
+        }
+        // Keep each group contiguous in the strip, preserving member order.
+        for win in self.windows.values_mut() {
+            if win.groups.is_empty() {
+                continue;
+            }
+            let mut first = HashMap::new();
+            let mut slots = HashMap::new();
+            for (index, tab) in win.tabs.iter().enumerate() {
+                if let Some(id) = tab.group {
+                    first.entry(id).or_insert(index);
+                    if Some(tab.id) == win.selected {
+                        if let Some(g) = win.groups.iter_mut().find(|g| g.id == id) {
+                            g.collapsed = false;
+                        }
+                    }
+                }
+                slots.insert(tab.id, tab.group.map_or(index, |id| first[&id]));
+            }
+            // Stable sort by the first member's slot. Ordered strips need no moves.
+            win.tabs.sort_by_key(|tab| slots[&tab.id]);
         }
         self.finish(&mut e);
         e

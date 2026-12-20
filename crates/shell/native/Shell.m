@@ -24,12 +24,31 @@ static void emit(NSArray *a) {
     else { puts(line.UTF8String); fflush(stdout); }
 }
 #import "Shell.h"
-#include "DragIndex.h"
+
 static NSColor *shade(CGFloat r, CGFloat g, CGFloat b) {
     return [NSColor colorWithSRGBRed:r/255 green:g/255 blue:b/255 alpha:1];
 }
 static NSColor *surface(void) { return shade(53,53,53); }
 // Empty tab-strip space remains available for dragging the native window.
+@interface StripViewport : NSClipView
+@end
+@implementation StripViewport
+-(void)scrollWheel:(NSEvent *)e {
+    CGFloat delta=fabs(e.scrollingDeltaX)>fabs(e.scrollingDeltaY) ? e.scrollingDeltaX : e.scrollingDeltaY;
+    NSPoint origin=self.bounds.origin;
+    origin.x-=delta*(e.hasPreciseScrollingDeltas ? 1 : 24);
+    [self scrollToPoint:[self constrainBoundsRect:NSMakeRect(origin.x,0,NSWidth(self.bounds),40)].origin];
+}
+@end
+// Count model tabs, including hidden members represented by one collapsed chip.
+static NSUInteger dropIndex(ShellView *shell, CGFloat x, NSString *skipTab, NSString *skipGroup);
+static void scrollDuringDrag(NSView *strip, NSEvent *event) {
+    NSPoint q=[strip convertPoint:event.locationInWindow fromView:nil];
+    NSRect visible=strip.visibleRect;
+    if (q.y<0 || q.y>40) return;
+    if (q.x<NSMinX(visible)+12) [strip scrollPoint:NSMakePoint(NSMinX(visible)-24,0)];
+    else if (q.x>NSMaxX(visible)-12) [strip scrollPoint:NSMakePoint(NSMinX(visible)+24,0)];
+}
 @interface TabStripView : NSView
 @end
 @implementation TabStripView
@@ -37,7 +56,7 @@ static NSColor *surface(void) { return shade(53,53,53); }
 @end
 @interface TabButton : NSButton
 @property(nonatomic,weak) ShellView *shell;
-@property(nonatomic,copy) NSString *tid;
+@property(nonatomic,copy) NSString *tid, *gid;
 @property(nonatomic) BOOL youtube;
 @property(nonatomic,strong) NSColor *groupColor;
 @property(nonatomic) BOOL hovered;
@@ -71,7 +90,6 @@ static NSColor *surface(void) { return shade(53,53,53); }
         [p curveToPoint:NSMakePoint(r.size.width-8,20) controlPoint1:NSMakePoint(r.size.width-12,34) controlPoint2:NSMakePoint(r.size.width-8,28)];
         [p lineToPoint:NSMakePoint(r.size.width-8,10)];
         [p curveToPoint:NSMakePoint(r.size.width,0) controlPoint1:NSMakePoint(r.size.width-8,4) controlPoint2:NSMakePoint(r.size.width-6,0)];
-        [p closePath];
         // NSButton uses a flipped coordinate system. Only mirror the silhouette.
         if (self.isFlipped) {
             NSAffineTransform *flip=[NSAffineTransform transform];
@@ -80,6 +98,14 @@ static NSColor *surface(void) { return shade(53,53,53); }
             [p transformUsingAffineTransform:flip];
         }
         [surface() setFill]; [p fill];
+        if (self.groupColor) {
+            // Leave the base open where the selected tab meets the toolbar.
+            NSAffineTransform *inset=[NSAffineTransform transform];
+            [inset translateXBy:0 yBy:1];
+            [inset scaleXBy:1 yBy:(NSHeight(r)-2)/NSHeight(r)];
+            [p transformUsingAffineTransform:inset];
+            [self.groupColor setStroke]; p.lineWidth=2; [p stroke];
+        }
     }
     if (!active && self.hovered) {
         [shade(40,40,40) setFill];
@@ -109,11 +135,15 @@ static NSColor *surface(void) { return shade(53,53,53); }
     }
     [NSGraphicsContext restoreGraphicsState];
     NSDictionary *attrs=@{NSFontAttributeName:[NSFont systemFontOfSize:13],NSForegroundColorAttributeName:NSColor.whiteColor};
-    [NSGraphicsContext saveGraphicsState];
-    NSRectClip(NSMakeRect(40,0,MAX(0,r.size.width-68),34));
-    [self.title drawAtPoint:NSMakePoint(42,9) withAttributes:attrs];
-    [NSGraphicsContext restoreGraphicsState];
-    if (self.groupColor) { [self.groupColor setFill]; NSRectFill(NSMakeRect(14,2,MAX(0,r.size.width-28),2)); }
+    CGFloat reserved=NSIsEmptyRect(self.closeRect) ? 12 : 32;
+    CGFloat titleWidth=NSWidth(r)-42-reserved;
+    if (titleWidth>=14) {
+        NSMutableParagraphStyle *style=[NSMutableParagraphStyle new];
+        style.lineBreakMode=NSLineBreakByTruncatingTail;
+        NSMutableDictionary *text=[attrs mutableCopy]; text[NSParagraphStyleAttributeName]=style;
+        [self.title drawInRect:NSMakeRect(42,9,titleWidth,18) withAttributes:text];
+    }
+    if (!active && self.groupColor) { [self.groupColor setFill]; NSRectFill(NSMakeRect(0,self.isFlipped ? NSHeight(r)-2 : 0,NSWidth(r),2)); }
     if (!NSIsEmptyRect(self.closeRect)) [@"×" drawAtPoint:NSMakePoint(r.size.width-26,9) withAttributes:attrs];
 }
 -(void)mouseDown:(NSEvent *)e {
@@ -121,36 +151,32 @@ static NSColor *surface(void) { return shade(53,53,53); }
     while (YES) {
         NSEvent *n=[self.window nextEventMatchingMask:NSEventMaskLeftMouseUp|NSEventMaskLeftMouseDragged];
         if (!n) return;
+        if (n.type==NSEventTypeLeftMouseDragged) scrollDuringDrag(self.shell.strip,n);
         if (n.type==NSEventTypeLeftMouseUp) {
             NSPoint p=n.locationInWindow;
             if (fabs(p.x-start.x)>5 || fabs(p.y-start.y)>5) {
                 NSPoint screen=[self.window convertPointToScreen:p];
-                for (NSWindow *w in NSApp.windows) {
+                for (NSWindow *w in NSApp.orderedWindows) {
                     if (![w isVisible] || !NSPointInRect(screen,w.frame) || ![w.contentView isKindOfClass:ShellView.class]) continue;
                     ShellView *dest=(ShellView *)w.contentView;
                     NSPoint q=[dest.strip convertPoint:[w convertPointFromScreen:screen] fromView:nil];
-                    NSMutableArray<NSNumber *> *centers=[NSMutableArray array];
-                    NSMutableArray<NSString *> *ids=[NSMutableArray array];
-                    for (NSView *v in dest.strip.subviews) if ([v isKindOfClass:TabButton.class]) {
-                        [centers addObject:@(NSMidX(v.frame))];
-                        [ids addObject:((TabButton *)v).tid];
-                    }
-                    size_t count=ids.count;
-                    double *positions=calloc(MAX(count,1),sizeof(double));
-                    const char **names=calloc(MAX(count,1),sizeof(char *));
-                    for (size_t i=0;i<count;i++) { positions[i]=centers[i].doubleValue; names[i]=ids[i].UTF8String; }
+                    if (!NSPointInRect(q,dest.strip.visibleRect)) break;
                     BOOL same=[dest.wid isEqual:self.shell.wid];
-                    NSUInteger index=shell_insertion_index(positions,names,count,self.tid.UTF8String,same,q.x);
-                    free(positions); free(names);
+                    NSUInteger index=dropIndex(dest,q.x,same ? self.tid : nil,nil);
                     if (same) {
-                        emit(@[@"move",dest.wid,self.tid,@(index).stringValue]);
+                        NSString *group=@"-";
+                        for (NSView *v in dest.strip.subviews) {
+                            if (NSPointInRect(q,v.frame) && v.identifier && [v.identifier hasPrefix:@"group:"]) group=[v.identifier substringFromIndex:6];
+                            if ([v isKindOfClass:TabButton.class] && NSPointInRect(q,v.frame)) group=((TabButton *)v).gid.length ? ((TabButton *)v).gid : @"-";
+                        }
+                        emit(@[@"drop",dest.wid,self.tid,@(index).stringValue,group]);
                     } else emit(@[@"moveto",self.shell.wid,self.tid,dest.wid,@(index).stringValue]);
                     break;
                 }
             } else if (NSPointInRect([self convertPoint:p fromView:nil],self.closeRect)) {
                 emit(@[@"close",self.shell.wid,self.tid]);
             } else {
-                self.shell.stripFocus=YES;
+                self.shell.stripFocus=YES; self.shell.focusedGroup=nil;
                 [self.window makeFirstResponder:self.shell];
                 emit(@[@"select",self.shell.wid,self.tid]);
             }
@@ -161,8 +187,30 @@ static NSColor *surface(void) { return shade(53,53,53); }
 -(void)otherMouseDown:(NSEvent *)e {
     if (e.buttonNumber==2) emit(@[@"close",self.shell.wid,self.tid]);
 }
+-(void)joinGroup:(NSMenuItem *)item {
+    if ([item.representedObject isEqual:@"new"]) emit(@[@"groupnew",self.shell.wid,self.tid,@"",@"626c7565"]);
+    else if ([item.representedObject isEqual:@"none"]) emit(@[@"ungrouptab",self.shell.wid,self.tid]);
+    else emit(@[@"groupjoin",self.shell.wid,self.tid,item.representedObject]);
+}
 -(void)rightMouseDown:(NSEvent *)e {
     NSMenu *m=[NSMenu new];
+    NSMenuItem *add=[[NSMenuItem alloc] initWithTitle:@"Add Tab to Group" action:nil keyEquivalent:@""];
+    NSMenu *groups=[NSMenu new]; add.submenu=groups; [m addItem:add];
+    NSMenuItem *fresh=[[NSMenuItem alloc] initWithTitle:@"New Group" action:@selector(joinGroup:) keyEquivalent:@""];
+    fresh.target=self; fresh.representedObject=@"new"; [groups addItem:fresh];
+    NSMutableSet *seen=[NSMutableSet set];
+    BOOL grouped=NO;
+    for (NSArray *t in self.shell.tabs) {
+        if ([t[0] isEqual:self.tid] && [t[5] length]) grouped=YES;
+        if (![t[5] length] || [seen containsObject:t[5]]) continue;
+        [seen addObject:t[5]];
+        NSMenuItem *entry=[[NSMenuItem alloc] initWithTitle:[t[3] length] ? t[3] : @"Unnamed group" action:@selector(joinGroup:) keyEquivalent:@""];
+        entry.target=self; entry.representedObject=t[5]; [groups addItem:entry];
+    }
+    if (grouped) {
+        NSMenuItem *remove=[[NSMenuItem alloc] initWithTitle:@"Remove Tab from Group" action:@selector(joinGroup:) keyEquivalent:@""];
+        remove.target=self; remove.representedObject=@"none"; [m addItem:remove];
+    }
     NSMenuItem *item=[[NSMenuItem alloc] initWithTitle:@"Close Tab" action:@selector(closeTab:) keyEquivalent:@""];
     item.target=self; [m addItem:item]; [NSMenu popUpContextMenu:m withEvent:e forView:self];
 }
@@ -314,7 +362,101 @@ static NSColor *surface(void) { return shade(53,53,53); }
 NSView *ShellCreateNewTabView(void) {
     return [[NewTabView alloc] initWithFrame:NSZeroRect];
 }
+static NSColor *groupColor(NSString *name) {
+    static NSDictionary *colors;
+    static dispatch_once_t once;
+    dispatch_once(&once,^{
+        colors=@{@"blue":shade(138,180,248),@"red":shade(242,139,130),
+                 @"green":shade(129,201,149),@"yellow":shade(253,214,99),
+                 @"purple":shade(197,138,249),@"orange":shade(252,173,112),
+                 @"pink":shade(255,139,203),@"cyan":shade(120,217,236)};
+    });
+    return colors[name.lowercaseString] ?: shade(189,193,198);
+}
+@interface GroupButton : NSButton
+@property(nonatomic,weak) ShellView *shell;
+@property(nonatomic,copy) NSString *gid, *label, *color;
+@property(nonatomic) BOOL collapsed;
+@end
+@implementation GroupButton
+-(void)drawRect:(NSRect)dirty {
+    [groupColor(self.color) setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds,2,7) xRadius:8 yRadius:8] fill];
+    if (!self.collapsed) {
+        NSRectFill(NSMakeRect(NSMidX(self.bounds),NSHeight(self.bounds)-2,NSWidth(self.bounds)/2,2));
+    }
+    NSMutableParagraphStyle *style=[NSMutableParagraphStyle new];
+    style.lineBreakMode=NSLineBreakByTruncatingTail; style.alignment=NSTextAlignmentCenter;
+    if (self.label.length) [self.label drawInRect:NSInsetRect(self.bounds,8,9) withAttributes:@{NSFontAttributeName:[NSFont systemFontOfSize:12],NSForegroundColorAttributeName:NSColor.blackColor,NSParagraphStyleAttributeName:style}];
+}
+-(void)toggle:(id)sender { self.shell.stripFocus=YES; self.shell.focusedGroup=self.gid; [self.window makeFirstResponder:self.shell]; emit(@[@"collapse",self.shell.wid,self.gid,self.collapsed ? @"false" : @"true"]); }
+-(void)edit:(id)sender {
+    NSAlert *alert=[NSAlert new]; alert.messageText=@"Edit tab group";
+    NSView *box=[[NSView alloc] initWithFrame:NSMakeRect(0,0,250,58)];
+    NSTextField *name=[[NSTextField alloc] initWithFrame:NSMakeRect(0,30,250,24)]; name.stringValue=self.label; name.placeholderString=@"Name group"; [box addSubview:name];
+    NSPopUpButton *colors=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(0,0,160,24)];
+    [colors addItemsWithTitles:@[@"blue",@"red",@"green",@"yellow",@"purple",@"orange",@"pink",@"cyan",@"gray"]]; [colors selectItemWithTitle:self.color]; [box addSubview:colors]; alert.accessoryView=box;
+    [alert addButtonWithTitle:@"Save"]; [alert addButtonWithTitle:@"Cancel"];
+    if ([alert runModal]==NSAlertFirstButtonReturn) emit(@[@"groupedit",self.shell.wid,self.gid,encode(name.stringValue),encode(colors.titleOfSelectedItem)]);
+}
+-(void)menuAction:(NSMenuItem *)item {
+    NSString *action=item.representedObject;
+    if ([action isEqual:@"edit"]) [self edit:nil];
+    else emit(@[action,self.shell.wid,self.gid]);
+}
+-(void)rightMouseDown:(NSEvent *)event {
+    NSMenu *menu=[NSMenu new];
+    NSArray *titles=@[@"Edit Group…",@"New Tab in Group",@"Ungroup",@"Close Group"];
+    NSArray *actions=@[@"edit",@"grouptab",@"ungroup",@"groupclose"];
+    for (NSUInteger i=0;i<titles.count;i++) {
+        NSMenuItem *item=[[NSMenuItem alloc] initWithTitle:titles[i] action:@selector(menuAction:) keyEquivalent:@""];
+        item.target=self; item.representedObject=actions[i]; [menu addItem:item];
+    }
+    [NSMenu popUpContextMenu:menu withEvent:event forView:self];
+}
+-(void)mouseDown:(NSEvent *)event {
+    NSPoint start=event.locationInWindow;
+    while (YES) {
+        NSEvent *next=[self.window nextEventMatchingMask:NSEventMaskLeftMouseUp|NSEventMaskLeftMouseDragged];
+        if (!next) return;
+        if (next.type != NSEventTypeLeftMouseUp) { scrollDuringDrag(self.shell.strip,next); continue; }
+        NSPoint p=next.locationInWindow;
+        if (fabs(p.x-start.x)<5 && fabs(p.y-start.y)<5) { [self toggle:nil]; return; }
+        NSPoint q=[self.shell.strip convertPoint:p fromView:nil];
+        if (!NSPointInRect(q,self.shell.strip.visibleRect)) return;
+        NSUInteger index=dropIndex(self.shell,q.x,nil,self.gid);
+        emit(@[@"groupmove",self.shell.wid,self.gid,@(index).stringValue]); return;
+    }
+}
+@end
+static NSUInteger dropIndex(ShellView *shell, CGFloat x, NSString *skipTab, NSString *skipGroup) {
+    NSMutableDictionary *tabs=[NSMutableDictionary dictionary], *groups=[NSMutableDictionary dictionary];
+    for (NSView *v in shell.strip.subviews) {
+        if ([v isKindOfClass:GroupButton.class]) groups[((GroupButton *)v).gid]=[NSValue valueWithRect:v.frame];
+        if ([v isKindOfClass:TabButton.class]) {
+            TabButton *tab=(TabButton *)v;
+            tabs[tab.tid]=[NSValue valueWithRect:v.frame];
+            if (tab.gid.length) groups[tab.gid]=[NSValue valueWithRect:NSUnionRect([groups[tab.gid] rectValue],v.frame)];
+        }
+    }
+    NSUInteger index=0;
+    for (NSArray *t in shell.tabs) {
+        if ([t[0] isEqual:skipTab] || [t[5] isEqual:skipGroup]) continue;
+        // Whole groups move past other groups as a unit, never through them.
+        NSValue *frame=[t[5] length] && (skipGroup || [t[6] boolValue]) ? groups[t[5]] : tabs[t[0]];
+        if (x>NSMidX(frame.rectValue)) index++;
+    }
+    return index;
+}
+static CGFloat chipWidth(NSString *name) {
+    return MIN(110,MAX(30,ceil([name sizeWithAttributes:@{NSFontAttributeName:[NSFont systemFontOfSize:12]}].width)+20));
+}
 @interface ShellView ()
+@property(nonatomic,strong) StripViewport *viewport;
+@property(nonatomic,strong) NSButton *plus, *tabSearch;
+@property(nonatomic,copy) NSString *lastVisibleSelection;
+@property(nonatomic) NSRect previousSelection;
+@property(nonatomic) CGFloat previousWidth;
 @property(nonatomic,copy) NSArray<NSButton *> *fullscreenButtons;
 @end
 @implementation ShellView
@@ -377,7 +519,14 @@ NSView *ShellCreateNewTabView(void) {
 -(instancetype)initWithFrame:(NSRect)frame {
     if ((self=[super initWithFrame:frame])) {
 
-        self.strip=[TabStripView new]; [self addSubview:self.strip];
+        self.viewport=[StripViewport new]; self.viewport.drawsBackground=NO;
+        if (@available(macOS 14.0,*)) self.viewport.clipsToBounds=YES;
+        self.strip=[TabStripView new]; self.viewport.documentView=self.strip; [self addSubview:self.viewport];
+        self.tabSearch=[NSButton buttonWithTitle:@"⌄" target:self action:@selector(searchTabs:)];
+        self.plus=[NSButton buttonWithTitle:@"+" target:self action:@selector(newTab:)];
+        for (NSButton *button in @[self.tabSearch,self.plus]) {
+            button.bordered=NO; button.contentTintColor=NSColor.whiteColor; [self addSubview:button];
+        }
         // AppKit retracts the native title bar in full screen.
         NSMutableArray *controls=[NSMutableArray array];
         NSArray *colors=@[shade(255,95,87),shade(37,37,37),shade(40,200,64)];
@@ -454,7 +603,8 @@ NSView *ShellCreateNewTabView(void) {
     [super layout];
     CGFloat w=self.bounds.size.width,h=self.bounds.size.height;
     [self positionWindowButtons];
-    self.strip.frame=NSMakeRect(0,h-40,MAX(0,w),40);
+    self.tabSearch.frame=NSMakeRect(90,h-37,32,34);
+    self.viewport.frame=NSMakeRect(126,h-40,MAX(0,w-162),40);
     for (NSUInteger i=0;i<self.fullscreenButtons.count;i++)
         self.fullscreenButtons[i].frame=NSMakeRect(9+i*20,h-30,20,20);
     self.siteButton.frame=NSMakeRect(126,h-75,24,24);
@@ -470,26 +620,51 @@ NSView *ShellCreateNewTabView(void) {
 }
 -(void)rebuild {
     for (NSView *v in self.strip.subviews.copy) [v removeFromSuperview];
-    CGFloat width=MIN(232,MAX(30,(self.strip.bounds.size.width-160)/MAX(1,self.tabs.count)));
-    NSButton *search=[NSButton buttonWithTitle:@"⌄" target:self action:@selector(searchTabs:)];
-    search.bordered=NO; search.contentTintColor=NSColor.whiteColor; search.frame=NSMakeRect(90,3,32,34); [self.strip addSubview:search];
-    NSUInteger i=0;
+    NSUInteger visible=0; CGFloat headers=0;
+    NSString *previous=@"";
     for (NSArray *t in self.tabs) {
-        TabButton *b=[[TabButton alloc] initWithFrame:NSMakeRect(126+i*width,0,width,34)];
-        b.shell=self; b.tid=t[0]; NSURL *url=[NSURL URLWithString:t[2]];
+        if ([t[5] length] && ![t[5] isEqual:previous]) headers+=chipWidth(t[3]);
+        if (![t[6] boolValue]) visible++;
+        previous=t[5];
+    }
+    CGFloat available=NSWidth(self.viewport.bounds);
+    CGFloat width=MIN(232,MAX(48,floor((available-headers)/MAX(1,visible))));
+    CGFloat length=headers+width*visible;
+    BOOL resized=self.previousWidth!=available;
+    self.previousWidth=available;
+    [self.strip setFrameSize:NSMakeSize(MAX(available,length),40)];
+    self.plus.frame=NSMakeRect(126+MIN(length,available),NSHeight(self.bounds)-40,36,34);
+    NSUInteger i=0;
+    CGFloat x=0;
+    NSView *selected=nil;
+    previous=@"";
+    for (NSArray *t in self.tabs) {
+        if ([t[5] length] && ![t[5] isEqual:previous]) {
+            CGFloat hw=chipWidth(t[3]);
+            GroupButton *g=[[GroupButton alloc] initWithFrame:NSMakeRect(x,0,hw,34)];
+            g.identifier=[@"group:" stringByAppendingString:t[5]];
+            g.shell=self; g.gid=t[5]; g.label=t[3]; g.color=t[4]; g.collapsed=[t[6] boolValue];
+            g.toolTip=[t[3] length] ? t[3] : @"Unnamed group"; g.target=g; g.action=@selector(toggle:); g.bordered=NO; [self.strip addSubview:g]; x+=hw;
+        }
+        previous=t[5];
+        if ([t[6] boolValue]) { i++; continue; }
+        TabButton *b=[[TabButton alloc] initWithFrame:NSMakeRect(x,0,width,34)];
+        b.shell=self; b.tid=t[0]; b.gid=t[5]; NSURL *url=[NSURL URLWithString:t[2]];
         b.youtube=[url.scheme.lowercaseString isEqual:@"https"] && [url.host.lowercaseString isEqual:@"www.youtube.com"];
         b.separator=(i+1<self.tabs.count && ![self.tabs[i+1][0] isEqual:self.selected]); b.title=[t[1] length] ? t[1] : @"New Tab";
-        if ([t[3] length]) {
-            NSDictionary *colors=@{@"blue":NSColor.systemBlueColor,@"red":NSColor.systemRedColor,@"green":NSColor.systemGreenColor,@"yellow":NSColor.systemYellowColor,@"purple":NSColor.systemPurpleColor};
-            b.groupColor=colors[[t[4] lowercaseString]] ?: NSColor.systemGrayColor;
+        if ([t[5] length]) {
+            b.groupColor=groupColor(t[4]);
             b.toolTip=t[3];
         }
+        if (width<120) b.toolTip=b.title;
         b.bordered=NO; b.lineBreakMode=NSLineBreakByTruncatingTail;
-        if ([b.tid isEqual:self.selected]) b.state=NSControlStateValueOn;
-        [self.strip addSubview:b]; i++;
+        if ([b.tid isEqual:self.selected]) { b.state=NSControlStateValueOn; selected=b; }
+        [self.strip addSubview:b]; i++; x+=width;
     }
-    NSButton *plus=[[NSButton alloc] initWithFrame:NSMakeRect(126+i*width,0,36,34)];
-    plus.bordered=NO; plus.contentTintColor=NSColor.whiteColor; plus.title=@"+"; plus.target=self; plus.action=@selector(newTab:); [self.strip addSubview:plus];
+    if (selected && (resized || !NSEqualRects(selected.frame,self.previousSelection) || ![self.lastVisibleSelection isEqual:self.selected]))
+        [self.strip scrollRectToVisible:selected.frame];
+    self.previousSelection=selected.frame;
+    self.lastVisibleSelection=self.selected;
 }
 -(void)apply:(NSArray *)p {
     NSString *old=self.selected;
@@ -497,7 +672,8 @@ NSView *ShellCreateNewTabView(void) {
     NSMutableArray *tabs=[NSMutableArray array];
     for (NSUInteger i=3;i<p.count;i++) {
         NSArray *f=[p[i] componentsSeparatedByString:@"|"];
-        if (f.count==5) [tabs addObject:@[f[0],decode(f[1]),decode(f[2]),decode(f[3]),decode(f[4])]];
+        if (f.count==7) [tabs addObject:@[f[0],decode(f[1]),decode(f[2]),decode(f[3]),decode(f[4]),f[5],f[6]]];
+        else if (f.count==5) [tabs addObject:@[f[0],decode(f[1]),decode(f[2]),decode(f[3]),decode(f[4]),@"",@"0"]];
     }
     self.tabs=tabs;
     NSString *url=@"";
@@ -519,7 +695,7 @@ NSView *ShellCreateNewTabView(void) {
     [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0,0) inView:sender];
 }
 -(void)chooseTab:(NSMenuItem *)item {
-    self.stripFocus=YES; [self.window makeFirstResponder:self];
+    self.stripFocus=YES; self.focusedGroup=nil; [self.window makeFirstResponder:self];
     emit(@[@"select",self.wid,item.representedObject]);
 }
 -(void)pageControl:(NSButton *)sender {
@@ -603,6 +779,31 @@ NSView *ShellCreateNewTabView(void) {
 -(BOOL)key:(NSEvent *)e {
     NSEventModifierFlags f=e.modifierFlags & (NSEventModifierFlagCommand|NSEventModifierFlagShift|NSEventModifierFlagOption|NSEventModifierFlagControl);
     NSString *c=e.charactersIgnoringModifiers.lowercaseString;
+    if (!f && self.stripFocus && self.window.firstResponder==self) {
+        NSArray *items=[self.strip.subviews filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSView *v, NSDictionary *bindings) {
+            return [v isKindOfClass:TabButton.class] || [v isKindOfClass:GroupButton.class];
+        }]];
+        items=[items sortedArrayUsingComparator:^NSComparisonResult(NSView *a, NSView *b) {
+            return NSMinX(a.frame)<NSMinX(b.frame) ? NSOrderedAscending : NSOrderedDescending;
+        }];
+        if (self.focusedGroup && (e.keyCode==36 || e.keyCode==49)) {
+            for (NSView *v in items) if ([v isKindOfClass:GroupButton.class] && [((GroupButton *)v).gid isEqual:self.focusedGroup]) { [(GroupButton *)v toggle:nil]; return YES; }
+        }
+        if (e.keyCode==123 || e.keyCode==124) {
+            NSInteger current=-1;
+            for (NSUInteger i=0;i<items.count;i++) {
+                NSView *v=items[i];
+                if (self.focusedGroup ? ([v isKindOfClass:GroupButton.class] && [((GroupButton *)v).gid isEqual:self.focusedGroup]) : ([v isKindOfClass:TabButton.class] && [((TabButton *)v).tid isEqual:self.selected])) current=i;
+            }
+            NSInteger next=current+(e.keyCode==123 ? -1 : 1);
+            if (next>=0 && next<(NSInteger)items.count) {
+                NSView *v=items[next];
+                if ([v isKindOfClass:GroupButton.class]) { self.focusedGroup=((GroupButton *)v).gid; [self.strip scrollRectToVisible:v.frame]; [self setNeedsDisplay:YES]; }
+                else { self.focusedGroup=nil; emit(@[@"select",self.wid,((TabButton *)v).tid]); }
+            }
+            return YES;
+        }
+    }
     if (f==NSEventModifierFlagCommand) {
         if ([c isEqual:@"t"]) { [self newTab:nil]; return YES; }
         if ([c isEqual:@"w"]) { if (self.selected.length) emit(@[@"close",self.wid,self.selected]); return YES; }

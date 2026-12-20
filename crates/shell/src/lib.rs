@@ -1,6 +1,6 @@
 //! Snapshot-driven macOS browser chrome. The native view owns no tab state.
 pub use contracts::{Command, WindowSnapshot};
-use contracts::{TabId, WindowId};
+use contracts::{GroupId, TabId, WindowId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
@@ -55,12 +55,14 @@ pub fn render_line(w: &WindowSnapshot) -> String {
     for t in &w.tabs {
         let group = t.group.and_then(|id| w.groups.iter().find(|g| g.id == id));
         fields.push(format!(
-            "{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}",
             t.id.0,
             hex(&t.title),
             hex(&t.url),
             group.map(|g| hex(&g.name)).unwrap_or_default(),
-            group.map(|g| hex(&g.color)).unwrap_or_default()
+            group.map(|g| hex(&g.color)).unwrap_or_default(),
+            group.map(|g| g.id.0.to_string()).unwrap_or_default(),
+            group.is_some_and(|g| g.collapsed) as u8
         ));
     }
     fields.join("\t")
@@ -93,6 +95,43 @@ pub fn parse_command(line: &str) -> Option<Command> {
             t()?,
             WindowId(p.get(3)?.parse().ok()?),
             p.get(4)?.parse().ok()?,
+        )),
+        "drop" => Some(Command::DropTab(
+            w()?,
+            t()?,
+            p.get(3)?.parse().ok()?,
+            p.get(4)?.parse().ok().map(GroupId),
+        )),
+        "groupnew" => Some(Command::SetGroup(
+            w()?,
+            vec![t()?],
+            unhex(p.get(3)?)?,
+            unhex(p.get(4)?)?,
+        )),
+        "groupjoin" => Some(Command::JoinGroup(
+            w()?,
+            t()?,
+            Some(GroupId(p.get(3)?.parse().ok()?)),
+        )),
+        "ungrouptab" => Some(Command::JoinGroup(w()?, t()?, None)),
+        "groupedit" => Some(Command::EditGroup(
+            w()?,
+            GroupId(p.get(2)?.parse().ok()?),
+            unhex(p.get(3)?)?,
+            unhex(p.get(4)?)?,
+        )),
+        "collapse" => Some(Command::CollapseGroup(
+            w()?,
+            GroupId(p.get(2)?.parse().ok()?),
+            p.get(3)?.parse().ok()?,
+        )),
+        "ungroup" => Some(Command::Ungroup(w()?, GroupId(p.get(2)?.parse().ok()?))),
+        "groupclose" => Some(Command::CloseGroup(w()?, GroupId(p.get(2)?.parse().ok()?))),
+        "grouptab" => Some(Command::GroupTab(w()?, GroupId(p.get(2)?.parse().ok()?))),
+        "groupmove" => Some(Command::MoveGroup(
+            w()?,
+            GroupId(p.get(2)?.parse().ok()?),
+            p.get(3)?.parse().ok()?,
         )),
         "nav" => Some(Command::Navigate(t()?, unhex(p.get(3)?)?)),
         _ => None,

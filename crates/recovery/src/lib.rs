@@ -144,6 +144,8 @@ struct WindowRecord {
     id: u64,
     selected: Option<u64>,
     groups: Vec<(u64, String, String)>,
+    #[serde(default)]
+    collapsed: Vec<u64>,
     tabs: Vec<TabRecord>,
 }
 
@@ -164,6 +166,12 @@ impl From<&WindowSnapshot> for WindowRecord {
         Self {
             id: w.id.0,
             selected: w.selected.map(|x| x.0),
+            collapsed: w
+                .groups
+                .iter()
+                .filter(|g| g.collapsed)
+                .map(|g| g.id.0)
+                .collect(),
             groups: w
                 .groups
                 .iter()
@@ -231,6 +239,7 @@ impl TryFrom<WindowRecord> for WindowSnapshot {
                     id: GroupId(id),
                     name,
                     color,
+                    collapsed: w.collapsed.contains(&id),
                 })
                 .collect(),
         })

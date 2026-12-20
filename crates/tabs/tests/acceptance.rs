@@ -317,3 +317,92 @@ fn append_session_keeps_current_work_and_loads_only_selected_tabs() {
     assert_eq!(new.tabs[0].state, PageState::Unloaded);
     assert_eq!(new.tabs[1].state, PageState::Loading);
 }
+
+#[test]
+fn group_lifecycle_uses_ids_and_restores_as_a_batch() {
+    let (mut tabs, w, first) = setup();
+    tabs.command(Command::NewTab(w));
+    let second = selected(&tabs, w);
+    tabs.command(Command::NewTab(w));
+    let third = selected(&tabs, w);
+    tabs.command(Command::SetGroup(w, vec![first], "".into(), "blue".into()));
+    tabs.command(Command::SetGroup(w, vec![second], "".into(), "red".into()));
+    let groups = tabs.window(w).unwrap().groups.clone();
+    assert_ne!(groups[0].id, groups[1].id);
+    let g = groups[0].id;
+    tabs.command(Command::JoinGroup(w, third, Some(g)));
+    tabs.command(Command::EditGroup(w, g, "Work".into(), "green".into()));
+    tabs.command(Command::CollapseGroup(w, g, true));
+    assert!(
+        tabs.window(w)
+            .unwrap()
+            .groups
+            .iter()
+            .find(|x| x.id == g)
+            .unwrap()
+            .collapsed
+    );
+    tabs.command(Command::Select(w, first));
+    assert!(
+        !tabs
+            .window(w)
+            .unwrap()
+            .groups
+            .iter()
+            .find(|x| x.id == g)
+            .unwrap()
+            .collapsed
+    );
+    tabs.command(Command::CloseGroup(w, g));
+    assert_eq!(tabs.window(w).unwrap().tabs.len(), 1);
+    tabs.command(Command::Reopen);
+    assert_eq!(tabs.window(w).unwrap().tabs.len(), 3);
+    tabs.command(Command::Ungroup(w, g));
+    assert!(tabs
+        .window(w)
+        .unwrap()
+        .tabs
+        .iter()
+        .any(|t| t.id == first && t.group.is_none()));
+    assert!(tabs
+        .window(w)
+        .unwrap()
+        .tabs
+        .iter()
+        .any(|t| t.id == third && t.group.is_none()));
+}
+
+#[test]
+fn collapsed_groups_keep_a_visible_selection_and_drag_order() {
+    let (mut tabs, w, a) = setup();
+    tabs.command(Command::NewTab(w));
+    let b = selected(&tabs, w);
+    tabs.command(Command::SetGroup(
+        w,
+        vec![a, b],
+        "Study".into(),
+        "cyan".into(),
+    ));
+    let g = tabs.window(w).unwrap().groups[0].id;
+    tabs.command(Command::CollapseGroup(w, g, true));
+    let c = selected(&tabs, w);
+    assert_ne!(c, a);
+    assert_ne!(c, b);
+    assert!(tabs.window(w).unwrap().groups[0].collapsed);
+    tabs.command(Command::DropTab(w, c, 2, Some(g)));
+    assert!(!tabs.window(w).unwrap().groups[0].collapsed);
+    tabs.command(Command::DropTab(w, c, 0, None));
+    tabs.command(Command::MoveGroup(w, g, 0));
+    let order = |t: &Tabs| {
+        t.window(w)
+            .unwrap()
+            .tabs
+            .iter()
+            .map(|x| x.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(order(&tabs), vec![a, b, c]);
+    tabs.command(Command::CloseGroup(w, g));
+    tabs.command(Command::Reopen);
+    assert_eq!(order(&tabs), vec![a, b, c]);
+}

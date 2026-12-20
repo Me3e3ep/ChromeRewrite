@@ -49,6 +49,7 @@ pub struct Group {
     pub id: GroupId,
     pub name: String,
     pub color: String,
+    pub collapsed: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowSnapshot {
@@ -70,6 +71,13 @@ pub enum Command {
     Navigate(TabId, String),
     SetGroup(WindowId, Vec<TabId>, String, String),
     MoveGroup(WindowId, GroupId, usize),
+    JoinGroup(WindowId, TabId, Option<GroupId>),
+    DropTab(WindowId, TabId, usize, Option<GroupId>),
+    EditGroup(WindowId, GroupId, String, String),
+    CollapseGroup(WindowId, GroupId, bool),
+    Ungroup(WindowId, GroupId),
+    CloseGroup(WindowId, GroupId),
+    GroupTab(WindowId, GroupId),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PageRequest {
