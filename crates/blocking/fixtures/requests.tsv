@@ -1,0 +1,7 @@
+https://study.example	https://cdn.study.example/video	media	allow
+https://study.example	https://pixel.tracker.example/pixel	image	block
+https://study.example	https://ads.example/script.js	script	block
+https://study.example	https://notads.example/script.js	script	allow
+https://study.example	https://ads.example/	document	allow
+https://study.example	https://accounts.google.com/	script	allow
+https://study.example	https://googlevideo.com/video	media	allow
