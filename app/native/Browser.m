@@ -33,9 +33,10 @@ typedef void (*PageReport)(uint64_t, uint64_t, const char *, const char *, bool,
 static PageReport report;
 static ShellCommandSink sendCommand;
 static bool smoke;
+static int webTest;
 static int result;
 static WKContentRuleList *activeRules;
-static WKUserScript *youtubeScript;
+static WKUserScript *youtubeScript, *passiveScript;
 static NSArray *bookmarkTree;
 static NSArray *recentPages;
 static NSMenu *historyMenu;
@@ -58,7 +59,8 @@ void user_notice(const char *message) {
 @property BOOL parkedAutoScales;
 @property(nonatomic, strong) NSNumber *passiveDocument;
 @property(nonatomic, copy) NSString *backupChat, *backupAccount, *lastBackup;
-@property BOOL saving;
+@property BOOL saving, finished, unsafeNavigation, approved;
+@property uint64_t probe, approvedGeneration;
 - (void)stopBackup;
 @property BOOL checkedPosition, playing, streaming, checkingMedia, checkingResponse;
 @property(nonatomic, strong) NSView *view;
@@ -113,12 +115,14 @@ static void checkSmoke(BrowserPage *page, NSString *title);
 }
 - (void)webView:(WKWebView *)web didCommitNavigation:(WKNavigation *)navigation {
     self.generation++;
+    self.finished = NO;
     [self stopBackup];
     self.playing = self.streaming = NO;
     self.address = web.URL.absoluteString ?: self.address;
     [self publish:web.URL.host ?: @"Loading…" failed:NO];
 }
 - (void)webView:(WKWebView *)web didFinishNavigation:(WKNavigation *)navigation {
+    self.finished = YES;
     self.address = web.URL.absoluteString ?: self.address;
     [self publish:web.title.length ? web.title : (web.URL.host ?: @"New Tab") failed:NO visit:YES];
 }
@@ -138,6 +142,10 @@ static void checkSmoke(BrowserPage *page, NSString *title);
 }
 - (void)webView:(WKWebView *)web decidePolicyForNavigationAction:(WKNavigationAction *)action
   decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
+    self.generation++;
+    if (!action.targetFrame.mainFrame || ![action.request.HTTPMethod isEqual:@"GET"] ||
+        action.request.HTTPBody || action.request.HTTPBodyStream || action.shouldPerformDownload ||
+        self.finished) self.unsafeNavigation = YES;
     NSString *scheme = action.request.URL.scheme.lowercaseString;
     BOOL ok = [@[@"http", @"https", @"about"] containsObject:scheme];
     if (ok && !action.targetFrame) {
@@ -194,6 +202,7 @@ void page_open(uint64_t tab, uint64_t load, const char *raw) {
     }
     WKWebViewConfiguration *config = [WKWebViewConfiguration new];
     if (smoke) config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
+    [config.userContentController addUserScript:passiveScript];
     [config.userContentController addUserScript:youtubeScript];
     if (activeRules) [config.userContentController addContentRuleList:activeRules];
     WKWebView *web = [[WKWebView alloc] initWithFrame:NSMakeRect(0,0,800,600) configuration:config];
@@ -201,6 +210,12 @@ void page_open(uint64_t tab, uint64_t load, const char *raw) {
     page.view = web;
     [web addObserver:page forKeyPath:@"URL" options:0 context:nil];
     [web addObserver:page forKeyPath:@"title" options:0 context:nil];
+    if (smoke && [text hasPrefix:@"https://reader.invalid/"]) {
+        NSString *body = [text hasSuffix:@"edit"] ? @"<textarea>unfinished</textarea>" : @"<article style='height:5000px'>Study</article>";
+        [web loadHTMLString:[@"<!doctype html><title>Reading</title>" stringByAppendingString:body]
+            baseURL:[NSURL URLWithString:text]];
+        return;
+    }
     if (smoke) {
         [web loadHTMLString:@"<title>Offline test</title><div contenteditable=true id=prompt-textarea>Offline draft</div>" baseURL:[NSURL URLWithString:@"https://chatgpt.com/c/offline-test"]];
         return;
@@ -292,6 +307,61 @@ uint32_t page_activity(uint64_t load) {
     return flags;
 }
 
+typedef void (*WebReady)(uint64_t, uint64_t, const char *, double, double, double, bool);
+
+static BOOL canProbe(BrowserPage *page, uint64_t generation) {
+    if (!page || pages[@(page.load)] != page || page.generation != generation ||
+        ![page.view isKindOfClass:WKWebView.class] || page.view.superview ||
+        page.unsafeNavigation || !page.finished || page.saving || page.backupChat ||
+        page_activity(page.load)) return NO;
+    WKWebView *web = (WKWebView *)page.view;
+    return !web.canGoBack && !web.canGoForward && [web.URL.absoluteString isEqual:page.address] &&
+        [web.URL.scheme isEqual:@"https"];
+}
+
+// Certification exists only on the synchronous callback stack. Loading a new
+// document or reattaching the view invalidates both async checks.
+bool web_certified(uint64_t load) {
+    BrowserPage *page = pages[@(load)];
+    return page.approved && canProbe(page, page.approvedGeneration);
+}
+
+void web_probe(uint64_t load, bool simulate, WebReady ready) {
+    BrowserPage *page = pages[@(load)];
+    uint64_t generation = page.generation;
+    if (!canProbe(page, generation) || page.probe == generation) return;
+    // Once per hidden document, including rejection or a hung web process.
+    page.probe = generation;
+    WKWebView *web = (WKWebView *)page.view;
+    if (@available(macOS 12.0, *)) {
+        [web requestMediaPlaybackStateWithCompletionHandler:^(WKMediaPlaybackState state) {
+            if (state != WKMediaPlaybackStateNone || !canProbe(page, generation)) return;
+            [web evaluateJavaScript:@"globalThis.readOnlyPosition?.()"
+                inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld
+                completionHandler:^(id value, NSError *error) {
+                    if (error || !canProbe(page, generation) || ![value isKindOfClass:NSArray.class] ||
+                        [value count] != 3 || ![value[0] isEqual:page.address] ||
+                        ![value[1] isKindOfClass:NSNumber.class] || ![value[2] isKindOfClass:NSNumber.class]) return;
+                    page.approvedGeneration = generation;
+                    page.approved = YES;
+                    ready(page.tab, load, page.address.UTF8String, [value[1] doubleValue],
+                          [value[2] doubleValue], web.pageZoom, simulate);
+                    page.approved = NO;
+                }];
+        }];
+    }
+}
+
+void web_scroll(uint64_t load, double x, double y, double zoom) {
+    BrowserPage *page = pages[@(load)];
+    if (![page.view isKindOfClass:WKWebView.class] || !page.finished || page.unsafeNavigation) return;
+    WKWebView *web = (WKWebView *)page.view;
+    web.pageZoom = zoom;
+    [web callAsyncJavaScript:@"if(location.href===expected && globalThis.readOnlyPosition?.()) window.scrollTo(x,y)"
+        arguments:@{@"expected":page.address, @"x":@(x), @"y":@(y)}
+        inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld completionHandler:nil];
+}
+
 // Address strings remain owned by the page for the duration of the Rust call.
 const char *pdf_capture(uint64_t load, ReadingPosition *pos) {
     BrowserPage *page = pages[@(load)];
@@ -371,6 +441,8 @@ void present_window(const char *snapshot, uint64_t load) {
     for (NSView *old in shell.content.subviews.copy)
         if (old != view) [old removeFromSuperview];
     if (view && view.superview != shell.content) {
+        // A brief return to this tab invalidates any outstanding idle probe.
+        page.generation++;
         view.frame = shell.content.bounds;
         view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         [shell.content addSubview:view];
@@ -586,10 +658,63 @@ static void finishSmoke(int code) {
         subtype:0 data1:0 data2:0] atStart:NO];
 }
 
+static void checkWebIdle(BrowserPage *page) {
+    if (![page.address hasPrefix:@"https://reader.invalid/"]) return;
+    WKWebView *web = (WKWebView *)page.view;
+    ShellView *shell = (ShellView *)web.window.contentView;
+    NSString *select = [NSString stringWithFormat:@"select\t%@\t%@", shell.wid,shell.selected];
+    if (webTest == 1) {
+        webTest = 2;
+        command([@"new\t" stringByAppendingString:shell.wid]);
+        navigate(shell, @"https://reader.invalid/read");
+    } else if (webTest == 2) {
+        webTest = 3;
+        web.pageZoom = 1.25;
+        [web evaluateJavaScript:@"window.scrollTo(0,410)" completionHandler:^(id value,NSError *error) {
+            if (error) { finishSmoke(20); return; }
+            command([@"new\t" stringByAppendingString:shell.wid]);
+            NSString *blank = [NSString stringWithFormat:@"select\t%@\t%@", shell.wid,shell.selected];
+            command(@"idle");
+            if (!pages[@(page.load)] || page.probe) { finishSmoke(21); return; }
+            command(@"simulate-idle");
+            if (!page.probe) { finishSmoke(22); return; }
+            command(select); // Invalidate the in-flight probe before its reply.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,300*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+                if (!pages[@(page.load)] || web.superview != shell.content) { finishSmoke(23); return; }
+                command(blank);
+                command(@"simulate-idle");
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC),dispatch_get_main_queue(),^{
+                    BOOL editor = NO;
+                    for (BrowserPage *candidate in pages.allValues)
+                        if ([candidate.address isEqual:@"https://reader.invalid/edit"] && candidate.probe) editor = YES;
+                    if (!editor || pages[@(page.load)]) { finishSmoke(24); return; }
+                    command(select);
+                });
+            });
+        }];
+    } else if (webTest == 3) {
+        [web evaluateJavaScript:@"window.scrollY" completionHandler:^(id y,NSError *error) {
+            if (error || fabs([y doubleValue]-410)>2 || fabs(web.pageZoom-1.25)>.01) {
+                finishSmoke(25); return;
+            }
+            // A removed media element must still veto future idle checks.
+            [web callAsyncJavaScript:@"const v = document.createElement('video'); document.body.append(v);"
+                 "v.remove(); await Promise.resolve(); return globalThis.readOnlyPosition() === null;"
+                arguments:@{} inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld
+                completionHandler:^(id rejected, NSError *err) {
+                    if (err || ![rejected boolValue]) { finishSmoke(26); return; }
+                    puts("Web idle checks passed including stale probe, editor and media protection, release, scroll and zoom");
+                    finishSmoke(0);
+                }];
+        }];
+    }
+}
+
 // Exercise a real WebKit process, a PDFKit view and the Rust coordinator
 // without network access, credentials or a visible window.
 static void checkSmoke(BrowserPage *page, NSString *title) {
     if (![page.view isKindOfClass:WKWebView.class]) return;
+    if (webTest) { checkWebIdle(page); return; }
     if (!activeRules) { finishSmoke(5); return; }
     if (![title isEqual:@"Offline test"]) {
         WKWebView *web = (WKWebView *)page.view;
@@ -710,7 +835,10 @@ static void checkPDF(ShellView *shell, NSView *original) {
             }
             puts("WebKit rules, thumbnail deferral, automatic prompt backup, activity detection, history, bookmark, idle PDF unloading and restoration, tab return and session restore passed");
         }
-        finishSmoke(opened && resumed ? 0 : 4);
+        if (!opened || !resumed) { finishSmoke(4); return; }
+        webTest = 1;
+        command([@"new\t" stringByAppendingString:shell.wid]);
+        navigate(shell, @"https://reader.invalid/edit");
     });
 }
 
@@ -898,9 +1026,12 @@ static void checkPDF(ShellView *shell, NSView *original) {
 }
 @end
 
-int browser_run(ShellCommandSink sink, PageReport callback, DraftAction draft, bool test, const char *rules, const char *youtube) {
+int browser_run(ShellCommandSink sink, PageReport callback, DraftAction draft, bool test, const char *rules, const char *youtube, const char *passive) {
     @autoreleasepool {
         smoke = test;
+        passiveScript = [[WKUserScript alloc] initWithSource:@(passive)
+            injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES
+            inContentWorld:WKContentWorld.defaultClientWorld];
         youtubeScript = [[WKUserScript alloc] initWithSource:@(youtube)
             injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES
             inContentWorld:WKContentWorld.defaultClientWorld];

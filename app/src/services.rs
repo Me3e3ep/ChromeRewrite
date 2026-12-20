@@ -7,7 +7,9 @@ use contracts::{
 };
 use library::{Bookmark, Library};
 use memory::MemoryPolicy;
-use recovery::{Draft, DraftIdentity, FieldKind, KeyProvider, ReadingPosition, RecoveryStore};
+use recovery::{
+    Draft, DraftIdentity, FieldKind, KeyProvider, NavigationState, ReadingPosition, RecoveryStore,
+};
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
@@ -59,6 +61,32 @@ fn safe_url(raw: &str) -> Option<Url> {
         }
         _ => None,
     }
+}
+
+// Restrict reload to simple HTTPS addresses. Interactive sites stay live even
+// if an error page, consent screen or incomplete shell looks passive.
+pub fn web_candidate(raw: &str) -> bool {
+    let Some(url) = safe_url(raw) else {
+        return false;
+    };
+    let Some(host) = url.domain() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.');
+    url.scheme() == "https"
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.port().is_none()
+        && ![
+            "chatgpt.com",
+            "openai.com",
+            "youtube.com",
+            "youtu.be",
+            "youtube-nocookie.com",
+            "google.com",
+        ]
+        .iter()
+        .any(|site| host == *site || host.strip_suffix(site).is_some_and(|s| s.ends_with('.')))
 }
 
 impl Services {
@@ -284,6 +312,28 @@ impl Services {
                 .map_err(|_| "Unable to read the draft.")
         }
     }
+    pub fn save_web(
+        &mut self,
+        key: &PageKey,
+        rev: contracts::Revision,
+        state: &NavigationState,
+    ) -> bool {
+        if !web_candidate(&state.current) || !state.back.is_empty() || !state.forward.is_empty() {
+            return false;
+        }
+        let Ok(store) = self.live(true) else {
+            return false;
+        };
+        store.save_navigation(key, rev, state.clone()).is_ok()
+            && store
+                .restore_navigation(key, rev)
+                .is_ok_and(|saved| saved.as_ref() == Some(state))
+    }
+    pub fn forget_web(&mut self, key: &PageKey) {
+        if let Some(store) = self.live.as_mut() {
+            let _ = store.discard(key);
+        }
+    }
     pub fn candidates(&self, simulate: bool) -> Vec<PageKey> {
         let extra = if self.smoke && simulate {
             memory::IDLE_THRESHOLD + std::time::Duration::from_secs(1)
@@ -335,7 +385,7 @@ impl Services {
         }
         self.metrics
             .record(now, Measurement::Tabs { loaded, unloaded });
-        format!("Loaded tabs: {loaded}\nUnloaded tabs: {unloaded}\nIdle candidates over 5 minutes: {}\nRule string payload: {} bytes\nAutomatic release: read-only local PDFs only.",self.policy.candidates(now).len(),self.filter_bytes)
+        format!("Loaded tabs: {loaded}\nUnloaded tabs: {unloaded}\nIdle candidates over 5 minutes: {}\nRule string payload: {} bytes\nAutomatic release: passive HTTPS pages and read-only local PDFs.",self.policy.candidates(now).len(),self.filter_bytes)
     }
 }
 impl Drop for Services {
@@ -472,6 +522,54 @@ mod tests {
         assert!(s.candidates(true).is_empty());
     }
 
+    #[test]
+    fn web_checkpoint_excludes_sensitive_or_unrecoverable_pages() {
+        for url in [
+            "http://example.org",
+            "file:///tmp/file.pdf",
+            "https://user@example.org",
+            "https://example.org/?token=secret",
+            "https://example.org/#page",
+            "https://chatgpt.com/c/chat",
+            "https://www.youtube.com/watch",
+            "https://mail.google.com./",
+            "https://youtu.be/test",
+            "https://example.org:8443",
+        ] {
+            assert!(!web_candidate(url), "{url}");
+        }
+        let mut s = Services::new(true);
+        let key = PageKey {
+            tab: contracts::TabId(31),
+            load: contracts::LoadId(47),
+        };
+        let mut state = NavigationState {
+            current: "https://example.org/article".into(),
+            back: vec![],
+            forward: vec![],
+            pdf_page: None,
+            scroll_x: 0.,
+            scroll_y: 412.25,
+            zoom: 1.25,
+        };
+        let rev = contracts::Revision(0);
+        assert!(s.save_web(&key, rev, &state));
+        s.forget_web(&key);
+        assert!(s
+            .live(false)
+            .unwrap()
+            .restore_navigation(&key, rev)
+            .unwrap()
+            .is_none());
+        state.scroll_y = f64::NAN;
+        assert!(!s.save_web(&key, rev, &state));
+        state.scroll_y = 0.;
+        state.back.push("other".into());
+        assert!(!s.save_web(&key, rev, &state));
+        state.back.clear();
+        std::fs::write(s.dir.as_ref().unwrap().join("live.enc"), b"corrupt").unwrap();
+        assert!(!s.save_web(&key, rev, &state));
+    }
     #[test]
     fn private_library_and_encrypted_window_round_trip() {
         let mut s = Services::new(true);
