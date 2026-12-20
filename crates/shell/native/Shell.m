@@ -112,6 +112,14 @@ static NSColor *surface(void) { return shade(53,53,53); }
 @property(nonatomic,weak) ShellView *shell;
 @end
 @implementation NewTabView
+-(void)viewDidMoveToSuperview {
+    [super viewDidMoveToSuperview];
+    self.shell=nil;
+    for (NSView *v=self.superview;v;v=v.superview) {
+        if ([v isKindOfClass:ShellView.class]) { self.shell=(ShellView *)v; break; }
+    }
+    [self setNeedsLayout:YES];
+}
 -(CGFloat)logoTop {
     return self.bounds.size.height * 0.804;
 }
@@ -214,6 +222,9 @@ static NSColor *surface(void) { return shade(53,53,53); }
     [self.shell performSelector:@selector(navigate:) withObject:item];
 }
 @end
+NSView *ShellCreateNewTabView(void) {
+    return [[NewTabView alloc] initWithFrame:NSZeroRect];
+}
 @implementation ShellView
 -(BOOL)acceptsFirstResponder { return YES; }
 -(void)viewDidMoveToWindow {
@@ -325,13 +336,6 @@ static NSColor *surface(void) { return shade(53,53,53); }
     if (![old isEqual:self.selected] || !self.address.currentEditor) self.address.stringValue=url;
     [self rebuild];
     [self layoutBookmarks];
-    for (NSView *v in self.content.subviews.copy) if ([v isKindOfClass:NewTabView.class]) [v removeFromSuperview];
-    if (!url.length) {
-        NewTabView *overlay=[[NewTabView alloc] initWithFrame:self.content.bounds];
-        overlay.shell=self;
-        overlay.autoresizingMask=NSViewWidthSizable|NSViewHeightSizable;
-        [self.content addSubview:overlay];
-    }
 }
 -(void)searchTabs:(id)sender {
     NSMenu *menu=[NSMenu new];

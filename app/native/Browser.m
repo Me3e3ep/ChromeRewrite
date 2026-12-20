@@ -188,7 +188,7 @@ void page_open(uint64_t tab, uint64_t load, const char *raw) {
         return;
     }
     if ([text isEqual:@"about:blank"] || !text.length) {
-        page.view = [NSView new];
+        page.view = ShellCreateNewTabView();
         [page publish:@"New Tab" failed:NO];
         return;
     }
