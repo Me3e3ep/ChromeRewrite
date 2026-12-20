@@ -8,6 +8,8 @@ pub struct Checkpoint {
     pub url: String,
     pub revision: Revision,
     pub pdf: Option<PdfPosition>,
+    /// Backend-certified recovery data, including any supported unsaved edits.
+    pub recovery: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,6 +25,7 @@ struct Page {
     activity: Activity,
     visible: bool,
     pdf: Option<PdfPosition>,
+    saved: Option<Revision>,
 }
 
 /// Backend operations complete synchronously on the owning UI thread. A successful
@@ -30,6 +33,11 @@ struct Page {
 pub trait Backend {
     fn open(&mut self, key: &PageKey, url: &str) -> Result<(), String>;
     fn close(&mut self, key: &PageKey) -> Result<(), String>;
+    /// Return None when edits cannot be reliably captured or ruled out.
+    /// An empty payload explicitly certifies there are no unsaved edits.
+    fn capture(&self, _key: &PageKey, _revision: Revision) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 pub struct Engine<B> {
@@ -63,6 +71,7 @@ impl<B: Backend> Engine<B> {
                         activity: Activity::default(),
                         visible: true,
                         pdf: None,
+                        saved: None,
                     },
                 );
                 None
@@ -79,7 +88,11 @@ impl<B: Backend> Engine<B> {
             return None;
         }
         if let Some(revision) = revision {
-            if page.visible || page.activity.busy() || page.revision != revision {
+            if page.visible
+                || page.activity.busy()
+                || page.revision != revision
+                || page.saved != Some(revision)
+            {
                 return None;
             }
         }
@@ -99,9 +112,22 @@ impl<B: Backend> Engine<B> {
             url: page.url.clone(),
             revision,
             pdf: page.pdf.clone(),
+            recovery: self.backend.capture(key, revision)?,
         })
     }
 
+    /// Call only after the checkpoint for this exact revision is durably saved.
+    pub fn confirm_saved(&mut self, key: &PageKey, revision: Revision) -> bool {
+        if self.checkpoint(key, revision).is_none() {
+            return false;
+        }
+        let page = self.pages.get_mut(&key.tab).unwrap();
+        page.saved = Some(revision);
+        true
+    }
+
+    /// Deliver every returned event in order to Tabs. A revision change
+    /// invalidates any earlier durable save.
     pub fn observe(
         &mut self,
         key: &PageKey,
@@ -109,16 +135,24 @@ impl<B: Backend> Engine<B> {
         activity: Activity,
         revision: Revision,
         pdf: Option<PdfPosition>,
-    ) -> Option<EngineEvent> {
-        let page = self.pages.get_mut(&key.tab)?;
+    ) -> Vec<EngineEvent> {
+        let Some(page) = self.pages.get_mut(&key.tab) else {
+            return vec![];
+        };
         if page.key != *key || revision < page.revision {
-            return None;
+            return vec![];
+        }
+        let mut events = Vec::new();
+        if revision != page.revision {
+            page.saved = None;
+            events.push(EngineEvent::Edited(key.clone(), revision));
         }
         page.visible = visible;
         page.activity = activity.clone();
         page.revision = revision;
         page.pdf = pdf;
-        Some(EngineEvent::Activity(key.clone(), activity))
+        events.push(EngineEvent::Activity(key.clone(), activity));
+        events
     }
 
     pub fn committed(&mut self, key: &PageKey, url: String, title: String) -> Option<EngineEvent> {

@@ -13,6 +13,9 @@ impl Backend for Fake {
             Ok(())
         }
     }
+    fn capture(&self, _: &PageKey, _: Revision) -> Option<Vec<u8>> {
+        Some(vec![])
+    }
     fn close(&mut self, _: &PageKey) -> Result<(), String> {
         if self.fail_close {
             Err("still attached".into())
@@ -65,6 +68,7 @@ fn release_requires_current_idle_background_revision() {
     assert_eq!(e.request(release.clone()), None);
     e.observe(&key(1), false, Activity::default(), Revision(3), None);
     assert_eq!(e.request(release), None);
+    assert!(e.confirm_saved(&key(1), Revision(3)));
     assert_eq!(
         e.request(PageRequest::Release(key(1), Revision(3))),
         Some(EngineEvent::Released(key(1)))
