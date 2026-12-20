@@ -35,6 +35,7 @@ static ShellCommandSink sendCommand;
 static bool smoke;
 static int result;
 static WKContentRuleList *activeRules;
+static WKUserScript *youtubeScript;
 static NSArray *bookmarkTree;
 static NSArray *recentPages;
 static NSMenu *historyMenu;
@@ -52,7 +53,9 @@ void user_notice(const char *message) {
 
 @interface BrowserPage : NSObject <WKNavigationDelegate>
 @property uint64_t tab, load, generation;
-@property ReadingPosition stamp;
+@property ReadingPosition stamp, parkedPosition;
+@property(nonatomic, strong) PDFDocument *parkedDocument;
+@property BOOL parkedAutoScales;
 @property(nonatomic, strong) NSNumber *passiveDocument;
 @property(nonatomic, copy) NSString *backupChat, *backupAccount, *lastBackup;
 @property BOOL saving;
@@ -191,6 +194,7 @@ void page_open(uint64_t tab, uint64_t load, const char *raw) {
     }
     WKWebViewConfiguration *config = [WKWebViewConfiguration new];
     if (smoke) config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
+    [config.userContentController addUserScript:youtubeScript];
     if (activeRules) [config.userContentController addContentRuleList:activeRules];
     WKWebView *web = [[WKWebView alloc] initWithFrame:NSMakeRect(0,0,800,600) configuration:config];
     web.navigationDelegate = page;
@@ -223,10 +227,9 @@ static PDFView *attachedPDF(BrowserPage *page) {
 // Reject interactive and encrypted documents even if PDFKit currently shows no
 // focused field. The host provides no annotation editor. Only links are passive.
 static bool passivePDF(PDFDocument *doc);
-bool pdf_eligible(uint64_t load) {
-    BrowserPage *page = pages[@(load)];
-    if (![page.view isKindOfClass:PDFView.class] || page.view.superview) return false;
-    PDFDocument *doc = ((PDFView *)page.view).document;
+static bool passivePage(BrowserPage *page) {
+    if (![page.view isKindOfClass:PDFView.class]) return false;
+    PDFDocument *doc = page.parkedDocument ?: ((PDFView *)page.view).document;
     ReadingPosition current = {0};
     if (!doc || doc.isLocked || doc.isEncrypted || doc.isFinding || !doc.pageCount ||
         !fingerprint(doc.documentURL, &current) || !sameFile(page.stamp, current) ||
@@ -235,6 +238,24 @@ bool pdf_eligible(uint64_t load) {
     // on every attempt, but walk a large page tree only once per load.
     if (!page.passiveDocument) page.passiveDocument = @(passivePDF(doc));
     return page.passiveDocument.boolValue;
+}
+
+bool pdf_eligible(uint64_t load) {
+    BrowserPage *page = pages[@(load)];
+    return !page.view.superview && passivePage(page);
+}
+
+// PDFKit keeps large display surfaces even after removeFromSuperview. Keep
+// the document alive until the ordinary idle deadline, dropping only tiles.
+void pdf_park(uint64_t load, const ReadingPosition *pos) {
+    BrowserPage *page = pages[@(load)];
+    PDFView *pdf = attachedPDF(page);
+    if (!pdf || pdf.currentSelection || !sameFile(page.stamp, *pos) ||
+        pos->page >= pdf.document.pageCount || !passivePage(page)) return;
+    page.parkedDocument = pdf.document;
+    page.parkedPosition = *pos;
+    page.parkedAutoScales = pdf.autoScales;
+    pdf.document = nil;
 }
 
 static bool passivePDF(PDFDocument *doc) {
@@ -292,15 +313,19 @@ const char *pdf_pending(uint64_t load) {
     return page.address.UTF8String;
 }
 
+static void applyReadingPosition(PDFView *pdf, const ReadingPosition *pos, BOOL autoScales) {
+    pdf.autoScales = autoScales;
+    if (!autoScales) pdf.scaleFactor = pos->zoom;
+    [pdf layoutDocumentView];
+    PDFPage *target = [pdf.document pageAtIndex:pos->page];
+    [pdf goToDestination:[[PDFDestination alloc] initWithPage:target atPoint:NSMakePoint(pos->x,pos->y)]];
+}
+
 void pdf_restore(uint64_t load, const ReadingPosition *pos) {
     BrowserPage *page = pages[@(load)];
     PDFView *pdf = attachedPDF(page);
     if (!pdf || !sameFile(page.stamp, *pos) || pos->page >= pdf.document.pageCount) return;
-    pdf.autoScales = NO;
-    pdf.scaleFactor = pos->zoom;
-    [pdf layoutDocumentView];
-    PDFPage *target = [pdf.document pageAtIndex:pos->page];
-    [pdf goToDestination:[[PDFDestination alloc] initWithPage:target atPoint:NSMakePoint(pos->x,pos->y)]];
+    applyReadingPosition(pdf, pos, NO);
 }
 
 void page_close(uint64_t load) {
@@ -349,6 +374,13 @@ void present_window(const char *snapshot, uint64_t load) {
         view.frame = shell.content.bounds;
         view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         [shell.content addSubview:view];
+        if (page.parkedDocument) {
+            PDFView *pdf = (PDFView *)view;
+            pdf.document = page.parkedDocument;
+            page.parkedDocument = nil;
+            ReadingPosition pos = page.parkedPosition;
+            applyReadingPosition(pdf, &pos, page.parkedAutoScales);
+        }
         if ([page.address isEqual:@"about:blank"]) {
             shell.address.stringValue = @"";
             [w makeFirstResponder:shell.address];
@@ -406,15 +438,17 @@ static NSString *conversation(BrowserPage *page) {
     return chat;
 }
 
-static void sampleActivity(BrowserPage *page) {
+static void sampleActivity(BrowserPage *page, dispatch_group_t checks) {
     if (![page.view isKindOfClass:WKWebView.class]) return;
     WKWebView *web = (WKWebView *)page.view;
     uint64_t generation = page.generation;
     if (@available(macOS 12.0, *)) {
         if (!page.checkingMedia) {
             page.checkingMedia = YES;
+            if (checks) dispatch_group_enter(checks);
             [web requestMediaPlaybackStateWithCompletionHandler:^(WKMediaPlaybackState state) {
                 page.checkingMedia = NO;
+                if (checks) dispatch_group_leave(checks);
                 if (generation == page.generation && pages[@(page.load)] == page)
                     page.playing = state == WKMediaPlaybackStatePlaying;
             }];
@@ -424,9 +458,11 @@ static void sampleActivity(BrowserPage *page) {
     if (!chat) { page.streaming = NO; return; }
     if (page.checkingResponse) return;
     page.checkingResponse = YES;
+    if (checks) dispatch_group_enter(checks);
     [web evaluateJavaScript:@"!!document.querySelector('button[data-testid=stop-button]')"
         inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id value, NSError *error) {
             page.checkingResponse = NO;
+            if (checks) dispatch_group_leave(checks);
             if (generation == page.generation && [conversation(page) isEqual:chat])
                 page.streaming = error || [value boolValue];
         }];
@@ -537,7 +573,7 @@ static void checkProtectedField(BrowserPage *page, NSString *chat, ShellView *sh
                     ![kept isEqual:updated] || !transferDraft(@"test", chat, @"", nil)) {
                     finishSmoke(13); return;
                 }
-                sampleActivity(page);
+                sampleActivity(page, nil);
                 checkPDF(shell, original);
             });
         }];
@@ -583,7 +619,7 @@ static void checkSmoke(BrowserPage *page, NSString *title) {
                  "document.body.insertAdjacentHTML('beforeend','<button data-testid=stop-button>Stop</button>')"
                 completionHandler:^(id value, NSError *error) {
                     if (error) { finishSmoke(15); return; }
-                    sampleActivity(page);
+                    sampleActivity(page, nil);
                     backupTick(page, ^(BOOL savedEdit) {
                         NSMutableString *updated = [NSMutableString string];
                         if (!savedEdit || !transferDraft(@"test",chat,nil,updated) ||
@@ -629,7 +665,13 @@ static void checkPDF(ShellView *shell, NSView *original) {
             BOOL protected = pages.count == 2 && viewer.superview == shell.content;
             command([NSString stringWithFormat:@"select\t%@\t%@", shell.wid,webID]);
             command(@"idle");
-            protected = protected && pages.count == 2 && original.superview == shell.content;
+            protected = protected && pages.count == 2 && original.superview == shell.content && !viewer.document;
+            command([NSString stringWithFormat:@"select\t%@\t%@", shell.wid,pdfID]);
+            protected = protected && viewer.superview == shell.content &&
+                [viewer.document indexForPage:viewer.currentDestination.page] == 1 &&
+                fabs(viewer.scaleFactor - 1.5) < 0.01 &&
+                fabs(before.point.y - viewer.currentDestination.point.y) < 2;
+            command([NSString stringWithFormat:@"select\t%@\t%@", shell.wid,webID]);
             command(@"simulate-idle");
             BOOL released = pages.count == 1 && shell.tabs.count == 2 && original.superview == shell.content;
             command([NSString stringWithFormat:@"select\t%@\t%@", shell.wid,pdfID]);
@@ -655,7 +697,7 @@ static void checkPDF(ShellView *shell, NSView *original) {
             BrowserPage *form = nil;
             for (BrowserPage *candidate in pages.allValues)
                 if (candidate.view == replacement) form = candidate;
-            opened = opened && form && !pdf_eligible(form.load);
+            opened = opened && form && replacement.document && !pdf_eligible(form.load);
             command([NSString stringWithFormat:@"close\t%@\t%@", shell.wid,formID]);
         }
         [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
@@ -666,15 +708,29 @@ static void checkPDF(ShellView *shell, NSView *original) {
             if (windows.count != 2 || pages.count != 2 || original.superview != shell.content) {
                 finishSmoke(9); return;
             }
-            puts("WebKit rules, automatic prompt backup, activity detection, history, bookmark, idle PDF unloading and restoration, tab return and session restore passed");
+            puts("WebKit rules, thumbnail deferral, automatic prompt backup, activity detection, history, bookmark, idle PDF unloading and restoration, tab return and session restore passed");
         }
         finishSmoke(opened && resumed ? 0 : 4);
     });
 }
 
-@interface BrowserHost : NSObject <NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate>
+@interface BrowserHost : NSObject <NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate,WKNavigationDelegate>
+@property(nonatomic, strong) WKWebView *fixture;
 @end
 @implementation BrowserHost
+- (void)webView:(WKWebView *)web didFinishNavigation:(WKNavigation *)navigation {
+    if (!smoke || web != self.fixture) return;
+    [web evaluateJavaScript:
+        @"document.querySelector('ytd-thumbnail img').loading === 'lazy' && "
+         "document.querySelector('#player img').loading !== 'lazy' && "
+         "document.querySelector('video').getAttribute('preload') === 'auto' && "
+         "document.querySelector('[loading=eager]') !== null"
+        completionHandler:^(id value, NSError *error) {
+            if (error || ![value boolValue]) { finishSmoke(19); return; }
+            self.fixture = nil;
+            navigate((ShellView *)windows.allValues.firstObject.contentView, @"https://example.invalid");
+        }];
+}
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     NSMenu *menu = [NSMenu new];
     NSMenuItem *app = [menu addItemWithTitle:@"Browser" action:nil keyEquivalent:@""];
@@ -714,13 +770,22 @@ static void checkPDF(ShellView *shell, NSView *original) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20*NSEC_PER_SEC),dispatch_get_main_queue(), ^{
             fprintf(stderr,"Timed out waiting for WebKit\n"); finishSmoke(1);
         });
-        navigate((ShellView *)windows.allValues.firstObject.contentView, @"https://example.invalid");
+        WKWebViewConfiguration *config = [WKWebViewConfiguration new];
+        config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
+        [config.userContentController addUserScript:youtubeScript];
+        self.fixture = [[WKWebView alloc] initWithFrame:NSMakeRect(0,0,800,600) configuration:config];
+        self.fixture.navigationDelegate = self;
+        [self.fixture loadHTMLString:@"<ytd-thumbnail><img><img loading=eager></ytd-thumbnail>"
+            "<div id=player><img class=ytCoreImageHost><video preload=auto></video></div>"
+            baseURL:[NSURL URLWithString:@"https://www.youtube.com/watch?v=offline"]];
     } else {
         [NSTimer scheduledTimerWithTimeInterval:2 repeats:YES block:^(NSTimer *timer) {
             for (BrowserPage *page in pages.allValues) backupTick(page, nil);
         }];
         [NSTimer scheduledTimerWithTimeInterval:5 repeats:YES block:^(NSTimer *timer) {
-            for (BrowserPage *page in pages.allValues) sampleActivity(page);
+            // Let detached WebKit processes idle. Only PDFs are release candidates.
+            for (BrowserPage *page in pages.allValues)
+                if (page.view.superview) sampleActivity(page, nil);
             command(@"idle");
         }];
         [NSApp activateIgnoringOtherApps:YES];
@@ -780,7 +845,17 @@ static void checkPDF(ShellView *shell, NSView *original) {
 - (void)applicationWillTerminate:(NSNotification *)note { command(@"save-positions"); }
 - (void)saveSession:(id)sender { command(@"session-save"); }
 - (void)restoreSession:(id)sender { command(@"session-restore"); }
-- (void)diagnostics:(id)sender { command(@"diagnostics"); }
+- (void)diagnostics:(id)sender {
+    dispatch_group_t checks = dispatch_group_create();
+    for (BrowserPage *page in pages.allValues) sampleActivity(page, checks);
+    // An unresponsive renderer must not hold up diagnostics indefinitely.
+    __block BOOL shown = NO;
+    dispatch_block_t show = ^{
+        if (!shown) { shown = YES; command(@"diagnostics"); }
+    };
+    dispatch_group_notify(checks, dispatch_get_main_queue(), show);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), show);
+}
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     if (menu != historyMenu) return;
     command(@"menus");
@@ -823,9 +898,12 @@ static void checkPDF(ShellView *shell, NSView *original) {
 }
 @end
 
-int browser_run(ShellCommandSink sink, PageReport callback, DraftAction draft, bool test, const char *rules) {
+int browser_run(ShellCommandSink sink, PageReport callback, DraftAction draft, bool test, const char *rules, const char *youtube) {
     @autoreleasepool {
         smoke = test;
+        youtubeScript = [[WKUserScript alloc] initWithSource:@(youtube)
+            injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES
+            inContentWorld:WKContentWorld.defaultClientWorld];
         sendCommand = sink;
         report = callback;
         draftAction = draft;
