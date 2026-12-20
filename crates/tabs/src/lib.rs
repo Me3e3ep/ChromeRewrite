@@ -29,6 +29,12 @@ impl Tabs {
     pub fn window(&self, id: WindowId) -> Option<&WindowSnapshot> {
         self.windows.get(&id)
     }
+    /// Retiring an empty window must not add an empty entry to Reopen.
+    pub fn discard_empty_window(&mut self, id: WindowId) {
+        if self.windows.get(&id).is_some_and(|w| w.tabs.is_empty()) {
+            self.windows.remove(&id);
+        }
+    }
     pub fn search(&self, query: &str) -> Vec<(WindowId, TabSnapshot)> {
         let q = query.to_lowercase();
         self.windows
@@ -341,13 +347,19 @@ impl Tabs {
         match event {
             EngineEvent::Committed(_, url, title) => {
                 let t = &mut self.windows.get_mut(&w).unwrap().tabs[i];
-                if t.state != PageState::Loading {
+                if t.state == PageState::Unloaded {
                     return e;
                 }
+                // A live WebKit view can follow links and navigate its history
+                // without replacing the engine handle. Refresh the address
+                // and title without duplicating the initial visit.
+                let initial = t.state == PageState::Loading;
                 t.url = url.clone();
                 t.title = title.clone();
                 t.state = PageState::Ready;
-                e.push(Effect::Visit(Visit { key, url, title }));
+                if initial {
+                    e.push(Effect::Visit(Visit { key, url, title }));
+                }
             }
             EngineEvent::Failed(_, reason) => {
                 let t = &mut self.windows.get_mut(&w).unwrap().tabs[i];

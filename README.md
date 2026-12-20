@@ -1,6 +1,16 @@
 # Rust browser workspace
 
-Start with [the project plan](PLAN.md) and the [sample session](examples/session.md). The current milestone is a headless workspace. The browser executable is a starting point for integration. It does not render websites yet.
+Start with [the project plan](PLAN.md) and the [sample session](examples/session.md).
+
+## Run the macOS prototype
+
+Use stable Rust and Apple's Command Line Tools. Run `source "$HOME/.cargo/env"` if needed, then run `cargo run --locked -p browser`. Other platforms retain the headless example.
+
+Press ⌘L to enter an HTTP or HTTPS address. Bare domains use HTTPS and search terms go to Google. Press ⌘O to open a local PDF in a new tab. Try ⌘T, ⌘W, ⇧⌘T and ⌘N. Back and forward operate within the current WebKit view. Entering a new address replaces the view and starts a fresh navigation history.
+
+The AppKit shell sends commands to the Rust tab coordinator. The engine associates a native view with each load ID. Switching tabs keeps existing views alive. Closing a tab releases its view. Reopening loads the URL again. Bookmarks are sample data. Password management, ad blocking, durable recovery and automatic unloading are not connected. Avoid entering sensitive information in this prototype.
+
+Run `cargo run --locked -p browser -- --smoke-test` from a logged-in macOS desktop session. This offscreen check loads local HTML in WebKit, verifies the tab title, opens a generated one-page PDF in a second tab and checks that closing it restores the original view. It does not test live websites or sign-in.
 
 ## Starting a parallel session
 

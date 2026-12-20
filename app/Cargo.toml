@@ -6,3 +6,7 @@ edition.workspace = true
 [dependencies]
 contracts = { path = "../crates/contracts" }
 tabs = { path = "../crates/tabs" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+shell = { path = "../crates/shell" }
+engine = { path = "../crates/engine" }
