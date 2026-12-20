@@ -1,1 +1,422 @@
-//! Tab and window state owner.
+//! Window and tab state. All mutations go through this coordinator.
+use contracts::*;
+use std::collections::{BTreeMap, HashMap};
+
+#[derive(Clone)]
+enum Closed {
+    Tab(WindowId, usize, TabSnapshot, Option<Group>),
+    Window(WindowSnapshot),
+}
+
+#[derive(Default)]
+pub struct Tabs {
+    windows: BTreeMap<WindowId, WindowSnapshot>,
+    closed: Vec<Closed>,
+    next: u64,
+    activity: HashMap<TabId, Activity>,
+    pending: HashMap<TabId, Revision>,
+    releasing: HashMap<TabId, Revision>,
+}
+
+impl Tabs {
+    fn id(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+    pub fn windows(&self) -> Vec<WindowSnapshot> {
+        self.windows.values().cloned().collect()
+    }
+    pub fn window(&self, id: WindowId) -> Option<&WindowSnapshot> {
+        self.windows.get(&id)
+    }
+    pub fn search(&self, query: &str) -> Vec<(WindowId, TabSnapshot)> {
+        let q = query.to_lowercase();
+        self.windows
+            .values()
+            .flat_map(|w| {
+                w.tabs
+                    .iter()
+                    .filter(|t| {
+                        t.title.to_lowercase().contains(&q) || t.url.to_lowercase().contains(&q)
+                    })
+                    .map(move |t| (w.id, t.clone()))
+            })
+            .collect()
+    }
+    fn locate(&self, tab: TabId) -> Option<(WindowId, usize)> {
+        self.windows
+            .iter()
+            .find_map(|(id, w)| w.tabs.iter().position(|t| t.id == tab).map(|i| (*id, i)))
+    }
+    fn key(&self, tab: TabId) -> Option<PageKey> {
+        let (w, i) = self.locate(tab)?;
+        Some(PageKey {
+            tab,
+            load: self.windows[&w].tabs[i].load,
+        })
+    }
+    fn invalidate(&mut self, tab: TabId) {
+        self.pending.remove(&tab);
+        self.releasing.remove(&tab);
+    }
+    fn new_window(&mut self) -> WindowId {
+        let id = WindowId(self.id());
+        self.windows.insert(
+            id,
+            WindowSnapshot {
+                id,
+                tabs: vec![],
+                selected: None,
+                groups: vec![],
+            },
+        );
+        id
+    }
+    fn insert_blank(&mut self, w: WindowId, effects: &mut Vec<Effect>) {
+        let Some(win) = self.windows.get(&w) else {
+            return;
+        };
+        let pos = win
+            .selected
+            .and_then(|s| win.tabs.iter().position(|t| t.id == s))
+            .map_or(win.tabs.len(), |i| i + 1);
+        let tab = TabId(self.id());
+        let load = LoadId(self.id());
+        let win = self.windows.get_mut(&w).unwrap();
+        win.tabs.insert(
+            pos,
+            TabSnapshot {
+                id: tab,
+                load,
+                url: "about:blank".into(),
+                title: "New Tab".into(),
+                group: None,
+                state: PageState::Loading,
+                revision: Revision(0),
+            },
+        );
+        win.selected = Some(tab);
+        effects.push(Effect::Page(PageRequest::Open(
+            PageKey { tab, load },
+            "about:blank".into(),
+        )));
+    }
+    fn remove_tab(&mut self, w: WindowId, tab: TabId) -> Option<TabSnapshot> {
+        let win = self.windows.get_mut(&w)?;
+        let i = win.tabs.iter().position(|t| t.id == tab)?;
+        let t = win.tabs.remove(i);
+        if win.selected == Some(tab) {
+            win.selected = win
+                .tabs
+                .get(i.min(win.tabs.len().saturating_sub(1)))
+                .map(|t| t.id);
+        }
+        win.groups
+            .retain(|g| win.tabs.iter().any(|t| t.group == Some(g.id)));
+        self.invalidate(tab);
+        self.activity.remove(&tab);
+        Some(t)
+    }
+    fn open_saved(&mut self, t: &mut TabSnapshot, effects: &mut Vec<Effect>) {
+        t.load = LoadId(self.id());
+        t.state = PageState::Loading;
+        effects.push(Effect::Page(PageRequest::Open(
+            PageKey {
+                tab: t.id,
+                load: t.load,
+            },
+            t.url.clone(),
+        )));
+    }
+    fn select(&mut self, w: WindowId, tab: TabId, effects: &mut Vec<Effect>) {
+        let Some(win) = self.windows.get_mut(&w) else {
+            return;
+        };
+        let Some(i) = win.tabs.iter().position(|t| t.id == tab) else {
+            return;
+        };
+        win.selected = Some(tab);
+        let unloaded = win.tabs[i].state == PageState::Unloaded;
+        self.invalidate(tab);
+        if unloaded {
+            let mut t = self.windows.get_mut(&w).unwrap().tabs[i].clone();
+            self.open_saved(&mut t, effects);
+            self.windows.get_mut(&w).unwrap().tabs[i] = t;
+        }
+    }
+    fn finish(&self, effects: &mut Vec<Effect>) {
+        effects.extend(self.windows.values().cloned().map(Effect::Window));
+    }
+    pub fn command(&mut self, cmd: Command) -> Vec<Effect> {
+        let mut e = vec![];
+        match cmd {
+            Command::NewWindow => {
+                let w = self.new_window();
+                self.insert_blank(w, &mut e);
+            }
+            Command::NewTab(w) => self.insert_blank(w, &mut e),
+            Command::Select(w, t) => self.select(w, t, &mut e),
+            Command::CloseTab(w, t) => {
+                let info = self.windows.get(&w).and_then(|win| {
+                    win.tabs.iter().position(|x| x.id == t).map(|i| {
+                        (
+                            i,
+                            win.groups
+                                .iter()
+                                .find(|g| Some(g.id) == win.tabs[i].group)
+                                .cloned(),
+                        )
+                    })
+                });
+                if let Some((i, g)) = info {
+                    if let Some(tab) = self.remove_tab(w, t) {
+                        if tab.state != PageState::Unloaded {
+                            e.push(Effect::Page(PageRequest::Close(PageKey {
+                                tab: t,
+                                load: tab.load,
+                            })));
+                        }
+                        self.closed.push(Closed::Tab(w, i, tab, g));
+                    }
+                }
+            }
+            Command::CloseWindow(w) => {
+                if let Some(win) = self.windows.remove(&w) {
+                    for t in &win.tabs {
+                        self.invalidate(t.id);
+                        self.activity.remove(&t.id);
+                        if t.state != PageState::Unloaded {
+                            e.push(Effect::Page(PageRequest::Close(PageKey {
+                                tab: t.id,
+                                load: t.load,
+                            })));
+                        }
+                    }
+                    self.closed.push(Closed::Window(win));
+                }
+            }
+            Command::Reopen => {
+                if let Some(item) = self.closed.pop() {
+                    match item {
+                        Closed::Window(mut w) => {
+                            for t in &mut w.tabs {
+                                if t.state != PageState::Unloaded {
+                                    self.open_saved(t, &mut e);
+                                }
+                            }
+                            self.windows.insert(w.id, w);
+                        }
+                        Closed::Tab(w, i, mut t, g) => {
+                            let dest = if self.windows.contains_key(&w) {
+                                w
+                            } else {
+                                self.new_window()
+                            };
+                            self.open_saved(&mut t, &mut e);
+                            let win = self.windows.get_mut(&dest).unwrap();
+                            if let Some(g) = g {
+                                if !win.groups.iter().any(|x| x.id == g.id) {
+                                    win.groups.push(g);
+                                }
+                            }
+                            win.selected = Some(t.id);
+                            win.tabs.insert(i.min(win.tabs.len()), t);
+                        }
+                    }
+                }
+            }
+            Command::Move(w, t, index) => {
+                if let Some(win) = self.windows.get_mut(&w) {
+                    if let Some(i) = win.tabs.iter().position(|x| x.id == t) {
+                        let tab = win.tabs.remove(i);
+                        win.tabs.insert(index.min(win.tabs.len()), tab);
+                    }
+                }
+            }
+            Command::MoveTo(w, t, d, index) => {
+                if w == d {
+                    return self.command(Command::Move(w, t, index));
+                }
+                if self.windows.contains_key(&d) {
+                    let group = self.windows.get(&w).and_then(|win| {
+                        win.tabs
+                            .iter()
+                            .find(|x| x.id == t)
+                            .and_then(|tab| win.groups.iter().find(|g| Some(g.id) == tab.group))
+                            .cloned()
+                    });
+                    if let Some(mut tab) = self.remove_tab(w, t) {
+                        let dest = self.windows.get_mut(&d).unwrap();
+                        if let Some(g) = group {
+                            if !dest.groups.iter().any(|x| x.id == g.id) {
+                                dest.groups.push(g);
+                            }
+                        }
+                        tab.group = tab
+                            .group
+                            .filter(|id| dest.groups.iter().any(|g| g.id == *id));
+                        dest.tabs.insert(index.min(dest.tabs.len()), tab);
+                        dest.selected = Some(t);
+                        self.invalidate(t);
+                    }
+                }
+            }
+            Command::Navigate(t, url) => {
+                if let Some((w, i)) = self.locate(t) {
+                    let old = self.key(t).unwrap();
+                    self.invalidate(t);
+                    self.activity.remove(&t);
+                    if self.windows[&w].tabs[i].state != PageState::Unloaded {
+                        e.push(Effect::Page(PageRequest::Close(old)));
+                    }
+                    let load = LoadId(self.id());
+                    let tab = &mut self.windows.get_mut(&w).unwrap().tabs[i];
+                    tab.load = load;
+                    tab.url = url.clone();
+                    tab.state = PageState::Loading;
+                    tab.revision = Revision(0);
+                    e.push(Effect::Page(PageRequest::Open(
+                        PageKey { tab: t, load },
+                        url,
+                    )));
+                }
+            }
+            Command::SetGroup(w, ids, name, color) => {
+                if self.windows.contains_key(&w) {
+                    let id = GroupId(self.id());
+                    let win = self.windows.get_mut(&w).unwrap();
+                    if win.tabs.iter().any(|t| ids.contains(&t.id)) {
+                        win.groups.push(Group { id, name, color });
+                        for t in &mut win.tabs {
+                            if ids.contains(&t.id) {
+                                t.group = Some(id);
+                            }
+                        }
+                        win.groups
+                            .retain(|g| win.tabs.iter().any(|t| t.group == Some(g.id)));
+                    }
+                }
+            }
+            Command::MoveGroup(w, g, index) => {
+                if let Some(win) = self.windows.get_mut(&w) {
+                    let (mut group, rest): (Vec<_>, Vec<_>) =
+                        win.tabs.drain(..).partition(|t| t.group == Some(g));
+                    if !group.is_empty() {
+                        let mut rest = rest;
+                        let pos = index.min(rest.len());
+                        rest.splice(pos..pos, group.drain(..));
+                        win.tabs = rest;
+                    } else {
+                        win.tabs = rest;
+                    }
+                }
+            }
+        }
+        self.finish(&mut e);
+        e
+    }
+    pub fn event(&mut self, event: EngineEvent) -> Vec<Effect> {
+        let key = match &event {
+            EngineEvent::Committed(k, ..)
+            | EngineEvent::Failed(k, ..)
+            | EngineEvent::Activity(k, ..)
+            | EngineEvent::Edited(k, ..)
+            | EngineEvent::Released(k) => k.clone(),
+        };
+        if self.key(key.tab).as_ref() != Some(&key) {
+            return vec![];
+        }
+        let (w, i) = self.locate(key.tab).unwrap();
+        let mut e = vec![];
+        match event {
+            EngineEvent::Committed(_, url, title) => {
+                let t = &mut self.windows.get_mut(&w).unwrap().tabs[i];
+                if t.state != PageState::Loading {
+                    return e;
+                }
+                t.url = url.clone();
+                t.title = title.clone();
+                t.state = PageState::Ready;
+                e.push(Effect::Visit(Visit { key, url, title }));
+            }
+            EngineEvent::Failed(_, reason) => {
+                let t = &mut self.windows.get_mut(&w).unwrap().tabs[i];
+                if t.state == PageState::Unloaded {
+                    return e;
+                }
+                t.state = PageState::Failed(reason);
+                self.invalidate(key.tab);
+            }
+            EngineEvent::Activity(_, a) => {
+                if a.busy() {
+                    self.invalidate(key.tab);
+                }
+                self.activity.insert(key.tab, a);
+            }
+            EngineEvent::Edited(_, rev) => {
+                let t = &mut self.windows.get_mut(&w).unwrap().tabs[i];
+                if rev <= t.revision {
+                    return e;
+                }
+                t.revision = rev;
+                self.invalidate(key.tab);
+            }
+            EngineEvent::Released(_) => {
+                if let Some(rev) = self.releasing.remove(&key.tab) {
+                    if self.windows.get(&w).and_then(|x| x.selected) == Some(key.tab) {
+                        return e;
+                    }
+                    let t = &mut self.windows.get_mut(&w).unwrap().tabs[i];
+                    if t.revision == rev && !self.activity.get(&key.tab).is_some_and(Activity::busy)
+                    {
+                        t.state = PageState::Unloaded;
+                    }
+                }
+            }
+        }
+        self.finish(&mut e);
+        e
+    }
+    /// Called by memory after its clock establishes the idle threshold.
+    pub fn request_save(&mut self, tab: TabId) -> Vec<Effect> {
+        let Some((w, i)) = self.locate(tab) else {
+            return vec![];
+        };
+        let win = &self.windows[&w];
+        let t = &win.tabs[i];
+        if win.selected == Some(tab)
+            || self.activity.get(&tab).is_some_and(Activity::busy)
+            || t.state != PageState::Ready
+        {
+            return vec![];
+        }
+        let rev = t.revision;
+        self.pending.insert(tab, rev);
+        vec![Effect::Page(PageRequest::Save(self.key(tab).unwrap(), rev))]
+    }
+    pub fn saved(&mut self, result: SaveResult) -> Vec<Effect> {
+        let (key, rev) = match result {
+            SaveResult::Failed(k) => {
+                if self.key(k.tab).as_ref() == Some(&k) {
+                    self.pending.remove(&k.tab);
+                }
+                return vec![];
+            }
+            SaveResult::Saved(k, r) => (k, r),
+        };
+        if self.key(key.tab).as_ref() != Some(&key) || self.pending.get(&key.tab) != Some(&rev) {
+            return vec![];
+        }
+        self.pending.remove(&key.tab);
+        let (w, i) = self.locate(key.tab).unwrap();
+        let win = &self.windows[&w];
+        if win.selected == Some(key.tab)
+            || win.tabs[i].revision != rev
+            || self.activity.get(&key.tab).is_some_and(Activity::busy)
+        {
+            return vec![];
+        }
+        self.releasing.insert(key.tab, rev);
+        vec![Effect::Page(PageRequest::Release(key, rev))]
+    }
+}

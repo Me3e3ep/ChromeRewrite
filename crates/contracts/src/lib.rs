@@ -8,11 +8,17 @@ macro_rules! id {
 id!(WindowId, TabId, GroupId, LoadId, Revision);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PageKey { pub tab: TabId, pub load: LoadId }
+pub struct PageKey {
+    pub tab: TabId,
+    pub load: LoadId,
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Activity {
-    pub playing: bool, pub call: bool, pub sharing: bool,
-    pub transferring: bool, pub streaming: bool,
+    pub playing: bool,
+    pub call: bool,
+    pub sharing: bool,
+    pub transferring: bool,
+    pub streaming: bool,
 }
 impl Activity {
     pub fn busy(&self) -> bool {
@@ -20,40 +26,78 @@ impl Activity {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PageState { Loading, Ready, Failed(String), Unloaded }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TabSnapshot {
-    pub id: TabId, pub load: LoadId, pub url: String, pub title: String,
-    pub group: Option<GroupId>, pub state: PageState, pub revision: Revision,
+pub enum PageState {
+    Loading,
+    Ready,
+    Failed(String),
+    Unloaded,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Group { pub id: GroupId, pub name: String, pub color: String }
+pub struct TabSnapshot {
+    pub id: TabId,
+    pub load: LoadId,
+    pub url: String,
+    pub title: String,
+    pub group: Option<GroupId>,
+    pub state: PageState,
+    pub revision: Revision,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Group {
+    pub id: GroupId,
+    pub name: String,
+    pub color: String,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowSnapshot {
-    pub id: WindowId, pub tabs: Vec<TabSnapshot>, pub selected: Option<TabId>,
+    pub id: WindowId,
+    pub tabs: Vec<TabSnapshot>,
+    pub selected: Option<TabId>,
     pub groups: Vec<Group>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
-    NewWindow, NewTab(WindowId), Select(WindowId, TabId), CloseTab(WindowId, TabId),
-    CloseWindow(WindowId), Reopen, Move(WindowId, TabId, usize),
-    MoveTo(WindowId, TabId, WindowId, usize), Navigate(TabId, String),
-    SetGroup(WindowId, Vec<TabId>, String, String), MoveGroup(WindowId, GroupId, usize),
+    NewWindow,
+    NewTab(WindowId),
+    Select(WindowId, TabId),
+    CloseTab(WindowId, TabId),
+    CloseWindow(WindowId),
+    Reopen,
+    Move(WindowId, TabId, usize),
+    MoveTo(WindowId, TabId, WindowId, usize),
+    Navigate(TabId, String),
+    SetGroup(WindowId, Vec<TabId>, String, String),
+    MoveGroup(WindowId, GroupId, usize),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PageRequest {
-    Open(PageKey, String), Close(PageKey), Save(PageKey, Revision), Release(PageKey, Revision),
+    Open(PageKey, String),
+    Close(PageKey),
+    Save(PageKey, Revision),
+    Release(PageKey, Revision),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EngineEvent {
-    Committed(PageKey, String, String), Failed(PageKey, String),
-    Activity(PageKey, Activity), Edited(PageKey, Revision), Released(PageKey),
+    Committed(PageKey, String, String),
+    Failed(PageKey, String),
+    Activity(PageKey, Activity),
+    Edited(PageKey, Revision),
+    Released(PageKey),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Visit { pub key: PageKey, pub url: String, pub title: String }
+pub struct Visit {
+    pub key: PageKey,
+    pub url: String,
+    pub title: String,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SaveResult { Saved(PageKey, Revision), Failed(PageKey) }
+pub enum SaveResult {
+    Saved(PageKey, Revision),
+    Failed(PageKey),
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
-    Page(PageRequest), Visit(Visit), Window(WindowSnapshot),
+    Page(PageRequest),
+    Visit(Visit),
+    Window(WindowSnapshot),
 }
