@@ -98,3 +98,30 @@ pub fn parse_command(line: &str) -> Option<Command> {
         _ => None,
     }
 }
+
+/// Page controls require engine history operations from the application host.
+/// They are separate from tab commands because the shared contract has no history commands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageControl {
+    Back,
+    Forward,
+    Reload,
+}
+
+pub fn parse_page_control(line: &str) -> Option<(WindowId, TabId, PageControl)> {
+    let fields: Vec<_> = line.trim_end().split('\t').collect();
+    let [action, window, tab] = fields.as_slice() else {
+        return None;
+    };
+    let action = match *action {
+        "back" => PageControl::Back,
+        "forward" => PageControl::Forward,
+        "reload" => PageControl::Reload,
+        _ => return None,
+    };
+    Some((
+        WindowId(window.parse().ok()?),
+        TabId(tab.parse().ok()?),
+        action,
+    ))
+}

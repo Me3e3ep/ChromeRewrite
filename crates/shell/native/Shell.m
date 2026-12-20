@@ -24,6 +24,7 @@ static void emit(NSArray *a) {
     else { puts(line.UTF8String); fflush(stdout); }
 }
 #import "Shell.h"
+#include "DragIndex.h"
 @interface TabButton : NSButton
 @property(nonatomic,weak) ShellView *shell;
 @property(nonatomic,copy) NSString *tid;
@@ -41,11 +42,21 @@ static void emit(NSArray *a) {
                 for (NSWindow *w in NSApp.windows) {
                     if (![w isVisible] || !NSPointInRect(screen,w.frame) || ![w.contentView isKindOfClass:ShellView.class]) continue;
                     ShellView *dest=(ShellView *)w.contentView;
-                    NSPoint q=[dest convertPoint:[w convertPointFromScreen:screen] fromView:nil];
-                    NSUInteger index=0;
-                    for (NSView *v in dest.strip.subviews) if ([v isKindOfClass:TabButton.class] && NSMidX(v.frame)<q.x) index++;
-                    if ([dest.wid isEqual:self.shell.wid]) {
-                        index=MIN(index,MAX((NSInteger)dest.tabs.count-1,0));
+                    NSPoint q=[dest.strip convertPoint:[w convertPointFromScreen:screen] fromView:nil];
+                    NSMutableArray<NSNumber *> *centers=[NSMutableArray array];
+                    NSMutableArray<NSString *> *ids=[NSMutableArray array];
+                    for (NSView *v in dest.strip.subviews) if ([v isKindOfClass:TabButton.class]) {
+                        [centers addObject:@(NSMidX(v.frame))];
+                        [ids addObject:((TabButton *)v).tid];
+                    }
+                    size_t count=ids.count;
+                    double *positions=calloc(MAX(count,1),sizeof(double));
+                    const char **names=calloc(MAX(count,1),sizeof(char *));
+                    for (size_t i=0;i<count;i++) { positions[i]=centers[i].doubleValue; names[i]=ids[i].UTF8String; }
+                    BOOL same=[dest.wid isEqual:self.shell.wid];
+                    NSUInteger index=shell_insertion_index(positions,names,count,self.tid.UTF8String,same,q.x);
+                    free(positions); free(names);
+                    if (same) {
                         emit(@[@"move",dest.wid,self.tid,@(index).stringValue]);
                     } else emit(@[@"moveto",self.shell.wid,self.tid,dest.wid,@(index).stringValue]);
                     break;
@@ -71,6 +82,20 @@ static void emit(NSArray *a) {
 @end
 @implementation ShellView
 -(BOOL)acceptsFirstResponder { return YES; }
+-(void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    if (self.keyMonitor) { [NSEvent removeMonitor:self.keyMonitor]; self.keyMonitor=nil; }
+    if (!self.window) return;
+    __weak ShellView *weakSelf=self;
+    self.keyMonitor=[NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
+        ShellView *view=weakSelf;
+        if (view && event.window==view.window && [view key:event]) return nil;
+        return event;
+    }];
+}
+-(void)dealloc {
+    if (_keyMonitor) [NSEvent removeMonitor:_keyMonitor];
+}
 -(instancetype)initWithFrame:(NSRect)frame {
     if ((self=[super initWithFrame:frame])) {
         self.wantsLayer=YES;
@@ -79,6 +104,13 @@ static void emit(NSArray *a) {
         self.address=[NSTextField new]; self.address.placeholderString=@"Search Google or type a URL";
         self.address.delegate=self; self.address.target=self; self.address.action=@selector(navigate:);
         [self addSubview:self.address];
+        NSArray *titles=@[@"‹",@"›",@"↻"];
+        for (NSUInteger i=0;i<titles.count;i++) {
+            NSButton *button=[NSButton buttonWithTitle:titles[i] target:self action:@selector(pageControl:)];
+            button.tag=21+i; button.toolTip=(@[@"Back",@"Forward",@"Reload"])[i];
+            [self addSubview:button];
+        }
+        self.bookmarkNodes=@[@{@"title":@"Study",@"children":@[@{@"title":@"ChatGPT",@"url":@"https://chatgpt.com"}]}];
         NSButton *book=[NSButton buttonWithTitle:@"Bookmarks ▾" target:self action:@selector(bookmarks:)];
         book.bordered=NO; book.frame=NSMakeRect(16,0,130,20); book.tag=10; [self addSubview:book];
         self.content=[NSView new]; [self addSubview:self.content];
@@ -88,7 +120,9 @@ static void emit(NSArray *a) {
     [super layout];
     CGFloat w=self.bounds.size.width,h=self.bounds.size.height;
     self.strip.frame=NSMakeRect(10,h-38,w-20,32);
-    self.address.frame=NSMakeRect(48,h-72,w-60,26);
+    self.address.frame=NSMakeRect(112,h-72,w-124,26);
+    for (NSButton *button in self.subviews) if ([button isKindOfClass:NSButton.class] && button.tag >= 21 && button.tag <= 23)
+        button.frame=NSMakeRect(8+(button.tag-21)*34,h-73,32,28);
     [self viewWithTag:10].frame=NSMakeRect(16,h-99,130,20);
     self.content.frame=NSMakeRect(0,0,w,MAX(0,h-106));
     [self rebuild];
@@ -152,13 +186,24 @@ static void emit(NSArray *a) {
     self.stripFocus=YES; [self.window makeFirstResponder:self];
     emit(@[@"select",self.wid,item.representedObject]);
 }
--(void)bookmarks:(id)sender {
+-(void)pageControl:(NSButton *)sender {
+    if (self.selected.length) emit(@[(@[@"back",@"forward",@"reload"])[sender.tag-21],self.wid,self.selected]);
+}
+-(NSMenu *)bookmarkMenu:(NSArray *)nodes {
     NSMenu *menu=[NSMenu new];
-    NSMenuItem *folder=[[NSMenuItem alloc] initWithTitle:@"Study" action:nil keyEquivalent:@""];
-    NSMenu *children=[NSMenu new];
-    NSMenuItem *item=[[NSMenuItem alloc] initWithTitle:@"ChatGPT" action:@selector(openBookmark:) keyEquivalent:@""];
-    item.target=self; item.representedObject=@"https://chatgpt.com";
-    [children addItem:item]; folder.submenu=children; [menu addItem:folder];
+    for (NSDictionary *node in nodes) {
+        if (![node isKindOfClass:NSDictionary.class] || ![node[@"title"] isKindOfClass:NSString.class]) continue;
+        NSMenuItem *item=[[NSMenuItem alloc] initWithTitle:node[@"title"] action:nil keyEquivalent:@""];
+        if ([node[@"children"] isKindOfClass:NSArray.class]) item.submenu=[self bookmarkMenu:node[@"children"]];
+        else if ([node[@"url"] isKindOfClass:NSString.class]) {
+            item.target=self; item.action=@selector(openBookmark:); item.representedObject=node[@"url"];
+        } else continue;
+        [menu addItem:item];
+    }
+    return menu;
+}
+-(void)bookmarks:(id)sender {
+    NSMenu *menu=[self bookmarkMenu:self.bookmarkNodes ?: @[]];
     [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0,0) inView:sender];
 }
 -(void)openBookmark:(NSMenuItem *)item {
@@ -207,10 +252,6 @@ static void emit(NSArray *a) {
     [app addItemWithTitle:@"Quit Shell" action:@selector(terminate:) keyEquivalent:@"q"];
     NSApp.mainMenu=menu;
     __weak Host *weakSelf=self;
-    self.monitor=[NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *e) {
-        if ([e.window.contentView isKindOfClass:ShellView.class] && [(ShellView *)e.window.contentView key:e]) return nil;
-        return e;
-    }];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0), ^{
         char *line=NULL; size_t cap=0; ssize_t len;
         while ((len=getline(&line,&cap,stdin))!=-1) {

@@ -72,3 +72,21 @@ fn native_messages_and_snapshot_order() {
     assert!(line.starts_with("S\t1\t2\t1|"));
     assert!(line.find("2|").unwrap() < line.find("3|").unwrap());
 }
+
+#[test]
+fn page_controls_target_the_selected_page() {
+    use shell::{parse_page_control, PageControl};
+    assert_eq!(
+        parse_page_control("back\t4\t8"),
+        Some((WindowId(4), TabId(8), PageControl::Back))
+    );
+    assert_eq!(
+        parse_page_control("forward\t4\t8"),
+        Some((WindowId(4), TabId(8), PageControl::Forward))
+    );
+    assert_eq!(
+        parse_page_control("reload\t4\t8"),
+        Some((WindowId(4), TabId(8), PageControl::Reload))
+    );
+    assert_eq!(parse_page_control("reload\tbad"), None);
+}

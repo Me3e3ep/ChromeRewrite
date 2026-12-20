@@ -47,6 +47,10 @@ fn main() -> std::io::Result<()> {
     input.flush()?;
     for line in std::io::BufReader::new(output).lines() {
         let line = line?;
+        if let Some(control) = shell::parse_page_control(&line) {
+            println!("{control:?}");
+            continue;
+        }
         let Some(cmd) = parse_command(&line) else {
             continue;
         };

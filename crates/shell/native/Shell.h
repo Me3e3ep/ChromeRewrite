@@ -4,6 +4,8 @@ typedef void (*ShellCommandSink)(const char *line);
 void ShellSetCommandSink(ShellCommandSink sink);
 
 @interface ShellView : NSView <NSTextFieldDelegate>
+// Bookmark nodes are dictionaries with title, url, and optional children arrays.
+@property(nonatomic,copy) NSArray *bookmarkNodes;
 @property(nonatomic,strong) NSView *content;
 @property(nonatomic,strong) NSTextField *address;
 @property(nonatomic,strong) NSView *strip;
@@ -11,6 +13,7 @@ void ShellSetCommandSink(ShellCommandSink sink);
 @property(nonatomic,copy) NSString *selected;
 @property(nonatomic,copy) NSArray *tabs;
 @property(nonatomic) BOOL stripFocus;
+@property(nonatomic,strong) id keyMonitor;
 -(void)apply:(NSArray *)parts;
 -(BOOL)key:(NSEvent *)e;
 @end
