@@ -89,7 +89,8 @@ static NSImage *bookmarkFolderIcon(void) {
     static NSImage *icon;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        icon=[NSImage imageWithSize:NSMakeSize(16,14) flipped:NO drawingHandler:^BOOL(NSRect rect) {
+        // The 16-point glyph reserves eight more points before the title.
+        icon=[NSImage imageWithSize:NSMakeSize(24,14) flipped:NO drawingHandler:^BOOL(NSRect rect) {
             NSBezierPath *p=[NSBezierPath bezierPath];
             [p moveToPoint:NSMakePoint(1,2)];
             [p lineToPoint:NSMakePoint(1,11)];
@@ -279,6 +280,29 @@ static NSImage *bookmarkFolderIcon(void) {
 }
 -(void)closeTab:(id)sender { emit(@[@"close",self.shell.wid,self.tid]); }
 @end
+// Share the four decoded shortcut images across new tabs.
+static NSArray<NSImage *> *serviceIcons(void) {
+    static NSArray *icons;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableArray *loaded=[NSMutableArray array];
+        for (NSString *encoded in @[gmailShortcutPNG,youtubeShortcutPNG,mapsShortcutPNG,driveShortcutPNG]) {
+            NSData *data=[[NSData alloc] initWithBase64EncodedString:encoded options:0];
+            NSImage *mark=[[NSImage alloc] initWithData:data];
+            if (!mark) { icons=@[]; return; }
+            NSImage *badge=[NSImage imageWithSize:NSMakeSize(48,54) flipped:NO drawingHandler:^BOOL(NSRect rect) {
+                [shade(43,43,43) setFill];
+                [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(0,6,48,48)] fill];
+                [mark drawInRect:NSMakeRect(12,18,24,24)];
+                return YES;
+            }];
+            [loaded addObject:badge];
+        }
+        icons=[loaded copy];
+    });
+    return icons;
+}
+
 @interface NewTabView : NSView
 @property(nonatomic,weak) ShellView *shell;
 @end
@@ -338,7 +362,7 @@ static NSImage *bookmarkFolderIcon(void) {
     CGFloat top=self.logoTop, w=self.bounds.size.width;
     for (NSView *v in self.subviews) {
         if (v.tag==5) v.hidden=![(NSTextField *)[self viewWithTag:1] stringValue].length;
-        else v.hidden=v.tag>=100 ? top<435 : (v.tag==2 || v.tag>=10) && top<379;
+        else v.hidden=v.tag>=100 ? top<480 : (v.tag==2 || v.tag>=10) && top<379;
         if (v.tag>=10 && v.tag<100) {
             NSUInteger count=[[NSUserDefaults standardUserDefaults] arrayForKey:@"ShellNewTabShortcuts"].count;
             v.frame=NSMakeRect(w/2-24-48*count+96*(v.tag-9),top-354,48,48);
@@ -347,7 +371,7 @@ static NSImage *bookmarkFolderIcon(void) {
         if (v.tag==5) v.frame=NSMakeRect(NSMaxX(pill)-38,NSMidY(pill)-12,24,24);
         if (v.tag==2) v.frame=NSMakeRect(w/2-24-48*[[NSUserDefaults standardUserDefaults] arrayForKey:@"ShellNewTabShortcuts"].count,top-354,48,48);
         if (v.tag==3) v.frame=NSMakeRect(w-150,self.bounds.size.height-44,60,28);
-        if (v.tag>=100) v.frame=NSMakeRect(w/2-180+90*(v.tag-100),top-435,86,32);
+        if (v.tag>=100) v.frame=NSMakeRect(w/2-192+96*(v.tag-100),top-473,96,76);
         if (v.tag==4) v.frame=NSMakeRect(w-88,self.bounds.size.height-44,70,28);
     }
     [self setNeedsDisplay:YES];
@@ -429,8 +453,11 @@ static NSImage *bookmarkFolderIcon(void) {
             link.font=[NSFont systemFontOfSize:13]; [self addSubview:link];
         }
         NSArray *services=@[@[@"Gmail",@"https://mail.google.com"],@[@"YouTube",@"https://www.youtube.com"],@[@"Maps",@"https://maps.google.com"],@[@"Drive",@"https://drive.google.com"]];
-        for (NSUInteger i=0;i<services.count;i++) {
+        NSArray *icons=serviceIcons();
+        for (NSUInteger i=0;i<MIN(services.count,icons.count);i++) {
             NSButton *b=[NSButton buttonWithTitle:services[i][0] target:self action:@selector(serviceLink:)];
+            b.image=icons[i]; b.imagePosition=NSImageAbove; b.imageScaling=NSImageScaleNone;
+            b.font=[NSFont systemFontOfSize:13]; b.accessibilityLabel=b.title;
             b.tag=100+i; b.identifier=services[i][1]; b.bordered=NO; b.contentTintColor=NSColor.whiteColor;
             [self addSubview:b];
         }
@@ -681,8 +708,16 @@ static CGFloat chipWidth(NSString *name) {
         profile.image=[NSImage imageWithSystemSymbolName:@"person.crop.circle" accessibilityDescription:@"Local profile"];
         profile.imagePosition=NSImageOnly; profile.contentTintColor=NSColor.whiteColor;
         profile.toolTip=@"Local profile"; [self addSubview:profile];
+        NSButton *groups=[NSButton buttonWithTitle:@"" target:self action:@selector(showGroups:)];
+        groups.tag=35; groups.bordered=NO; groups.contentTintColor=NSColor.whiteColor;
+        groups.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        groups.image=[NSImage imageWithSystemSymbolName:@"square.grid.2x2" accessibilityDescription:@"Tab groups"];
+        groups.imagePosition=NSImageOnly; groups.toolTip=@"Tab groups"; groups.accessibilityLabel=groups.toolTip;
+        [self addSubview:groups];
         self.bookmarkNodes=@[];
         NSButton *book=[NSButton buttonWithTitle:@"All Bookmarks" target:self action:@selector(bookmarks:)];
+        book.image=bookmarkFolderIcon(); book.imagePosition=NSImageLeft; book.alignment=NSTextAlignmentLeft;
+        book.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
         book.bordered=NO; book.contentTintColor=NSColor.whiteColor; book.frame=NSMakeRect(16,0,130,20); book.tag=10; [self addSubview:book];
         NSButton *menu=[NSButton buttonWithTitle:@"⋮" target:self action:@selector(browserMenu:)];
         menu.tag=30; menu.bordered=NO; menu.contentTintColor=NSColor.whiteColor;
@@ -693,8 +728,12 @@ static CGFloat chipWidth(NSString *name) {
         [self addSubview:self.content];
     } return self;
 }
+-(NSRect)downloadsFrame {
+    return NSMakeRect(NSWidth(self.bounds)-118,NSHeight(self.bounds)-77,28,28);
+}
 -(NSRect)addressPill {
-    return NSMakeRect(120,NSHeight(self.bounds)-81,MAX(20,NSWidth(self.bounds)-230),36);
+    CGFloat right=NSMinX(self.downloadsFrame)-10;
+    return NSMakeRect(120,NSHeight(self.bounds)-81,MAX(20,right-120),36);
 }
 -(void)drawRect:(NSRect)dirty {
     [surface() setFill]; NSRectFill(dirty);
@@ -722,16 +761,19 @@ static CGFloat chipWidth(NSString *name) {
     self.siteButton.frame=NSMakeRect(126,h-75,24,24);
     CGFloat textHeight=ceil(self.address.intrinsicContentSize.height);
     NSRect pill=self.addressPill;
-    NSRect star=NSMakeRect(NSMaxX(pill)-62,NSMidY(pill)-14,28,28);
+    NSRect star=NSMakeRect(NSMaxX(pill)-38,NSMidY(pill)-14,28,28);
     CGFloat left=NSMinX(pill)+38;
     self.address.frame=NSMakeRect(left,round(NSMidY(pill)-textHeight/2),MAX(1,NSMinX(star)-8-left),textHeight);
+    NSString *hint=NSWidth(self.address.frame)<210 ? @"Search or type" : @"Search Google or type a URL";
+    if (![self.address.placeholderString isEqual:hint]) self.address.placeholderString=hint;
     for (NSButton *button in self.subviews) if ([button isKindOfClass:NSButton.class] && button.tag >= 21 && button.tag <= 23)
         button.frame=NSMakeRect(7+(button.tag-21)*36,h-77,32,28);
     [self viewWithTag:31].frame=star;
-    [self viewWithTag:33].frame=NSMakeRect(w-118,h-77,28,28);
+    [self viewWithTag:33].frame=self.downloadsFrame;
+    [self viewWithTag:35].frame=NSMakeRect(6,h-117,28,28);
     [self viewWithTag:32].frame=NSMakeRect(w-86,h-77,28,28);
     [self viewWithTag:30].frame=NSMakeRect(w-46,h-79,36,32);
-    [self viewWithTag:10].frame=NSMakeRect(MAX(0,w-130),h-115,120,24);
+    [self viewWithTag:10].frame=NSMakeRect(MAX(0,w-120),h-115,116,24);
     [self layoutBookmarks];
     self.content.frame=NSMakeRect(0,0,w,MAX(0,h-120));
     [self rebuild];
@@ -855,6 +897,39 @@ static CGFloat chipWidth(NSString *name) {
     }
     [self layoutBookmarks];
 }
+-(void)groupCurrentTab:(id)sender {
+    if (self.selected.length) emit(@[@"groupnew",self.wid,self.selected,@"",encode(@"blue")]);
+}
+-(NSMenu *)tabGroupsMenu {
+    NSMenu *menu=[[NSMenu alloc] initWithTitle:@"Tab groups"];
+    NSMenuItem *create=[menu addItemWithTitle:@"New group with current tab" action:@selector(groupCurrentTab:) keyEquivalent:@""];
+    create.target=self;
+    NSMutableDictionary<NSString *,NSMenu *> *groups=[NSMutableDictionary dictionary];
+    for (NSArray *tab in self.tabs) {
+        NSString *gid=tab[5];
+        if (!gid.length) continue;
+        NSMenu *list=groups[gid];
+        if (!list) {
+            if (!groups.count) [menu addItem:NSMenuItem.separatorItem];
+            NSString *name=[tab[3] length] ? tab[3] : @"Unnamed group";
+            NSMenuItem *item=[menu addItemWithTitle:name action:nil keyEquivalent:@""];
+            NSColor *color=groupColor(tab[4]);
+            item.image=[NSImage imageWithSize:NSMakeSize(12,12) flipped:NO drawingHandler:^BOOL(NSRect r) {
+                [color setFill]; [[NSBezierPath bezierPathWithOvalInRect:r] fill]; return YES;
+            }];
+            list=[[NSMenu alloc] initWithTitle:name];
+            item.submenu=list;
+            groups[gid]=list;
+        }
+        NSMenuItem *member=[list addItemWithTitle:[tab[1] length] ? tab[1] : @"New Tab" action:@selector(chooseTab:) keyEquivalent:@""];
+        member.target=self; member.representedObject=tab[0];
+        if ([tab[0] isEqual:self.selected]) member.state=NSControlStateValueOn;
+    }
+    return menu;
+}
+-(void)showGroups:(NSButton *)sender {
+    [self.tabGroupsMenu popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:sender];
+}
 -(void)searchTabs:(id)sender {
     NSMenu *menu=[NSMenu new];
     for (NSArray *t in self.tabs) {
@@ -873,14 +948,14 @@ static CGFloat chipWidth(NSString *name) {
 -(void)layoutBookmarks {
     for (NSView *v in self.subviews.copy)
         if ((v.tag >= 1000 && v.tag < 2000) || v.tag==34) [v removeFromSuperview];
-    CGFloat x=54, y=self.bounds.size.height-115;
+    CGFloat x=58, y=self.bounds.size.height-115;
     CGFloat limit=MAX(x,self.bounds.size.width-140);
     NSMutableArray<NSDictionary *> *nodes=[NSMutableArray array];
     NSMutableArray<NSNumber *> *widths=[NSMutableArray array];
     for (NSDictionary *node in self.bookmarkNodes) {
         if (![node isKindOfClass:NSDictionary.class] || ![node[@"title"] isKindOfClass:NSString.class]) continue;
         [nodes addObject:node];
-        CGFloat width=MIN(180,ceil([node[@"title"] sizeWithAttributes:@{NSFontAttributeName:[NSFont systemFontOfSize:13]}].width)+44);
+        CGFloat width=MIN(180,ceil([node[@"title"] sizeWithAttributes:@{NSFontAttributeName:[NSFont systemFontOfSize:13]}].width)+36);
         [widths addObject:@(width)];
     }
     CGFloat total=x;
