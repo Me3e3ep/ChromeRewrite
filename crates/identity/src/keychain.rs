@@ -166,3 +166,65 @@ impl CredentialStore for Keychain {
         }
     }
 }
+
+/// Separate service from website logins. Generate a key only for a new
+/// session file, never to work around locked or missing recovery credentials.
+pub fn session_key(create: bool, out: &mut [u8; 32]) -> Result<(), Error> {
+    const SERVICE: &[u8] = b"ChromeRewrite.session.v1";
+    const USER: &[u8] = b"local-session";
+    let (mut len, mut data) = (0, ptr::null_mut());
+    // Security returns a borrowed allocation, released below after copying.
+    let code = unsafe {
+        SecKeychainFindGenericPassword(
+            ptr::null(),
+            SERVICE.len() as u32,
+            SERVICE.as_ptr(),
+            USER.len() as u32,
+            USER.as_ptr(),
+            &mut len,
+            &mut data,
+            ptr::null_mut(),
+        )
+    };
+    match code {
+        0 if !data.is_null() => unsafe {
+            if len == 32 {
+                ptr::copy_nonoverlapping(data.cast::<u8>(), out.as_mut_ptr(), 32);
+            }
+            SecKeychainItemFreeContent(ptr::null_mut(), data);
+            if len == 32 {
+                Ok(())
+            } else {
+                Err(Error::Store)
+            }
+        },
+        -25300 if create => {
+            // A null generator selects the system default.
+            unsafe extern "C" {
+                fn SecRandomCopyBytes(rng: *const c_void, n: usize, bytes: *mut u8) -> i32;
+            }
+            if unsafe { SecRandomCopyBytes(ptr::null(), out.len(), out.as_mut_ptr()) } != 0 {
+                return Err(Error::Store);
+            }
+            let added = unsafe {
+                SecKeychainAddGenericPassword(
+                    ptr::null(),
+                    SERVICE.len() as u32,
+                    SERVICE.as_ptr(),
+                    USER.len() as u32,
+                    USER.as_ptr(),
+                    32,
+                    out.as_ptr().cast(),
+                    ptr::null_mut(),
+                )
+            };
+            if added == 0 {
+                Ok(())
+            } else {
+                Err(status(added))
+            }
+        }
+        -25300 => Err(Error::Missing),
+        other => Err(status(other)),
+    }
+}

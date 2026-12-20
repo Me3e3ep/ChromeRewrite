@@ -8,9 +8,16 @@ Use stable Rust and Apple's Command Line Tools. Run `source "$HOME/.cargo/env"` 
 
 Press ⌘L to enter an HTTP or HTTPS address. Bare domains use HTTPS and search terms go to Google. Press ⌘O to open a local PDF in a new tab. Try ⌘T, ⌘W, ⇧⌘T and ⌘N. Back and forward operate within the current WebKit view. Entering a new address replaces the view and starts a fresh navigation history.
 
-The AppKit shell sends commands to the Rust tab coordinator. The engine associates a native view with each load ID. Switching tabs keeps existing views alive. Closing a tab releases its view. Reopening loads the URL again. Bookmarks are sample data. Password management, ad blocking, durable recovery and automatic unloading are not connected. Avoid entering sensitive information in this prototype.
+The AppKit shell sends commands to the Rust tab coordinator. Switching tabs keeps existing views alive. Closing a tab releases its view. Reopening loads the URL again.
 
-Run `cargo run --locked -p browser -- --smoke-test` from a logged-in macOS desktop session. This offscreen check loads local HTML in WebKit, verifies the tab title, opens a generated one-page PDF in a second tab and checks that closing it restores the original view. It does not test live websites or sign-in.
+### Live services on macOS
+
+- **History and bookmarks.** The History menu lists the last 25 completed visits. Press ⌘D to save a bookmark and use the toolbar menu to reopen it. The app stores titles, local PDF paths and addresses in a local, unencrypted SQLite library under `~/Library/Application Support/ChromeRewrite`. History omits fragments and query parameters except YouTube watch IDs. Some links may open differently. Bookmarks retain full URLs. Chrome import and deletion controls still need a UI.
+- **Session recovery.** File → Save Tab Session replaces one encrypted snapshot of tab addresses, titles, groups and selection. Restore Saved Tabs opens additional windows and loads each selected tab first. Other pages load when selected. The first manual save may request Keychain access for a dedicated encryption key. Session snapshots can include full URLs. They do not capture unsent text, PDF position or page contents. Automatic crash recovery and password autofill remain disconnected.
+- **Filtering.** The app compiles WebKit rules before creating web views. The starter list covers subresources from doubleclick.net, google-analytics.com and googlesyndication.com and their subdomains. It is not a comprehensive blocklist.
+- **Memory.** Tab Diagnostics in the application menu samples tab counts and the number of tabs in the background for more than five minutes. This measures elapsed time only. Automatic release remains off until the engine can verify activity and recover unsaved work. The rule string size is not a browser memory measurement.
+
+Run `cargo run --locked -p browser -- --smoke-test` from a logged-in macOS desktop session. The offscreen check uses local HTML, a temporary PDF, an isolated profile and a test key. It exercises rule compilation, navigation, history, bookmarks, diagnostics and window restoration without accessing personal credentials. Live websites, Keychain prompts and real-world filtering require separate checks.
 
 ## Starting a parallel session
 

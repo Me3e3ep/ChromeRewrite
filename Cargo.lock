@@ -74,10 +74,20 @@ dependencies = [
 name = "browser"
 version = "0.1.0"
 dependencies = [
+ "benchmarks",
+ "blocking",
  "contracts",
  "engine",
+ "identity",
+ "library",
+ "memory",
+ "rand",
+ "recovery",
+ "serde_json",
  "shell",
  "tabs",
+ "url",
+ "zeroize",
 ]
 
 [[package]]

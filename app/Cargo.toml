@@ -10,3 +10,13 @@ tabs = { path = "../crates/tabs" }
 [target.'cfg(target_os = "macos")'.dependencies]
 shell = { path = "../crates/shell" }
 engine = { path = "../crates/engine" }
+identity = { path = "../crates/identity" }
+library = { path = "../crates/library" }
+recovery = { path = "../crates/recovery" }
+memory = { path = "../crates/memory" }
+blocking = { path = "../crates/blocking" }
+benchmarks = { path = "../crates/benchmarks" }
+serde_json = "1"
+rand = "0.8"
+zeroize = "1"
+url = "2"

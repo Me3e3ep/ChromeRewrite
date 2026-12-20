@@ -1,6 +1,8 @@
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
+mod services;
+#[cfg(target_os = "macos")]
 fn main() {
     macos::run();
 }
