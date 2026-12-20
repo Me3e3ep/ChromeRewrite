@@ -1,0 +1,7 @@
+[package]
+name = "tabs"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+contracts = { path = "../contracts" }

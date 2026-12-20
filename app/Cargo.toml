@@ -1,0 +1,16 @@
+[package]
+name = "browser"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+contracts = { path = "../crates/contracts" }
+tabs = { path = "../crates/tabs" }
+shell = { path = "../crates/shell" }
+engine = { path = "../crates/engine" }
+identity = { path = "../crates/identity" }
+library = { path = "../crates/library" }
+recovery = { path = "../crates/recovery" }
+memory = { path = "../crates/memory" }
+blocking = { path = "../crates/blocking" }
+benchmarks = { path = "../crates/benchmarks" }

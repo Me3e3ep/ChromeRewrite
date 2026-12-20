@@ -1,0 +1,7 @@
+[package]
+name = "benchmarks"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+contracts = { path = "../contracts" }
