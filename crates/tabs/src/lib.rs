@@ -223,7 +223,8 @@ impl Tabs {
                 if let Some(item) = self.closed.pop() {
                     match item {
                         Closed::Batch(items) => {
-                            for item in items {
+                            // Undo removals in reverse so saved indices stay valid.
+                            for item in items.into_iter().rev() {
                                 self.closed.push(item);
                                 e.extend(self.command(Command::Reopen));
                             }
@@ -388,20 +389,7 @@ impl Tabs {
                             .iter()
                             .any(|t| Some(t.id) == win.selected && t.group == Some(g))
                     {
-                        win.selected = win
-                            .tabs
-                            .iter()
-                            .find(|t| {
-                                t.group != Some(g)
-                                    && !win
-                                        .groups
-                                        .iter()
-                                        .any(|h| Some(h.id) == t.group && h.collapsed)
-                            })
-                            .map(|t| t.id);
-                    }
-                    if win.selected.is_none() {
-                        win.selected = win
+                        let next = win
                             .tabs
                             .iter()
                             .find(|t| {
@@ -410,6 +398,12 @@ impl Tabs {
                                     .any(|h| Some(h.id) == t.group && h.collapsed)
                             })
                             .map(|t| t.id);
+                        if let Some(tab) = next {
+                            self.select(w, tab, &mut e);
+                        } else {
+                            // The host needs a visible selection to present the new strip.
+                            self.insert_blank(w, &mut e);
+                        }
                     }
                 }
             }
@@ -439,6 +433,9 @@ impl Tabs {
                 let items = self.closed.split_off(start);
                 if !items.is_empty() {
                     self.closed.push(Closed::Batch(items));
+                    if self.windows[&w].tabs.is_empty() {
+                        self.insert_blank(w, &mut e);
+                    }
                 }
             }
             Command::GroupTab(w, g) => {
@@ -487,20 +484,24 @@ impl Tabs {
         }
         // Keep each group contiguous in the strip, preserving member order.
         for win in self.windows.values_mut() {
-            let mut ordered = Vec::with_capacity(win.tabs.len());
-            let mut remaining = std::mem::take(&mut win.tabs);
-            while !remaining.is_empty() {
-                let tab = remaining.remove(0);
-                let group = tab.group;
-                ordered.push(tab);
-                if let Some(group) = group {
-                    let (members, rest): (Vec<_>, Vec<_>) =
-                        remaining.into_iter().partition(|t| t.group == Some(group));
-                    ordered.extend(members);
-                    remaining = rest;
-                }
+            if win.groups.is_empty() {
+                continue;
             }
-            win.tabs = ordered;
+            let mut first = HashMap::new();
+            let mut slots = HashMap::new();
+            for (index, tab) in win.tabs.iter().enumerate() {
+                if let Some(id) = tab.group {
+                    first.entry(id).or_insert(index);
+                    if Some(tab.id) == win.selected {
+                        if let Some(g) = win.groups.iter_mut().find(|g| g.id == id) {
+                            g.collapsed = false;
+                        }
+                    }
+                }
+                slots.insert(tab.id, tab.group.map_or(index, |id| first[&id]));
+            }
+            // Stable sort by the first member's slot. Ordered strips need no moves.
+            win.tabs.sort_by_key(|tab| slots[&tab.id]);
         }
         self.finish(&mut e);
         e

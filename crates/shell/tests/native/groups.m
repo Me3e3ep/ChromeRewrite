@@ -5,6 +5,16 @@ static void preview(ShellView *shell, NSString *path) {
     [shell layoutSubtreeIfNeeded];
     NSBitmapImageRep *rep=[shell bitmapImageRepForCachingDisplayInRect:shell.bounds];
     [shell cacheDisplayInRect:shell.bounds toBitmapImageRep:rep];
+    if ([path hasSuffix:@"groups-expanded.png"]) {
+        CGFloat scale=rep.pixelsWide/NSWidth(shell.bounds);
+        // The inactive member has a blue baseline, the active member an open base.
+        NSColor *line=[rep colorAtX:500*scale y:39*scale];
+        NSColor *top=[rep colorAtX:500*scale y:8*scale];
+        NSColor *curve=[rep colorAtX:300*scale y:7*scale];
+        NSColor *base=[rep colorAtX:300*scale y:39*scale];
+        assert(line.blueComponent>0.8 && top.blueComponent<0.3);
+        assert(curve.blueComponent>0.8 && base.blueComponent<0.3);
+    }
     NSData *png=[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
     assert([png writeToFile:path atomically:YES]);
 }
@@ -17,7 +27,7 @@ int main(int argc, const char **argv) {
         NSString *a=[NSString stringWithFormat:@"1|%@|%@|%@|%@|10|0",encode(@"Reading"),encode(@"https://example.org"),title,blue];
         NSString *b=[NSString stringWithFormat:@"2|%@|%@|%@|%@|10|0",encode(@"Notes"),encode(@"about:blank"),title,blue];
         [shell apply:@[@"S",@"1",@"1",a,b]];
-        NSView *page=ShellCreateNewTabView(); page.frame=shell.content.bounds; [shell.content addSubview:page];
+        NSView *page=ShellCreateNewTabView(); page.autoresizingMask=NSViewWidthSizable|NSViewHeightSizable; page.frame=shell.content.bounds; [shell.content addSubview:page];
         NSUInteger headers=0; for (NSView *v in shell.strip.subviews) if ([v isKindOfClass:GroupButton.class]) headers++;
         assert(headers==1);
         NSString *dir=argc>1 ? @(argv[1]) : @"/tmp";
@@ -26,5 +36,8 @@ int main(int argc, const char **argv) {
         NSUInteger tabs=0; for (NSView *v in shell.strip.subviews) if ([v isKindOfClass:TabButton.class]) tabs++;
         assert(tabs==1);
         preview(shell,[dir stringByAppendingPathComponent:@"groups-collapsed.png"]);
+        [window setContentSize:NSMakeSize(440,360)];
+        [shell apply:@[@"S",@"1",@"1",a,b]];
+        preview(shell,[dir stringByAppendingPathComponent:@"groups-narrow.png"]);
     }
 }

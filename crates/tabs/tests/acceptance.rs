@@ -371,3 +371,38 @@ fn group_lifecycle_uses_ids_and_restores_as_a_batch() {
         .iter()
         .any(|t| t.id == third && t.group.is_none()));
 }
+
+#[test]
+fn collapsed_groups_keep_a_visible_selection_and_drag_order() {
+    let (mut tabs, w, a) = setup();
+    tabs.command(Command::NewTab(w));
+    let b = selected(&tabs, w);
+    tabs.command(Command::SetGroup(
+        w,
+        vec![a, b],
+        "Study".into(),
+        "cyan".into(),
+    ));
+    let g = tabs.window(w).unwrap().groups[0].id;
+    tabs.command(Command::CollapseGroup(w, g, true));
+    let c = selected(&tabs, w);
+    assert_ne!(c, a);
+    assert_ne!(c, b);
+    assert!(tabs.window(w).unwrap().groups[0].collapsed);
+    tabs.command(Command::DropTab(w, c, 2, Some(g)));
+    assert!(!tabs.window(w).unwrap().groups[0].collapsed);
+    tabs.command(Command::DropTab(w, c, 0, None));
+    tabs.command(Command::MoveGroup(w, g, 0));
+    let order = |t: &Tabs| {
+        t.window(w)
+            .unwrap()
+            .tabs
+            .iter()
+            .map(|x| x.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(order(&tabs), vec![a, b, c]);
+    tabs.command(Command::CloseGroup(w, g));
+    tabs.command(Command::Reopen);
+    assert_eq!(order(&tabs), vec![a, b, c]);
+}
