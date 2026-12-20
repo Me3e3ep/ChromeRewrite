@@ -1,4 +1,6 @@
 //! Messages shared by browser modules. IDs remain stable across moves.
+pub mod services;
+
 macro_rules! id {
     ($($name:ident),*) => {$(
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
