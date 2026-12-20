@@ -188,7 +188,7 @@ void page_open(uint64_t tab, uint64_t load, const char *raw) {
         return;
     }
     if ([text isEqual:@"about:blank"] || !text.length) {
-        page.view = [NSTextField labelWithString:@"New Tab    ·    ⌘L to search    ·    ⌘O to open a PDF"];
+        page.view = [NSView new];
         [page publish:@"New Tab" failed:NO];
         return;
     }
