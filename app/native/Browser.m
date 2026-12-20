@@ -1,0 +1,312 @@
+#import "Shell.h"
+#import <WebKit/WebKit.h>
+#import <PDFKit/PDFKit.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+
+typedef void (*PageReport)(uint64_t, uint64_t, const char *, const char *, bool);
+static PageReport report;
+static ShellCommandSink sendCommand;
+static bool smoke;
+static int result;
+
+@interface BrowserPage : NSObject <WKNavigationDelegate>
+@property uint64_t tab, load;
+@property(nonatomic, strong) NSView *view;
+@property(nonatomic, copy) NSString *address;
+@end
+
+// Load IDs are unique across all windows. Closing a page removes the only
+// owning entry and makes any queued callbacks for that generation harmless.
+static NSMutableDictionary<NSNumber *, BrowserPage *> *pages;
+static NSMutableDictionary<NSString *, NSWindow *> *windows;
+static void checkSmoke(BrowserPage *page, NSString *title);
+
+@implementation BrowserPage
+- (void)detachWebView {
+    if (![self.view isKindOfClass:WKWebView.class]) return;
+    WKWebView *web = (WKWebView *)self.view;
+    [web removeObserver:self forKeyPath:@"title"];
+    web.navigationDelegate = nil;
+    [web stopLoading];
+}
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
+    change:(NSDictionary *)change context:(void *)context {
+    WKWebView *web = object;
+    if (web == self.view && web.title.length && web.URL) {
+        self.address = web.URL.absoluteString;
+        [self publish:web.title failed:NO];
+    }
+}
+- (void)publish:(NSString *)title failed:(BOOL)failed {
+    NSString *address = self.address;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (pages[@(self.load)] != self) return;
+        report(self.tab, self.load, address.UTF8String, title.UTF8String, failed);
+        if (smoke) checkSmoke(self, title);
+    });
+}
+- (void)webView:(WKWebView *)web didCommitNavigation:(WKNavigation *)navigation {
+    self.address = web.URL.absoluteString ?: self.address;
+    [self publish:web.URL.host ?: @"Loading…" failed:NO];
+}
+- (void)webView:(WKWebView *)web didFinishNavigation:(WKNavigation *)navigation {
+    self.address = web.URL.absoluteString ?: self.address;
+    [self publish:web.title.length ? web.title : (web.URL.host ?: @"New Tab") failed:NO];
+}
+- (void)webView:(WKWebView *)web didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    if (error.code != NSURLErrorCancelled) [self fail:error.localizedDescription];
+}
+- (void)webView:(WKWebView *)web didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    [self webView:web didFailProvisionalNavigation:navigation withError:error];
+}
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)web {
+    [self fail:@"The web process stopped. Enter the address again to retry."];
+}
+- (void)fail:(NSString *)message {
+    [self detachWebView];
+    self.view = [NSTextField wrappingLabelWithString:message];
+    [self publish:message failed:YES];
+}
+- (void)webView:(WKWebView *)web decidePolicyForNavigationAction:(WKNavigationAction *)action
+  decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
+    NSString *scheme = action.request.URL.scheme.lowercaseString;
+    BOOL ok = [@[@"http", @"https", @"about"] containsObject:scheme];
+    if (ok && !action.targetFrame) {
+        decide(WKNavigationActionPolicyCancel);
+        [web loadRequest:action.request];
+        return;
+    }
+    decide(ok ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
+}
+@end
+
+static NSURL *webURL(NSString *input) {
+    NSURL *url = [NSURL URLWithString:input];
+    if (url.scheme.length) {
+        if (url.host.length && [@[@"https", @"http"] containsObject:url.scheme.lowercaseString]) return url;
+        return nil;
+    }
+    if ([input containsString:@"."] && [input rangeOfCharacterFromSet:NSCharacterSet.whitespaceCharacterSet].location == NSNotFound)
+        return [NSURL URLWithString:[@"https://" stringByAppendingString:input]];
+    NSURLComponents *search = [NSURLComponents componentsWithString:@"https://www.google.com/search"];
+    search.queryItems = @[[NSURLQueryItem queryItemWithName:@"q" value:input]];
+    return search.URL;
+}
+
+void page_open(uint64_t tab, uint64_t load, const char *raw) {
+    BrowserPage *page = [BrowserPage new];
+    pages[@(load)] = page;
+    page.tab = tab;
+    page.load = load;
+    NSString *text = [@(raw) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    page.address = text;
+    if ([text hasPrefix:@"/"] || [text hasPrefix:@"file:"]) {
+        NSURL *file = [text hasPrefix:@"/"] ? [NSURL fileURLWithPath:text] : [NSURL URLWithString:text];
+        if (!file.isFileURL || file.host.length || ![file.pathExtension.lowercaseString isEqual:@"pdf"]) {
+            [page fail:@"Choose a local PDF using Command-O."];
+            return;
+        }
+        PDFDocument *doc = [[PDFDocument alloc] initWithURL:file];
+        if (!doc) { [page fail:@"Could not open this PDF."]; return; }
+        PDFView *pdf = [PDFView new];
+        pdf.document = doc;
+        pdf.autoScales = YES;
+        page.view = pdf;
+        page.address = file.absoluteString;
+        [page publish:file.lastPathComponent failed:NO];
+        return;
+    }
+    if ([text isEqual:@"about:blank"] || !text.length) {
+        page.view = [NSTextField labelWithString:@"New Tab    ·    ⌘L to search    ·    ⌘O to open a PDF"];
+        [page publish:@"New Tab" failed:NO];
+        return;
+    }
+    WKWebView *web = [[WKWebView alloc] initWithFrame:NSMakeRect(0,0,800,600)];
+    web.navigationDelegate = page;
+    page.view = web;
+    [web addObserver:page forKeyPath:@"title" options:0 context:nil];
+    if (smoke) {
+        [web loadHTMLString:@"<title>Offline test</title><p>WebKit</p>" baseURL:nil];
+        return;
+    }
+    NSURL *url = webURL(text);
+    if (!url) { [page fail:@"Enter an HTTP or HTTPS address, or open a local PDF."]; return; }
+    [web loadRequest:[NSURLRequest requestWithURL:url]];
+}
+
+void page_close(uint64_t load) {
+    NSView *view = pages[@(load)].view;
+    [pages[@(load)] detachWebView];
+    [view removeFromSuperview];
+    [pages removeObjectForKey:@(load)];
+}
+
+void page_control(uint64_t load, int action) {
+    NSView *view = pages[@(load)].view;
+    if (![view isKindOfClass:WKWebView.class]) return;
+    WKWebView *web = (WKWebView *)view;
+    if (action == 0) [web reload];
+    else if (action < 0 && web.canGoBack) [web goBack];
+    else if (action > 0 && web.canGoForward) [web goForward];
+}
+
+void present_window(const char *snapshot, uint64_t load) {
+    NSArray *parts = [@(snapshot) componentsSeparatedByString:@"\t"];
+    NSString *wid = parts[1];
+    NSWindow *w = windows[wid];
+    BOOL created = !w;
+    if (!w) {
+        w = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,1100,760)
+            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                      NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
+            backing:NSBackingStoreBuffered defer:NO];
+        w.releasedWhenClosed = NO;
+        w.minSize = NSMakeSize(440,280);
+        w.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
+        w.delegate = (id<NSWindowDelegate>)NSApp.delegate;
+        w.contentView = [[ShellView alloc] initWithFrame:w.contentView.bounds];
+        [w center];
+        windows[wid] = w;
+    }
+    ShellView *shell = (ShellView *)w.contentView;
+    [shell apply:parts];
+    [shell layoutSubtreeIfNeeded];
+    BrowserPage *page = pages[@(load)];
+    NSView *view = page.view;
+    for (NSView *old in shell.content.subviews.copy)
+        if (old != view) [old removeFromSuperview];
+    if (view && view.superview != shell.content) {
+        view.frame = shell.content.bounds;
+        view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [shell.content addSubview:view];
+        if ([page.address isEqual:@"about:blank"]) {
+            shell.address.stringValue = @"";
+            [w makeFirstResponder:shell.address];
+        } else if (!shell.stripFocus) [w makeFirstResponder:view];
+    }
+    w.title = @"Rust Browser";
+    if (created && !smoke) [w makeKeyAndOrderFront:nil];
+    if ([page.address isEqual:@"about:blank"] && !shell.address.currentEditor)
+        shell.address.stringValue = @"";
+}
+
+void dismiss_window(uint64_t wid) {
+    NSString *key = @(wid).stringValue;
+    NSWindow *w = windows[key];
+    w.delegate = nil;
+    [windows removeObjectForKey:key];
+    [w close];
+}
+
+// Commands are copied before handing control back to the AppKit event loop.
+static void command(NSString *line) { sendCommand(line.UTF8String); }
+static void enqueue(const char *raw) {
+    NSString *line = @(raw);
+    dispatch_async(dispatch_get_main_queue(), ^{ command(line); });
+}
+static void navigate(ShellView *shell, NSString *address) {
+    NSData *data = [address dataUsingEncoding:NSUTF8StringEncoding];
+    NSMutableString *line = [NSMutableString stringWithFormat:@"nav\t%@\t%@\t",shell.wid,shell.selected];
+    const unsigned char *bytes = data.bytes;
+    for (NSUInteger i=0; i<data.length; i++) [line appendFormat:@"%02x",bytes[i]];
+    command(line);
+}
+
+static void finishSmoke(int code) {
+    result = code;
+    [NSApp stop:nil];
+    [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
+        location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil
+        subtype:0 data1:0 data2:0] atStart:NO];
+}
+
+// Exercise a real WebKit process, a PDFKit view and the Rust coordinator
+// without network access, credentials or a visible window.
+static void checkSmoke(BrowserPage *page, NSString *title) {
+    if (![title isEqual:@"Offline test"]) return;
+    ShellView *shell = (ShellView *)windows.allValues.firstObject.contentView;
+    NSView *original = page.view;
+    if (original.superview != shell.content || ![shell.tabs.firstObject[1] isEqual:title]) {
+        finishSmoke(2); return;
+    }
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSUUID.UUID.UUIDString stringByAppendingString:@".pdf"]];
+    NSTextField *label = [NSTextField labelWithString:@"Test PDF"];
+    [label sizeToFit];
+    NSData *pdf = [label dataWithPDFInsideRect:label.bounds];
+    if (![pdf writeToFile:path atomically:YES]) { finishSmoke(3); return; }
+    command([@"new\t" stringByAppendingString:shell.wid]);
+    navigate(shell, path);
+    PDFView *viewer = (PDFView *)shell.content.subviews.firstObject;
+    BOOL opened = [viewer isKindOfClass:PDFView.class] && viewer.document.pageCount == 1;
+    command([NSString stringWithFormat:@"close\t%@\t%@", shell.wid,shell.selected]);
+    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    BOOL resumed = original.superview == shell.content && pages.count == 1 && shell.tabs.count == 1;
+    if (opened && resumed) puts("WebKit → PDFKit → original WebKit tab passed");
+    finishSmoke(opened && resumed ? 0 : 4);
+}
+
+@interface BrowserHost : NSObject <NSApplicationDelegate,NSWindowDelegate>
+@end
+@implementation BrowserHost
+- (void)applicationDidFinishLaunching:(NSNotification *)note {
+    NSMenu *menu = [NSMenu new];
+    NSMenuItem *app = [menu addItemWithTitle:@"Browser" action:nil keyEquivalent:@""];
+    app.submenu = [NSMenu new];
+    [app.submenu addItemWithTitle:@"Quit Browser" action:@selector(terminate:) keyEquivalent:@"q"];
+    NSMenuItem *file = [menu addItemWithTitle:@"File" action:nil keyEquivalent:@""];
+    file.submenu = [NSMenu new];
+    [file.submenu addItemWithTitle:@"New Window" action:@selector(newWindow:) keyEquivalent:@"n"].target = self;
+    [file.submenu addItemWithTitle:@"Open PDF…" action:@selector(openPDF:) keyEquivalent:@"o"].target = self;
+    NSMenuItem *edit = [menu addItemWithTitle:@"Edit" action:nil keyEquivalent:@""];
+    edit.submenu = [NSMenu new];
+    [edit.submenu addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+    [edit.submenu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+    [edit.submenu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+    [edit.submenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+    NSApp.mainMenu = menu;
+    command(@"window");
+    if (smoke) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20*NSEC_PER_SEC),dispatch_get_main_queue(), ^{
+            fprintf(stderr,"Timed out waiting for WebKit\n"); finishSmoke(1);
+        });
+        navigate((ShellView *)windows.allValues.firstObject.contentView, @"https://example.invalid");
+    } else [NSApp activateIgnoringOtherApps:YES];
+}
+- (void)newWindow:(id)sender { command(@"window"); }
+- (void)openPDF:(id)sender {
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.allowedContentTypes = @[UTTypePDF];
+    if ([panel runModal] != NSModalResponseOK) return;
+    ShellView *shell = (ShellView *)NSApp.keyWindow.contentView;
+    if ([shell isKindOfClass:ShellView.class]) command([@"new\t" stringByAppendingString:shell.wid]);
+    else { command(@"window"); shell = (ShellView *)NSApp.keyWindow.contentView; }
+    if ([shell isKindOfClass:ShellView.class]) navigate(shell, panel.URL.absoluteString);
+}
+- (void)windowWillClose:(NSNotification *)note {
+    ShellView *shell = (ShellView *)[note.object contentView];
+    [windows removeObjectForKey:shell.wid];
+    command([@"closewindow\t" stringByAppendingString:shell.wid]);
+}
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)visible {
+    if (!visible) command(@"window");
+    return YES;
+}
+@end
+
+int browser_run(ShellCommandSink sink, PageReport callback, bool test) {
+    @autoreleasepool {
+        smoke = test;
+        sendCommand = sink;
+        report = callback;
+        pages = [NSMutableDictionary dictionary];
+        windows = [NSMutableDictionary dictionary];
+        ShellSetCommandSink(enqueue);
+        NSApplication *app = NSApplication.sharedApplication;
+        __attribute__((objc_precise_lifetime)) BrowserHost *host = [BrowserHost new];
+        app.delegate = host;
+        [app setActivationPolicy:smoke ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
+        [app run];
+        return result;
+    }
+}

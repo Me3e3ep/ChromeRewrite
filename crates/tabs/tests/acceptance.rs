@@ -252,3 +252,37 @@ fn moving_selected_tab_cancels_pending_save_in_destination() {
     b.command(Command::NewTab(d));
     assert!(b.saved(SaveResult::Saved(ak, Revision(0))).is_empty());
 }
+
+#[test]
+fn live_view_updates_address_and_title_without_duplicate_initial_visits() {
+    let (mut tabs, window, tab) = setup();
+    let first = key(&tabs, window, tab);
+    ready(&mut tabs, first.clone());
+    let updates = tabs.event(EngineEvent::Committed(
+        first.clone(),
+        "https://example.org/next".into(),
+        "New title".into(),
+    ));
+    assert!(!updates
+        .iter()
+        .any(|effect| matches!(effect, Effect::Visit(_))));
+    let snapshot = &tabs.window(window).unwrap().tabs[0];
+    assert_eq!(snapshot.url, "https://example.org/next");
+    assert_eq!(snapshot.title, "New title");
+    tabs.command(Command::Navigate(tab, "https://example.org/other".into()));
+    assert!(tabs
+        .event(EngineEvent::Committed(first, "old".into(), "stale".into()))
+        .is_empty());
+}
+
+#[test]
+fn retiring_the_last_empty_window_preserves_the_reopen_stack() {
+    let (mut tabs, window, tab) = setup();
+    tabs.discard_empty_window(window);
+    assert!(tabs.window(window).is_some());
+    tabs.command(Command::CloseTab(window, tab));
+    tabs.discard_empty_window(window);
+    assert!(tabs.windows().is_empty());
+    tabs.command(Command::Reopen);
+    assert_eq!(tabs.windows()[0].selected, Some(tab));
+}

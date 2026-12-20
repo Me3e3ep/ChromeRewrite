@@ -1,7 +1,16 @@
-//! Headless composition root for the browser state coordinator.
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+fn main() {
+    macos::run();
+}
+
+#[cfg(not(target_os = "macos"))]
 use contracts::{Command, Effect, EngineEvent, PageRequest};
+#[cfg(not(target_os = "macos"))]
 use tabs::Tabs;
 
+#[cfg(not(target_os = "macos"))]
 fn main() {
     let mut tabs = Tabs::default();
     let effects = tabs.command(Command::NewWindow);
