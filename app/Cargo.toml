@@ -16,7 +16,8 @@ recovery = { path = "../crates/recovery" }
 memory = { path = "../crates/memory" }
 blocking = { path = "../crates/blocking" }
 benchmarks = { path = "../crates/benchmarks" }
-serde_json = "1"
+# Verify encrypted PDF coordinates exactly after deserialization.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 rand = "0.8"
 zeroize = "1"
 url = "2"

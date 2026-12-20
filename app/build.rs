@@ -31,7 +31,13 @@ fn main() {
         assert!(status.success(), "failed to compile {src}");
         println!("cargo:rustc-link-arg-bin=browser={}", obj.display());
     }
-    for framework in ["AppKit", "WebKit", "PDFKit", "UniformTypeIdentifiers"] {
+    for framework in [
+        "CoreGraphics",
+        "AppKit",
+        "WebKit",
+        "PDFKit",
+        "UniformTypeIdentifiers",
+    ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }
 }
