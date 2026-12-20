@@ -194,7 +194,7 @@ static NSImage *bookmarkFolderIcon(void) {
         [shade(190,195,200) setFill]; NSRectFill(NSMakeRect(20,15.5,14,1));
     }
     [NSGraphicsContext restoreGraphicsState];
-    NSDictionary *attrs=@{NSFontAttributeName:[NSFont systemFontOfSize:13],NSForegroundColorAttributeName:NSColor.whiteColor};
+    NSDictionary *attrs=@{NSFontAttributeName:[NSFont systemFontOfSize:13 weight:active ? NSFontWeightMedium : NSFontWeightRegular],NSForegroundColorAttributeName:NSColor.whiteColor};
     CGFloat reserved=NSIsEmptyRect(self.closeRect) ? 12 : 32;
     CGFloat titleWidth=NSWidth(r)-42-reserved;
     if (titleWidth>=14) {
@@ -327,7 +327,7 @@ static NSArray<NSImage *> *serviceIcons(void) {
     [surface() setFill]; NSRectFill(NSIntersectionRect(dirty,self.bounds));
     CGFloat top=[self logoTop], w=self.bounds.size.width;
     NSString *logo=@"Google";
-    NSDictionary *a=@{NSFontAttributeName:[NSFont systemFontOfSize:88 weight:NSFontWeightMedium],NSForegroundColorAttributeName:NSColor.whiteColor};
+    NSDictionary *a=@{NSFontAttributeName:[NSFont systemFontOfSize:88 weight:NSFontWeightRegular],NSForegroundColorAttributeName:NSColor.whiteColor};
     NSSize size=[logo sizeWithAttributes:a];
     if (top-82>NSMaxY(self.searchRect)) [logo drawAtPoint:NSMakePoint((w-size.width)/2,top-82) withAttributes:a];
     [[NSColor colorWithWhite:0.98 alpha:1] setFill];
@@ -671,19 +671,19 @@ static CGFloat chipWidth(NSString *name) {
         self.siteButton.toolTip=@"View site information";
         self.siteButton.accessibilityLabel=self.siteButton.toolTip;
         [self addSubview:self.siteButton];
-        self.address=[NSTextField new]; self.address.placeholderString=@"Search Google or type a URL";
+        self.address=[NSTextField new]; self.address.placeholderAttributedString=[[NSAttributedString alloc] initWithString:@"Search Google or type a URL" attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:15],NSForegroundColorAttributeName:shade(175,175,175)}];
         self.address.bordered=NO; self.address.drawsBackground=NO;
         self.address.usesSingleLineMode=YES;
         self.address.focusRingType=NSFocusRingTypeNone;
         self.address.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-        self.address.textColor=NSColor.whiteColor; self.address.font=[NSFont systemFontOfSize:14];
+        self.address.textColor=NSColor.whiteColor; self.address.font=[NSFont systemFontOfSize:15];
         self.address.delegate=self; self.address.target=self; self.address.action=@selector(navigate:);
         [self addSubview:self.address];
         NSArray *titles=@[@"arrow.left",@"arrow.right",@"arrow.clockwise"];
         for (NSUInteger i=0;i<titles.count;i++) {
             NSButton *button=[NSButton buttonWithTitle:@"" target:self action:@selector(pageControl:)];
             button.image=[NSImage imageWithSystemSymbolName:titles[i] accessibilityDescription:nil];
-            button.image=[button.image imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:17 weight:NSFontWeightRegular]];
+            button.image=[button.image imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:17 weight:NSFontWeightMedium]];
             button.imagePosition=NSImageOnly;
             button.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
             button.bordered=NO; button.contentTintColor=NSColor.whiteColor;
@@ -765,7 +765,9 @@ static CGFloat chipWidth(NSString *name) {
     CGFloat left=NSMinX(pill)+38;
     self.address.frame=NSMakeRect(left,round(NSMidY(pill)-textHeight/2),MAX(1,NSMinX(star)-8-left),textHeight);
     NSString *hint=NSWidth(self.address.frame)<210 ? @"Search or type" : @"Search Google or type a URL";
-    if (![self.address.placeholderString isEqual:hint]) self.address.placeholderString=hint;
+    if (![self.address.placeholderAttributedString.string isEqual:hint])
+        self.address.placeholderAttributedString=[[NSAttributedString alloc] initWithString:hint attributes:@{
+            NSFontAttributeName:[NSFont systemFontOfSize:15],NSForegroundColorAttributeName:shade(175,175,175)}];
     for (NSButton *button in self.subviews) if ([button isKindOfClass:NSButton.class] && button.tag >= 21 && button.tag <= 23)
         button.frame=NSMakeRect(7+(button.tag-21)*36,h-77,32,28);
     [self viewWithTag:31].frame=star;
@@ -849,7 +851,10 @@ static CGFloat chipWidth(NSString *name) {
     self.siteButton.title=site ? @"" : @"G";
     self.siteButton.image=site ? [NSImage imageWithSystemSymbolName:@"slider.horizontal.3" accessibilityDescription:@"Site information"] : nil;
     self.siteButton.imagePosition=site ? NSImageOnly : NSNoImage;
-    if (![old isEqual:self.selected] || !self.address.currentEditor) self.address.stringValue=url;
+    if (![old isEqual:self.selected] || !self.address.currentEditor) {
+        self.address.stringValue=url;
+        if (!self.address.currentEditor) [self styleAddress];
+    }
     [self rebuild];
     if (oldTabs.count && !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
         NSMutableSet *visibleIDs=[NSMutableSet set];
@@ -1063,8 +1068,42 @@ static CGFloat chipWidth(NSString *name) {
 -(void)navigate:(id)sender {
     if (self.selected.length) emit(@[@"nav",self.wid,self.selected,encode(self.address.stringValue)]);
 }
--(void)controlTextDidBeginEditing:(NSNotification *)n { self.stripFocus=NO; [self setNeedsDisplay:YES]; }
--(void)controlTextDidEndEditing:(NSNotification *)n { [self setNeedsDisplay:YES]; }
+-(void)styleAddress {
+    if (self.address.currentEditor) return;
+    NSString *value=self.address.stringValue;
+    NSDictionary *base=@{NSFontAttributeName:self.address.font ?: [NSFont systemFontOfSize:15],
+                         NSForegroundColorAttributeName:NSColor.whiteColor};
+    NSMutableAttributedString *styled=[[NSMutableAttributedString alloc] initWithString:value attributes:base];
+    NSURLComponents *parts=[NSURLComponents componentsWithString:value];
+    if ([parts.string isEqual:value] && [@[@"http",@"https"] containsObject:parts.scheme.lowercaseString ?: @""] && parts.host.length) {
+        NSRange host=parts.rangeOfHost;
+        // Only emphasize an exact host range in the original text.
+        if (host.location!=NSNotFound && NSMaxRange(host)<=value.length &&
+            [[value substringWithRange:host] caseInsensitiveCompare:parts.host]==NSOrderedSame) {
+            [styled addAttribute:NSForegroundColorAttributeName value:shade(180,180,180) range:NSMakeRange(0,value.length)];
+            [styled addAttribute:NSForegroundColorAttributeName value:NSColor.whiteColor range:host];
+        }
+    }
+    self.address.attributedStringValue=styled;
+}
+-(void)controlTextDidBeginEditing:(NSNotification *)n {
+    self.stripFocus=NO;
+    NSTextView *editor=(NSTextView *)self.address.currentEditor;
+    if ([editor isKindOfClass:NSTextView.class]) {
+        [editor.textStorage setAttributes:@{NSFontAttributeName:self.address.font ?: [NSFont systemFontOfSize:15],
+                                             NSForegroundColorAttributeName:NSColor.whiteColor}
+                                   range:NSMakeRange(0,editor.textStorage.length)];
+    }
+    [self setNeedsDisplay:YES];
+}
+-(void)controlTextDidEndEditing:(NSNotification *)n {
+    __weak ShellView *weakSelf=self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ShellView *shell=weakSelf;
+        if (shell && !shell.address.currentEditor) [shell styleAddress];
+    });
+    [self setNeedsDisplay:YES];
+}
 -(BOOL)key:(NSEvent *)e {
     NSEventModifierFlags f=e.modifierFlags & (NSEventModifierFlagCommand|NSEventModifierFlagShift|NSEventModifierFlagOption|NSEventModifierFlagControl);
     NSString *c=e.charactersIgnoringModifiers.lowercaseString;
