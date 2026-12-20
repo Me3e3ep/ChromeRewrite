@@ -32,8 +32,21 @@ static NSColor *surface(void) { return shade(53,53,53); }
 @interface TabButton : NSButton
 @property(nonatomic,weak) ShellView *shell;
 @property(nonatomic,copy) NSString *tid;
+@property(nonatomic,copy) NSString *url;
+@property(nonatomic,strong) NSColor *groupColor;
+@property(nonatomic) BOOL hovered;
+@property(nonatomic) BOOL separator;
+@property(nonatomic,strong) NSTrackingArea *tracking;
 @end
 @implementation TabButton
+-(void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (self.tracking) [self removeTrackingArea:self.tracking];
+    self.tracking=[[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseEnteredAndExited|NSTrackingActiveInKeyWindow|NSTrackingInVisibleRect owner:self userInfo:nil];
+    [self addTrackingArea:self.tracking];
+}
+-(void)mouseEntered:(NSEvent *)event { self.hovered=YES; [self setNeedsDisplay:YES]; }
+-(void)mouseExited:(NSEvent *)event { self.hovered=NO; [self setNeedsDisplay:YES]; }
 -(void)drawRect:(NSRect)dirty {
     NSRect r=self.bounds;
     BOOL active=[self.tid isEqual:self.shell.selected];
@@ -49,12 +62,34 @@ static NSColor *surface(void) { return shade(53,53,53); }
         [p curveToPoint:NSMakePoint(r.size.width,0) controlPoint1:NSMakePoint(r.size.width-8,4) controlPoint2:NSMakePoint(r.size.width-6,0)];
         [p closePath]; [surface() setFill]; [p fill];
     }
+    if (!active && self.hovered) {
+        [shade(40,40,40) setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(r,5,1) xRadius:10 yRadius:10] fill];
+    }
+    if (!active && self.separator && !self.hovered) {
+        [shade(70,70,70) setFill]; NSRectFill(NSMakeRect(r.size.width-1,8,1,18));
+    }
+    if ([self.url hasPrefix:@"https://www.youtube.com"]) {
+        [shade(255,0,51) setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(19,10,16,12) xRadius:3 yRadius:3] fill];
+        NSBezierPath *play=[NSBezierPath bezierPath]; [play moveToPoint:NSMakePoint(25,12)];
+        [play lineToPoint:NSMakePoint(25,20)]; [play lineToPoint:NSMakePoint(31,16)]; [play closePath];
+        [NSColor.whiteColor setFill]; [play fill];
+    } else {
+        [shade(190,195,200) setStroke];
+        NSBezierPath *globe=[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(20,9,14,14)];
+        globe.lineWidth=1; [globe stroke];
+        NSBezierPath *meridian=[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(24,9,6,14)];
+        meridian.lineWidth=1; [meridian stroke];
+        NSRectFill(NSMakeRect(20,15.5,14,1));
+    }
     NSDictionary *attrs=@{NSFontAttributeName:[NSFont systemFontOfSize:13],NSForegroundColorAttributeName:NSColor.whiteColor};
     [NSGraphicsContext saveGraphicsState];
-    NSRectClip(NSMakeRect(15,0,MAX(0,r.size.width-48),30));
-    [self.title drawAtPoint:NSMakePoint(20,9) withAttributes:attrs];
+    NSRectClip(NSMakeRect(40,0,MAX(0,r.size.width-68),34));
+    [self.title drawAtPoint:NSMakePoint(42,9) withAttributes:attrs];
     [NSGraphicsContext restoreGraphicsState];
-    if (active) [@"×" drawAtPoint:NSMakePoint(r.size.width-26,9) withAttributes:attrs];
+    if (self.groupColor) { [self.groupColor setFill]; NSRectFill(NSMakeRect(14,2,MAX(0,r.size.width-28),2)); }
+    if (active || self.hovered) [@"×" drawAtPoint:NSMakePoint(r.size.width-26,9) withAttributes:attrs];
 }
 -(void)mouseDown:(NSEvent *)e {
     NSPoint start=e.locationInWindow;
@@ -121,7 +156,9 @@ static NSColor *surface(void) { return shade(53,53,53); }
     [self setNeedsLayout:YES];
 }
 -(CGFloat)logoTop {
-    return self.bounds.size.height * 0.804;
+    return self.bounds.size.height < 360 ? self.bounds.size.height-12 : self.bounds.size.height * 0.804;
+}
+-(CGFloat)searchOffset { return self.bounds.size.height < 360 ? 66 : 0;
 }
 -(CGFloat)pillWidth { return MIN(746,MAX(20,self.bounds.size.width-48)); }
 -(void)drawRect:(NSRect)dirty {
@@ -133,12 +170,13 @@ static NSColor *surface(void) { return shade(53,53,53); }
     [logo drawAtPoint:NSMakePoint((w-size.width)/2,top-82) withAttributes:a];
     [[NSColor colorWithWhite:0.98 alpha:1] setFill];
     CGFloat width=[self pillWidth];
-    [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect((w-width)/2,top-176,width,56) xRadius:28 yRadius:28] fill];
+    [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect((w-width)/2,top-176+[self searchOffset],width,56) xRadius:28 yRadius:28] fill];
     [shade(32,33,36) setStroke];
     NSBezierPath *magnifier=[NSBezierPath bezierPathWithOvalInRect:NSMakeRect((w-width)/2+24,top-154,12,12)];
     magnifier.lineWidth=2; [magnifier stroke];
-    NSBezierPath *handle=[NSBezierPath bezierPath]; [handle moveToPoint:NSMakePoint((w-width)/2+35,top-153)];
-    [handle lineToPoint:NSMakePoint((w-width)/2+41,top-159)]; handle.lineWidth=2; [handle stroke];
+    NSBezierPath *handle=[NSBezierPath bezierPath]; [handle moveToPoint:NSMakePoint((w-width)/2+35,top-153+[self searchOffset])];
+    [handle lineToPoint:NSMakePoint((w-width)/2+41,top-159+[self searchOffset])]; handle.lineWidth=2; [handle stroke];
+    if (self.bounds.size.height < 360) return;
     [shade(43,43,43) setFill];
     [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(w/2-24-48*[[NSUserDefaults standardUserDefaults] arrayForKey:@"ShellNewTabShortcuts"].count,top-354,48,48)] fill];
     NSDictionary *white=@{NSFontAttributeName:[NSFont systemFontOfSize:14],NSForegroundColorAttributeName:NSColor.whiteColor};
@@ -148,7 +186,8 @@ static NSColor *surface(void) { return shade(53,53,53); }
     [super layout];
     CGFloat width=[self pillWidth], top=[self logoTop], w=self.bounds.size.width;
     for (NSView *v in self.subviews) {
-        if (v.tag==1) v.frame=NSMakeRect((w-width)/2+52,top-160,width-76,24);
+        v.hidden=(self.bounds.size.height < 360 && (v.tag==2 || v.tag>=10));
+        if (v.tag==1) v.frame=NSMakeRect((w-width)/2+52,top-160+[self searchOffset],width-76,24);
         if (v.tag==2) v.frame=NSMakeRect(w/2-24-48*[[NSUserDefaults standardUserDefaults] arrayForKey:@"ShellNewTabShortcuts"].count,top-354,48,48);
         if (v.tag==3) v.frame=NSMakeRect(w-150,self.bounds.size.height-44,60,28);
         if (v.tag>=100) v.frame=NSMakeRect(w/2-180+90*(v.tag-100),top-435,86,32);
@@ -253,6 +292,8 @@ NSView *ShellCreateNewTabView(void) {
         self.window.titleVisibility=NSWindowTitleHidden;
         self.window.titlebarAppearsTransparent=YES;
     }
+    self.window.titleVisibility=NSWindowTitleHidden;
+    self.window.titlebarAppearsTransparent=YES;
     __weak ShellView *weakSelf=self;
     self.keyMonitor=[NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
         ShellView *view=weakSelf;
@@ -273,9 +314,12 @@ NSView *ShellCreateNewTabView(void) {
         self.address.textColor=NSColor.whiteColor; self.address.font=[NSFont systemFontOfSize:14];
         self.address.delegate=self; self.address.target=self; self.address.action=@selector(navigate:);
         [self addSubview:self.address];
-        NSArray *titles=@[@"←",@"→",@"↻"];
+        NSArray *titles=@[@"arrow.left",@"arrow.right",@"arrow.clockwise"];
         for (NSUInteger i=0;i<titles.count;i++) {
-            NSButton *button=[NSButton buttonWithTitle:titles[i] target:self action:@selector(pageControl:)];
+            NSButton *button=[NSButton buttonWithTitle:@"" target:self action:@selector(pageControl:)];
+            button.image=[NSImage imageWithSystemSymbolName:titles[i] accessibilityDescription:nil];
+            button.imagePosition=NSImageOnly;
+            button.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
             button.bordered=NO; button.contentTintColor=NSColor.whiteColor;
             button.font=[NSFont systemFontOfSize:21];
             button.tag=21+i; button.toolTip=(@[@"Back",@"Forward",@"Reload"])[i];
@@ -328,16 +372,11 @@ NSView *ShellCreateNewTabView(void) {
     NSUInteger i=0;
     for (NSArray *t in self.tabs) {
         TabButton *b=[[TabButton alloc] initWithFrame:NSMakeRect(126+i*width,0,width,34)];
-        b.shell=self; b.tid=t[0]; b.title=[t[1] length] ? t[1] : @"New Tab";
+        b.shell=self; b.tid=t[0]; b.url=t[2];
+        b.separator=(i+1<self.tabs.count && ![self.tabs[i+1][0] isEqual:self.selected]); b.title=[t[1] length] ? t[1] : @"New Tab";
         if ([t[3] length]) {
-            NSString *color=t[4];
-            NSDictionary *colors=@{@"blue":NSColor.systemBlueColor, @"red":NSColor.systemRedColor,
-                @"green":NSColor.systemGreenColor, @"yellow":NSColor.systemYellowColor,
-                @"purple":NSColor.systemPurpleColor};
-            NSColor *c=colors[color.lowercaseString] ?: NSColor.systemGrayColor;
-            NSMutableAttributedString *title=[[NSMutableAttributedString alloc] initWithString:[@"● " stringByAppendingString:b.title]];
-            [title addAttribute:NSForegroundColorAttributeName value:c range:NSMakeRange(0,1)];
-            b.attributedTitle=title;
+            NSDictionary *colors=@{@"blue":NSColor.systemBlueColor,@"red":NSColor.systemRedColor,@"green":NSColor.systemGreenColor,@"yellow":NSColor.systemYellowColor,@"purple":NSColor.systemPurpleColor};
+            b.groupColor=colors[[t[4] lowercaseString]] ?: NSColor.systemGrayColor;
             b.toolTip=t[3];
         }
         b.bordered=NO; b.lineBreakMode=NSLineBreakByTruncatingTail;
