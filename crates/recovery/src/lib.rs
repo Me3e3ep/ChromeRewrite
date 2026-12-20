@@ -87,6 +87,36 @@ struct Session {
     navigation: BTreeMap<String, NavigationRecord>,
     #[serde(default)]
     discarded: BTreeMap<String, u64>,
+    #[serde(default)]
+    reading: BTreeMap<String, ReadingPosition>,
+    #[serde(default)]
+    composers: BTreeMap<String, String>,
+}
+
+/// PDFKit page coordinates, zero-based page number and the original file identity.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReadingPosition {
+    pub page: u64,
+    pub x: f64,
+    pub y: f64,
+    pub zoom: f64,
+    pub device: u64,
+    pub inode: u64,
+    pub size: u64,
+    pub modified: i64,
+    pub nanos: i64,
+}
+
+impl ReadingPosition {
+    pub fn valid(&self) -> bool {
+        self.zoom.is_finite()
+            && self.zoom > 0.0
+            && self.x.is_finite()
+            && self.y.is_finite()
+            && self.page <= u32::MAX as u64
+            && self.size > 0
+    }
 }
 
 /// Engine-owned navigation information. The adapter must exclude credentials and form data.
@@ -318,6 +348,54 @@ impl<K: KeyProvider> RecoveryStore<K> {
         let mut session = self.read()?;
         session.windows = windows.iter().map(WindowRecord::from).collect();
         self.write(&session)
+    }
+
+    pub fn save_reading(&mut self, url: &str, position: ReadingPosition) -> Result<(), Error> {
+        if !url.starts_with("file:///") || !position.valid() {
+            return Err(Error::Invalid);
+        }
+        let mut session = self.read()?;
+        if session.reading.get(url) == Some(&position) {
+            return Ok(());
+        }
+        session.reading.insert(url.into(), position);
+        self.write(&session)
+    }
+
+    pub fn reading(&self, url: &str) -> Result<Option<ReadingPosition>, Error> {
+        Ok(self
+            .read()?
+            .reading
+            .remove(url)
+            .filter(ReadingPosition::valid))
+    }
+
+    // A document can be reopened with a different PageKey after a restart.
+    // A composer backup is indexed by its full user-confirmed identity.
+    fn composer_key(id: &DraftIdentity) -> Result<String, Error> {
+        if !id.valid() {
+            return Err(Error::Identity);
+        }
+        serde_json::to_string(id).map_err(|_| Error::Invalid)
+    }
+
+    pub fn update_composer(&mut self, draft: Draft) -> Result<(), Error> {
+        if draft.kind != FieldKind::SupportedDraft {
+            return Err(Error::Unsupported);
+        }
+        let key = Self::composer_key(&draft.identity)?;
+        let mut session = self.read()?;
+        if draft.text.is_empty() {
+            session.composers.remove(&key);
+        } else {
+            session.composers.insert(key, draft.text);
+        }
+        self.write(&session)
+    }
+
+    /// Return a copy for local review only. Never inject it into an editor.
+    pub fn review_composer(&self, id: &DraftIdentity) -> Result<Option<String>, Error> {
+        Ok(self.read()?.composers.remove(&Self::composer_key(id)?))
     }
 
     pub fn restore_windows(&self) -> Result<Vec<WindowSnapshot>, Error> {

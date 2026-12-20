@@ -7,7 +7,7 @@ use contracts::{
 };
 use library::{Bookmark, Library};
 use memory::MemoryPolicy;
-use recovery::{KeyProvider, RecoveryStore};
+use recovery::{Draft, DraftIdentity, FieldKind, KeyProvider, ReadingPosition, RecoveryStore};
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
@@ -35,6 +35,7 @@ pub struct Services {
     start: Instant,
     metrics: Recorder,
     filter_bytes: u64,
+    live: Option<RecoveryStore<SessionKey>>,
 }
 
 fn folder(b: &Bookmark) -> Value {
@@ -93,6 +94,7 @@ impl Services {
             start: Instant::now(),
             metrics: Recorder::default(),
             filter_bytes: 0,
+            live: None,
         }
     }
     pub fn rules(&mut self) -> String {
@@ -171,12 +173,12 @@ impl Services {
             .collect::<Vec<_>>();
         json!({"bookmarks":bookmarks,"recent":recent})
     }
-    fn session(&self, create: bool) -> Result<RecoveryStore<SessionKey>, &'static str> {
+    fn store(&self, name: &str, create: bool) -> Result<RecoveryStore<SessionKey>, &'static str> {
         let path = self
             .dir
             .as_ref()
             .ok_or("Private profile unavailable.")?
-            .join("windows.enc");
+            .join(name);
         let exists = path
             .try_exists()
             .map_err(|_| "Could not check saved session.")?;
@@ -185,7 +187,17 @@ impl Services {
         }
         let mut key = Zeroizing::new([0; 32]);
         if !self.smoke {
-            identity::keychain::session_key(create && !exists, &mut key)
+            let other = path.with_file_name(if name == "windows.enc" {
+                "live.enc"
+            } else {
+                "windows.enc"
+            });
+            let provision = create
+                && !exists
+                && !other
+                    .try_exists()
+                    .map_err(|_| "Unable to check recovery state.")?;
+            identity::keychain::session_key(provision, &mut key)
                 .map_err(|_| "Session key unavailable. Check Keychain access.")?;
         }
         Ok(RecoveryStore::new(path, SessionKey(key)))
@@ -201,13 +213,13 @@ impl Services {
             // Never serialize an engine error or an unfinished draft as window state.
             tab.state = PageState::Unloaded;
         }
-        self.session(true)?
+        self.store("windows.enc", true)?
             .save_windows(&windows)
             .map_err(|_| "Unable to save the session.")
     }
     pub fn restore(&self) -> Result<Vec<WindowSnapshot>, &'static str> {
         let windows = self
-            .session(false)?
+            .store("windows.enc", false)?
             .restore_windows()
             .map_err(|_| "Unable to read the saved session.")?;
         if windows
@@ -218,6 +230,59 @@ impl Services {
             return Err("Session contains an unsupported address.");
         }
         Ok(windows)
+    }
+    fn live(&mut self, create: bool) -> Result<&mut RecoveryStore<SessionKey>, &'static str> {
+        if self.live.is_none() {
+            self.live = Some(self.store("live.enc", create)?);
+        }
+        self.live.as_mut().ok_or("Recovery unavailable.")
+    }
+    pub fn save_pdf(&mut self, url: &str, pos: ReadingPosition) -> bool {
+        let Ok(store) = self.live(true) else {
+            return false;
+        };
+        store.save_reading(url, pos).is_ok()
+    }
+    pub fn pdf(&mut self, url: &str) -> Option<ReadingPosition> {
+        if !url.starts_with("file:///") {
+            return None;
+        }
+        self.live(false).ok()?.reading(url).ok().flatten()
+    }
+    pub fn draft(
+        &mut self,
+        id: DraftIdentity,
+        text: Option<&str>,
+    ) -> Result<Option<String>, &'static str> {
+        if id.origin != "https://chatgpt.com"
+            || id.field != "prompt-textarea"
+            || id.account.trim().is_empty()
+            || id.conversation.is_empty()
+            || !id
+                .conversation
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err("Unverified chat context.");
+        }
+        let store = self.live(true)?;
+        if let Some(text) = text {
+            if text.len() > 256 * 1024 {
+                return Err("Draft too large. Keep this tab open.");
+            }
+            store
+                .update_composer(Draft {
+                    identity: id,
+                    kind: FieldKind::SupportedDraft,
+                    text: text.into(),
+                })
+                .map_err(|_| "Draft could not be saved. Keep this tab open.")?;
+            Ok(None)
+        } else {
+            store
+                .review_composer(&id)
+                .map_err(|_| "Unable to read the draft.")
+        }
     }
     pub fn observe(&mut self, windows: &[WindowSnapshot]) {
         let mut live = HashSet::new();
@@ -277,6 +342,99 @@ impl Drop for Services {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn chat() -> DraftIdentity {
+        DraftIdentity {
+            origin: "https://chatgpt.com".into(),
+            account: "personal".into(),
+            conversation: "chat-1".into(),
+            field: "prompt-textarea".into(),
+        }
+    }
+
+    #[test]
+    fn manual_backups_are_private_scoped_and_deletable() {
+        let mut s = Services::new(true);
+        let text = "private prompt\n第二行";
+        s.draft(chat(), Some(text)).unwrap();
+        let bytes = std::fs::read(s.dir.as_ref().unwrap().join("live.enc")).unwrap();
+        assert!(!bytes.windows(text.len()).any(|w| w == text.as_bytes()));
+        s.live = None;
+        for id in [
+            DraftIdentity {
+                account: "work".into(),
+                ..chat()
+            },
+            DraftIdentity {
+                conversation: "chat-2".into(),
+                ..chat()
+            },
+        ] {
+            assert_eq!(s.draft(id, None).unwrap(), None);
+        }
+        for id in [
+            DraftIdentity {
+                origin: "https://chatgpt.com.example".into(),
+                ..chat()
+            },
+            DraftIdentity {
+                conversation: "chat/2".into(),
+                ..chat()
+            },
+            DraftIdentity {
+                account: " ".into(),
+                ..chat()
+            },
+            DraftIdentity {
+                field: "password".into(),
+                ..chat()
+            },
+        ] {
+            assert!(s.draft(id, Some("bad")).is_err());
+        }
+        assert!(s.draft(chat(), Some(&"a".repeat(262145))).is_err());
+        assert_eq!(s.draft(chat(), None).unwrap().as_deref(), Some(text));
+        s.draft(chat(), Some("")).unwrap();
+        s.live = None;
+        assert_eq!(s.draft(chat(), None).unwrap(), None);
+    }
+
+    #[test]
+    fn reading_and_draft_coexist_and_fail_closed_on_corruption() {
+        let mut s = Services::new(true);
+        let url = "file:///tmp/book.pdf";
+        let pos = ReadingPosition {
+            page: 3,
+            x: 45.5,
+            y: 710.25,
+            zoom: 1.5,
+            size: 1024,
+            inode: 33,
+            ..Default::default()
+        };
+        assert!(s.save_pdf(url, pos));
+        s.draft(chat(), Some("backup")).unwrap();
+        assert!(!s.save_pdf("https://example.org/book.pdf", pos));
+        assert!(!s.save_pdf(
+            url,
+            ReadingPosition {
+                zoom: f64::NAN,
+                ..pos
+            }
+        ));
+        s.live = None;
+        assert_eq!(s.pdf(url), Some(pos));
+        assert_eq!(s.pdf("file:///tmp/other.pdf"), None);
+        let path = s.dir.as_ref().unwrap().join("live.enc");
+        let mut data = std::fs::read(&path).unwrap();
+        data[20] ^= 1;
+        std::fs::write(&path, &data).unwrap();
+        assert_eq!(s.pdf(url), None);
+        assert!(!s.save_pdf(url, pos));
+        assert!(s.draft(chat(), None).is_err());
+        assert!(s.draft(chat(), Some("")).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), data);
+    }
+
     #[test]
     fn private_library_and_encrypted_window_round_trip() {
         let mut s = Services::new(true);
