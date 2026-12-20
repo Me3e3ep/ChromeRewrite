@@ -43,7 +43,7 @@ fn durable_history_search_and_selective_deletion() {
     let mut db = Library::open(&path).unwrap();
     let a = visit(1, "https://example.test/a", "Alpha");
     db.record_at(&a, 10).unwrap();
-    db.record_at(&a, 99).unwrap();
+    db.record_at(&a, 10).unwrap();
     db.record_at(&visit(2, "https://sub.example.test/b", "Beta"), 20)
         .unwrap();
     db.record_at(&visit(3, "https://notexample.test/c", "Gamma"), 30)
@@ -104,4 +104,36 @@ fn reorder_validates_siblings_and_deletes_subtree() {
     assert_eq!(db.bookmarks().unwrap()[0].children[0].id, b);
     db.delete_bookmark(folder).unwrap();
     assert!(db.bookmarks().unwrap().is_empty());
+}
+#[test]
+fn timestamped_visits_survive_restart_with_idempotent_replay() {
+    let tmp = Temp::new();
+    let path = tmp.file("db");
+    let v = visit(1, "https://example.test", "Example");
+    {
+        let mut db = Library::open(&path).unwrap();
+        db.record_at(&v, 10).unwrap();
+        db.record_at(&v, 10).unwrap();
+    }
+    {
+        let mut db = Library::open(&path).unwrap();
+        db.record_at(&v, 20).unwrap();
+        db.record_at(&v, 10).unwrap();
+        db.record_at(&v, 20).unwrap();
+        assert_eq!(db.search("", 10).unwrap().len(), 2);
+    }
+}
+#[test]
+fn durable_navigation_id_replays_across_restart() {
+    let tmp = Temp::new();
+    let path = tmp.file("db");
+    let v = visit(1, "https://example.test", "Example");
+    {
+        let mut db = Library::open(&path).unwrap();
+        db.record_event("session-a/nav-1", &v, 10).unwrap();
+    }
+    let mut db = Library::open(&path).unwrap();
+    db.record_event("session-a/nav-1", &v, 10).unwrap();
+    db.record_event("session-b/nav-1", &v, 20).unwrap();
+    assert_eq!(db.search("", 10).unwrap().len(), 2);
 }

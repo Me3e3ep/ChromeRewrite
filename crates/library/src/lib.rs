@@ -68,7 +68,22 @@ impl Library {
         Ok(Self { db })
     }
     pub fn record_at(&mut self, visit: &Visit, time_us: i64) -> Result<()> {
-        let event = serde_json::to_string(&(visit.key.tab.0, visit.key.load.0, &visit.url))?;
+        let event =
+            serde_json::to_string(&("at", visit.key.tab.0, visit.key.load.0, &visit.url, time_us))?;
+        self.insert_event(visit, time_us, &event)
+    }
+
+    /// Record a navigation using a host-generated durable ID. Reusing the ID
+    /// replays the same event, including after a database reopen.
+    pub fn record_event(&mut self, event_id: &str, visit: &Visit, time_us: i64) -> Result<()> {
+        if event_id.is_empty() {
+            return Err("Empty navigation ID".into());
+        }
+        let event = serde_json::to_string(&("navigation", event_id))?;
+        self.insert_event(visit, time_us, &event)
+    }
+
+    fn insert_event(&mut self, visit: &Visit, time_us: i64, event: &str) -> Result<()> {
         self.db.execute("INSERT OR IGNORE INTO visits(event,tab,load,url,title,host,time_us) VALUES(?,?,?,?,?,?,?)",
             params![event, visit.key.tab.0.to_string(), visit.key.load.0.to_string(), visit.url, visit.title, host(&visit.url), time_us])?;
         Ok(())
@@ -220,7 +235,10 @@ impl History for Library {
             .duration_since(UNIX_EPOCH)?
             .as_micros()
             .try_into()?;
-        self.record_at(visit, now)
+        // Legacy History has no event ID or timestamp. Preserve its original
+        // page-key deduplication for callers that cannot supply an envelope.
+        let event = serde_json::to_string(&(visit.key.tab.0, visit.key.load.0, &visit.url))?;
+        self.insert_event(visit, now, &event)
     }
     fn search(&self, query: &str, limit: usize) -> Result<Vec<Visit>> {
         let mut stmt = self.db.prepare("SELECT tab,load,url,title FROM visits WHERE instr(lower(title),lower(?1))>0 OR instr(lower(url),lower(?1))>0 ORDER BY time_us DESC,id DESC LIMIT ?2")?;

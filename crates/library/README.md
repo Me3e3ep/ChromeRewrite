@@ -15,11 +15,16 @@ Unix microseconds. `delete_range(start,end)` uses a half-open interval.
 read `bookmarks()`, append with `add_bookmark`, reorder siblings with
 `reorder`, and remove a subtree with `delete_bookmark`.
 
-The current Visit contract lacks a timestamp and a globally unique navigation
-ID. B must allocate nonrepeating page keys across restarts to distinguish new
-visits from replay. Repeated commits to the same URL under the same key
-collapse. A durable navigation ID and commit timestamp would remove these
-limitations. Restores should emit no visit unless navigation actually commits.
+For precise durable replay, the host should persist a unique navigation ID
+and commit timestamp with each visit envelope before delivery. Call
+`library.record_event(id, &visit, time_us)` on delivery and reuse the same ID
+on retries, including after restart. Generate a fresh ID for each genuine
+navigation even if the page key and URL repeat. `record_at` alternatively
+uses the page key, URL and supplied timestamp as identity. Replays must retain
+the original timestamp. The existing `History::record_visit` interface lacks
+an ID and timestamp, so its adapter retains page-key and URL deduplication
+and receipt time. Use the explicit API when page keys can repeat.
+Restores should emit no visit unless navigation actually commits.
 
 ## Migration
 
