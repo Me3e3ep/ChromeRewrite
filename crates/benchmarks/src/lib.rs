@@ -56,6 +56,20 @@ pub fn process_footprint(pid: u32) -> std::io::Result<u64> {
         .ok_or_else(|| std::io::Error::other("missing physical footprint"))
 }
 
+/// Summarize repeated observations without summing overlapping process footprints.
+pub fn median(values: &[u64]) -> Option<f64> {
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let n = sorted.len();
+    if n == 0 {
+        None
+    } else if n % 2 == 1 {
+        Some(sorted[n / 2] as f64)
+    } else {
+        Some((sorted[n / 2 - 1] as f64 + sorted[n / 2] as f64) / 2.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
