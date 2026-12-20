@@ -9,6 +9,8 @@ NSView *ShellCreateNewTabView(void);
 @property(nonatomic,copy) NSArray *bookmarkNodes;
 @property(nonatomic,strong) NSView *content;
 @property(nonatomic,strong) NSTextField *address;
+@property(nonatomic,strong) NSButton *siteButton;
+@property(nonatomic,copy) void (^showSiteInfo)(ShellView *shell);
 @property(nonatomic,strong) NSView *strip;
 @property(nonatomic,copy) NSString *wid;
 @property(nonatomic,copy) NSString *selected;

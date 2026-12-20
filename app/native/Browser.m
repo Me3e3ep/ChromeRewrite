@@ -4,6 +4,7 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #include <sys/stat.h>
+#import "SiteInfo.h"
 
 // Mirror recovery::ReadingPosition.
 typedef struct {
@@ -52,7 +53,7 @@ void user_notice(const char *message) {
 }
 
 
-@interface BrowserPage : NSObject <WKNavigationDelegate>
+@interface BrowserPage : NSObject <WKNavigationDelegate, NSPopoverDelegate>
 @property uint64_t tab, load, generation;
 @property ReadingPosition stamp, parkedPosition;
 @property(nonatomic, strong) PDFDocument *parkedDocument;
@@ -62,6 +63,8 @@ void user_notice(const char *message) {
 @property BOOL saving, finished, unsafeNavigation, approved;
 @property uint64_t probe, approvedGeneration;
 - (void)stopBackup;
+@property(nonatomic,strong) NSPopover *sitePopup;
+@property BOOL playbackSuspended;
 @property BOOL checkedPosition, playing, streaming, checkingMedia, checkingResponse;
 @property(nonatomic, strong) NSView *view;
 @property(nonatomic, copy) NSString *address;
@@ -74,12 +77,16 @@ static NSMutableDictionary<NSString *, NSWindow *> *windows;
 static void checkSmoke(BrowserPage *page, NSString *title);
 
 @implementation BrowserPage
+- (void)popoverDidClose:(NSNotification *)note {
+    if (note.object==self.sitePopup) self.sitePopup=nil;
+}
 - (void)stopBackup {
     self.backupChat = nil;
     self.backupAccount = nil;
     self.lastBackup = nil;
 }
 - (void)detachWebView {
+    [self.sitePopup close];
     [self stopBackup];
     if (![self.view isKindOfClass:WKWebView.class]) return;
     WKWebView *web = (WKWebView *)self.view;
@@ -92,6 +99,7 @@ static void checkSmoke(BrowserPage *page, NSString *title);
     change:(NSDictionary *)change context:(void *)context {
     WKWebView *web = object;
     if ([keyPath isEqual:@"URL"]) {
+        [self.sitePopup close];
         self.generation++;
         [self stopBackup];
         self.streaming = NO;
@@ -114,6 +122,11 @@ static void checkSmoke(BrowserPage *page, NSString *title);
     });
 }
 - (void)webView:(WKWebView *)web didCommitNavigation:(WKNavigation *)navigation {
+    [self.sitePopup close];
+    if (self.playbackSuspended) {
+        [web setAllMediaPlaybackSuspended:NO completionHandler:nil];
+        self.playbackSuspended=NO;
+    }
     self.generation++;
     self.finished = NO;
     [self stopBackup];
@@ -414,6 +427,42 @@ void page_control(uint64_t load, int action) {
     else if (action > 0 && web.canGoForward) [web goForward];
 }
 
+static void showSiteCard(ShellView *shell, BrowserPage *page) {
+    if (!page || page.view.superview!=shell.content) return;
+    if (page.sitePopup.shown) { [page.sitePopup close]; return; }
+    SiteInfo *card=[SiteInfo new];
+    if ([page.view isKindOfClass:WKWebView.class]) {
+        WKWebView *web=(WKWebView *)page.view;
+        card.web=web;
+        card.heading=web.URL.host ?: @"Page information";
+        card.pageTitle=web.title ?: card.heading;
+        card.paused=page.playbackSuspended;
+        __weak BrowserPage *weakPage=page;
+        __weak WKWebView *weakWeb=web;
+        card.setPlayback=^(BOOL paused) {
+            BrowserPage *current=weakPage;
+            if (!current || current.view!=weakWeb || current.playbackSuspended==paused) return;
+            current.playbackSuspended=paused;
+            [weakWeb setAllMediaPlaybackSuspended:paused completionHandler:nil];
+        };
+    } else {
+        BOOL pdf=[page.view isKindOfClass:PDFView.class];
+        card.heading=pdf ? @"Local PDF" : @"Page information";
+        card.pageTitle=pdf ? [NSURL URLWithString:page.address].lastPathComponent :
+            ([page.address isEqual:@"about:blank"] ? @"New Tab" : @"No active website");
+    }
+    NSPopover *popup=[NSPopover new];
+    popup.delegate=page;
+    popup.behavior=NSPopoverBehaviorTransient;
+    popup.contentViewController=card;
+    card.popup=popup;
+    [card summary:nil];
+    if (!card.web.URL.host.length) popup.contentSize=NSMakeSize(320,108);
+    page.sitePopup=popup;
+    NSRect anchor=NSMakeRect(120,NSHeight(shell.bounds)-81,MIN(320,NSWidth(shell.bounds)-120),36);
+    [popup showRelativeToRect:anchor ofView:shell preferredEdge:NSMinYEdge];
+}
+
 void present_window(const char *snapshot, uint64_t load) {
     NSArray *parts = [@(snapshot) componentsSeparatedByString:@"\t"];
     NSString *wid = parts[1];
@@ -434,6 +483,11 @@ void present_window(const char *snapshot, uint64_t load) {
     }
     ShellView *shell = (ShellView *)w.contentView;
     shell.bookmarkNodes = bookmarkTree ?: @[];
+    if (![shell.selected isEqual:parts[2]]) {
+        for (BrowserPage *old in pages.allValues)
+            if (old.view.superview==shell.content) [old.sitePopup close];
+    }
+    shell.showSiteInfo=^(ShellView *current) { showSiteCard(current,pages[@(load)]); };
     [shell apply:parts];
     [shell layoutSubtreeIfNeeded];
     BrowserPage *page = pages[@(load)];

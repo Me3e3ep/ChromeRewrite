@@ -71,7 +71,15 @@ static NSColor *surface(void) { return shade(53,53,53); }
         [p curveToPoint:NSMakePoint(r.size.width-8,20) controlPoint1:NSMakePoint(r.size.width-12,34) controlPoint2:NSMakePoint(r.size.width-8,28)];
         [p lineToPoint:NSMakePoint(r.size.width-8,10)];
         [p curveToPoint:NSMakePoint(r.size.width,0) controlPoint1:NSMakePoint(r.size.width-8,4) controlPoint2:NSMakePoint(r.size.width-6,0)];
-        [p closePath]; [surface() setFill]; [p fill];
+        [p closePath];
+        // NSButton uses a flipped coordinate system. Only mirror the silhouette.
+        if (self.isFlipped) {
+            NSAffineTransform *flip=[NSAffineTransform transform];
+            [flip translateXBy:0 yBy:NSHeight(r)];
+            [flip scaleXBy:1 yBy:-1];
+            [p transformUsingAffineTransform:flip];
+        }
+        [surface() setFill]; [p fill];
     }
     if (!active && self.hovered) {
         [shade(40,40,40) setFill];
@@ -306,11 +314,32 @@ static NSColor *surface(void) { return shade(53,53,53); }
 NSView *ShellCreateNewTabView(void) {
     return [[NewTabView alloc] initWithFrame:NSZeroRect];
 }
+@interface ShellView ()
+@property(nonatomic,copy) NSArray<NSButton *> *fullscreenButtons;
+@end
 @implementation ShellView
+-(void)fullscreenChanged:(NSNotification *)notification {
+    [self positionWindowButtons];
+    [self setNeedsLayout:YES];
+}
+-(void)fullscreenAction:(NSButton *)button {
+    if (!(self.window.styleMask & NSWindowStyleMaskFullScreen)) return;
+    if (button==self.fullscreenButtons.firstObject) [self.window performClose:button];
+    else [self.window toggleFullScreen:button];
+}
+-(void)siteInfo:(NSButton *)sender {
+    if (self.showSiteInfo) self.showSiteInfo(self);
+    else [self.window makeFirstResponder:self.address];
+}
 -(BOOL)acceptsFirstResponder { return YES; }
 -(void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
     if (self.keyMonitor) { [NSEvent removeMonitor:self.keyMonitor]; self.keyMonitor=nil; }
+    NSNotificationCenter *center=NSNotificationCenter.defaultCenter;
+    for (NSString *event in @[NSWindowDidEnterFullScreenNotification,NSWindowDidExitFullScreenNotification]) {
+        [center removeObserver:self name:event object:nil];
+        if (self.window) [center addObserver:self selector:@selector(fullscreenChanged:) name:event object:self.window];
+    }
     if (!self.window) return;
     if (!(self.window.styleMask & NSWindowStyleMaskFullSizeContentView)) {
         self.window.styleMask |= NSWindowStyleMaskFullSizeContentView;
@@ -330,7 +359,9 @@ NSView *ShellCreateNewTabView(void) {
 }
 -(void)positionWindowButtons {
     NSWindow *window=self.window;
-    if (!window || (window.styleMask & NSWindowStyleMaskFullScreen)) return;
+    BOOL fullscreen=(window.styleMask & NSWindowStyleMaskFullScreen)!=0;
+    for (NSButton *button in self.fullscreenButtons) button.hidden=!fullscreen;
+    if (!window || fullscreen) return;
     for (NSNumber *kind in @[@(NSWindowCloseButton),@(NSWindowMiniaturizeButton),@(NSWindowZoomButton)]) {
         NSButton *button=[window standardWindowButton:kind.integerValue];
         if (!button.superview) continue;
@@ -347,8 +378,33 @@ NSView *ShellCreateNewTabView(void) {
     if ((self=[super initWithFrame:frame])) {
 
         self.strip=[TabStripView new]; [self addSubview:self.strip];
+        // AppKit retracts the native title bar in full screen.
+        NSMutableArray *controls=[NSMutableArray array];
+        NSArray *colors=@[shade(255,95,87),shade(37,37,37),shade(40,200,64)];
+        for (NSUInteger i=0;i<3;i++) {
+            NSButton *button=[NSButton buttonWithTitle:@"" target:self action:@selector(fullscreenAction:)];
+            button.bordered=NO; button.hidden=YES; button.enabled=i!=1;
+            button.toolTip=(@[@"Close window",@"Minimize unavailable in full screen",@"Exit full screen"])[i];
+            button.accessibilityLabel=button.toolTip;
+            NSColor *color=colors[i];
+            button.image=[NSImage imageWithSize:NSMakeSize(12,12) flipped:NO drawingHandler:^BOOL(NSRect r) {
+                [color setFill]; [[NSBezierPath bezierPathWithOvalInRect:r] fill]; return YES;
+            }];
+            button.imagePosition=NSImageOnly;
+            [self addSubview:button]; [controls addObject:button];
+        }
+        self.fullscreenButtons=controls;
+        self.siteButton=[NSButton buttonWithTitle:@"G" target:self action:@selector(siteInfo:)];
+        self.siteButton.bordered=NO;
+        self.siteButton.font=[NSFont boldSystemFontOfSize:17];
+        self.siteButton.contentTintColor=NSColor.whiteColor;
+        self.siteButton.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        self.siteButton.toolTip=@"View site information";
+        self.siteButton.accessibilityLabel=self.siteButton.toolTip;
+        [self addSubview:self.siteButton];
         self.address=[NSTextField new]; self.address.placeholderString=@"Search Google or type a URL";
         self.address.bordered=NO; self.address.drawsBackground=NO;
+        self.address.usesSingleLineMode=YES;
         self.address.focusRingType=NSFocusRingTypeNone;
         self.address.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
         self.address.textColor=NSColor.whiteColor; self.address.font=[NSFont systemFontOfSize:14];
@@ -385,10 +441,8 @@ NSView *ShellCreateNewTabView(void) {
     [shade(5,5,5) setFill]; NSRectFill(NSMakeRect(0,h-40,w,40));
     [shade(32,33,36) setFill];
     NSBezierPath *bar=[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(120,h-81,MAX(20,w-174),36) xRadius:17 yRadius:17]; [bar fill];
-    NSDictionary *indicator=@{NSFontAttributeName:[NSFont boldSystemFontOfSize:17],NSForegroundColorAttributeName:NSColor.whiteColor};
     [shade(53,53,53) setFill];
     [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(126,h-75,24,24)] fill];
-    [@"G" drawAtPoint:NSMakePoint(131,h-73) withAttributes:indicator];
     if (self.address.currentEditor) {
         [shade(113,218,235) setStroke]; bar.lineWidth=2; [bar stroke];
     }
@@ -401,7 +455,11 @@ NSView *ShellCreateNewTabView(void) {
     CGFloat w=self.bounds.size.width,h=self.bounds.size.height;
     [self positionWindowButtons];
     self.strip.frame=NSMakeRect(0,h-40,MAX(0,w),40);
-    self.address.frame=NSMakeRect(158,h-75,MAX(20,w-216),24);
+    for (NSUInteger i=0;i<self.fullscreenButtons.count;i++)
+        self.fullscreenButtons[i].frame=NSMakeRect(9+i*20,h-30,20,20);
+    self.siteButton.frame=NSMakeRect(126,h-75,24,24);
+    CGFloat textHeight=ceil(self.address.intrinsicContentSize.height);
+    self.address.frame=NSMakeRect(158,round(h-63-textHeight/2),MAX(20,w-216),textHeight);
     for (NSButton *button in self.subviews) if ([button isKindOfClass:NSButton.class] && button.tag >= 21 && button.tag <= 23)
         button.frame=NSMakeRect(7+(button.tag-21)*36,h-77,32,28);
     [self viewWithTag:30].frame=NSMakeRect(w-46,h-79,36,32);
@@ -444,6 +502,10 @@ NSView *ShellCreateNewTabView(void) {
     self.tabs=tabs;
     NSString *url=@"";
     for (NSArray *t in tabs) if ([t[0] isEqual:self.selected]) url=t[2];
+    BOOL site=url.length && ![url isEqual:@"about:blank"];
+    self.siteButton.title=site ? @"" : @"G";
+    self.siteButton.image=site ? [NSImage imageWithSystemSymbolName:@"slider.horizontal.3" accessibilityDescription:@"Site information"] : nil;
+    self.siteButton.imagePosition=site ? NSImageOnly : NSNoImage;
     if (![old isEqual:self.selected] || !self.address.currentEditor) self.address.stringValue=url;
     [self rebuild];
     [self layoutBookmarks];

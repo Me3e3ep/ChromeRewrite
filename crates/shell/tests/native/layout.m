@@ -27,6 +27,20 @@ static void checkToolbar(void) {
     CGFloat bar=[[image colorAtX:400*scale y:60*scale] colorUsingColorSpace:NSColorSpace.sRGBColorSpace].redComponent;
     CGFloat background=[[image colorAtX:400*scale y:130*scale] colorUsingColorSpace:NSColorSpace.sRGBColorSpace].redComponent;
     assert(strip < bar && bar < background);
+    // Inside the flared base but outside the rounded upper corner.
+    CGFloat upper=[[image colorAtX:132*scale y:8*scale] colorUsingColorSpace:NSColorSpace.sRGBColorSpace].redComponent;
+    CGFloat lower=[[image colorAtX:132*scale y:39*scale] colorUsingColorSpace:NSColorSpace.sRGBColorSpace].redComponent;
+    assert(lower>upper);
+    assert(fabs(NSMidY(shell.address.frame)-NSMidY(shell.siteButton.frame))<=0.5);
+    assert([shell.siteButton.title isEqual:@"G"]);
+    __block NSUInteger clicks=0;
+    shell.showSiteInfo=^(ShellView *sender) { clicks++; };
+    [shell.siteButton performClick:nil];
+    [shell apply:@[@"S",@"1",@"1", [NSString stringWithFormat:@"1|%@|%@||",encode(@"Example"),encode(@"https://example.org/")]]];
+    assert(shell.siteButton.image && !shell.siteButton.title.length);
+    [shell.siteButton performClick:nil];
+    assert(clicks==2);
+    for (NSButton *button in shell.fullscreenButtons) assert(button.hidden);
 }
 
 int main(void) {
