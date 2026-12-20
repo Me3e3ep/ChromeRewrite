@@ -181,7 +181,7 @@ static NSColor *surface(void) { return shade(53,53,53); }
     return NSMakeRect((w-width)/2,MAX(4,self.logoTop-176),width,56);
 }
 -(void)drawRect:(NSRect)dirty {
-    [surface() setFill]; NSRectFill(dirty);
+    [surface() setFill]; NSRectFill(NSIntersectionRect(dirty,self.bounds));
     CGFloat top=[self logoTop], w=self.bounds.size.width;
     NSString *logo=@"Google";
     NSDictionary *a=@{NSFontAttributeName:[NSFont systemFontOfSize:88 weight:NSFontWeightMedium],NSForegroundColorAttributeName:NSColor.whiteColor};
@@ -349,6 +349,7 @@ NSView *ShellCreateNewTabView(void) {
         self.strip=[TabStripView new]; [self addSubview:self.strip];
         self.address=[NSTextField new]; self.address.placeholderString=@"Search Google or type a URL";
         self.address.bordered=NO; self.address.drawsBackground=NO;
+        self.address.focusRingType=NSFocusRingTypeNone;
         self.address.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
         self.address.textColor=NSColor.whiteColor; self.address.font=[NSFont systemFontOfSize:14];
         self.address.delegate=self; self.address.target=self; self.address.action=@selector(navigate:);
@@ -372,7 +373,10 @@ NSView *ShellCreateNewTabView(void) {
         NSButton *menu=[NSButton buttonWithTitle:@"⋮" target:self action:@selector(browserMenu:)];
         menu.tag=30; menu.bordered=NO; menu.contentTintColor=NSColor.whiteColor;
         menu.font=[NSFont systemFontOfSize:22]; menu.toolTip=@"Browser menu"; [self addSubview:menu];
-        self.content=[NSView new]; [self addSubview:self.content];
+        self.content=[NSView new];
+        // A page can receive a dirty rect extending into the toolbar on macOS 14+.
+        if (@available(macOS 14.0, *)) self.content.clipsToBounds=YES;
+        [self addSubview:self.content];
     } return self;
 }
 -(void)drawRect:(NSRect)dirty {
