@@ -17,4 +17,4 @@ Record numeric samples by run, workload, configuration, phase and timestamp outs
 
 ## Status
 
-No completed comparative runs. Chrome baseline requires an isolated profile and manual workload execution. Candidate browser is headless. No savings claim is supported. MetricsSink accepts numeric events only; phase and run metadata belong in the harness.
+The [macOS study pilot](study-pilot.md) includes one full idle and revisit run and two shorter repeats with signed-out live sites. Sustained savings remain unproven. Keep raw samples and disposable profiles out of Git.
