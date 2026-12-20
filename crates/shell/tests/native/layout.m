@@ -6,6 +6,10 @@
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
+        assert(siteIcon([NSURL URLWithString:@"https://github.com"]) != nil);
+        assert(siteIcon([NSURL URLWithString:@"https://www.youtube.com/watch?v=sample"]) != nil);
+        assert(siteIcon([NSURL URLWithString:@"https://github.com.example.org"]) == nil);
+        assert(siteIcon([NSURL URLWithString:@"http://github.com"]) == nil);
         TabButton *tab=[[TabButton alloc] initWithFrame:NSMakeRect(0,0,30,34)];
         tab.hovered=YES;
         assert(NSIsEmptyRect(tab.closeRect));
