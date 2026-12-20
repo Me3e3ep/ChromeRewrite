@@ -80,6 +80,11 @@ static NSImage *siteIcon(NSURL *url) {
     });
     return icons[host];
 }
+@interface BookmarkButton : NSButton
+@property(nonatomic,strong) id payload;
+@end
+@implementation BookmarkButton
+@end
 static NSImage *bookmarkFolderIcon(void) {
     static NSImage *icon;
     static dispatch_once_t once;
@@ -519,7 +524,7 @@ static NSUInteger dropIndex(ShellView *shell, CGFloat x, NSString *skipTab, NSSt
     NSMutableDictionary *tabs=[NSMutableDictionary dictionary], *groups=[NSMutableDictionary dictionary];
     for (NSView *v in shell.strip.subviews) {
         if ([v isKindOfClass:GroupButton.class]) groups[((GroupButton *)v).gid]=[NSValue valueWithRect:v.frame];
-        if ([v isKindOfClass:TabButton.class]) {
+        if ([v isKindOfClass:TabButton.class] && !((TabButton *)v).animationGhost) {
             TabButton *tab=(TabButton *)v;
             tabs[tab.tid]=[NSValue valueWithRect:v.frame];
             if (tab.gid.length) groups[tab.gid]=[NSValue valueWithRect:NSUnionRect([groups[tab.gid] rectValue],v.frame)];
@@ -806,7 +811,7 @@ static CGFloat chipWidth(NSString *name) {
     [self rebuild];
     if (oldTabs.count && !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
         NSMutableSet *visibleIDs=[NSMutableSet set];
-        for (NSView *v in self.strip.subviews) if ([v isKindOfClass:TabButton.class])
+        for (NSView *v in self.strip.subviews) if ([v isKindOfClass:TabButton.class] && !((TabButton *)v).animationGhost)
             [visibleIDs addObject:((TabButton *)v).tid];
         for (TabButton *ghost in oldViews) {
             if ([visibleIDs containsObject:ghost.tid]) continue;
@@ -825,7 +830,7 @@ static CGFloat chipWidth(NSString *name) {
             reordered=[oldIDs isEqual:newIDs] && ![[oldTabs valueForKey:@"description"] isEqual:[tabs valueForKey:@"description"]];
         }
         if (reordered) for (NSView *v in self.strip.subviews) {
-            if (![v isKindOfClass:TabButton.class]) continue;
+            if (![v isKindOfClass:TabButton.class] || ((TabButton *)v).animationGhost) continue;
             NSValue *value=oldFrames[((TabButton *)v).tid];
             if (!value) continue;
             NSRect destination=v.frame, start=value.rectValue;
@@ -836,10 +841,9 @@ static CGFloat chipWidth(NSString *name) {
                 v.animator.frame=destination;
             } completionHandler:nil];
         }
-        NSMutableSet *previous=[NSMutableSet set];
-        for (NSArray *tab in oldTabs) [previous addObject:tab[0]];
+        NSSet *previous=[NSSet setWithArray:oldFrames.allKeys];
         for (NSView *view in self.strip.subviews) {
-            if (![view isKindOfClass:TabButton.class]) continue;
+            if (![view isKindOfClass:TabButton.class] || ((TabButton *)view).animationGhost) continue;
             TabButton *tab=(TabButton *)view;
             if ([previous containsObject:tab.tid]) continue;
             tab.alphaValue=0;
@@ -867,16 +871,31 @@ static CGFloat chipWidth(NSString *name) {
     if (self.selected.length) emit(@[(@[@"back",@"forward",@"reload"])[sender.tag-21],self.wid,self.selected]);
 }
 -(void)layoutBookmarks {
-    for (NSView *v in self.subviews.copy) if (v.tag >= 1000 && v.tag < 2000) [v removeFromSuperview];
+    for (NSView *v in self.subviews.copy)
+        if ((v.tag >= 1000 && v.tag < 2000) || v.tag==34) [v removeFromSuperview];
     CGFloat x=54, y=self.bounds.size.height-115;
-    NSUInteger index=0;
+    CGFloat limit=MAX(x,self.bounds.size.width-140);
+    NSMutableArray<NSDictionary *> *nodes=[NSMutableArray array];
+    NSMutableArray<NSNumber *> *widths=[NSMutableArray array];
     for (NSDictionary *node in self.bookmarkNodes) {
-        if (![node isKindOfClass:NSDictionary.class] || ![node[@"title"] isKindOfClass:NSString.class]) { index++; continue; }
-        NSString *title=node[@"title"];
-        CGFloat width=MIN(180,[title sizeWithAttributes:@{NSFontAttributeName:[NSFont systemFontOfSize:13]}].width+42);
-        if (x+width > self.bounds.size.width-140 || index>=1000) break;
-        NSButton *button=[NSButton buttonWithTitle:title target:self action:@selector(bookmarkClicked:)];
-        button.tag=1000+index; button.bordered=NO; button.contentTintColor=NSColor.whiteColor;
+        if (![node isKindOfClass:NSDictionary.class] || ![node[@"title"] isKindOfClass:NSString.class]) continue;
+        [nodes addObject:node];
+        CGFloat width=MIN(180,ceil([node[@"title"] sizeWithAttributes:@{NSFontAttributeName:[NSFont systemFontOfSize:13]}].width)+44);
+        [widths addObject:@(width)];
+    }
+    CGFloat total=x;
+    for (NSNumber *width in widths) total+=width.doubleValue+8;
+    BOOL overflow=total>limit;
+    if (overflow) limit-=32;
+    NSUInteger index=0;
+    for (;index<nodes.count && index<1000;index++) {
+        NSDictionary *node=nodes[index];
+        CGFloat width=widths[index].doubleValue;
+        if (x+width>limit) break;
+        BookmarkButton *button=[BookmarkButton new];
+        button.title=node[@"title"]; button.target=self; button.action=@selector(bookmarkClicked:);
+        button.tag=1000+index; button.payload=node;
+        button.bordered=NO; button.contentTintColor=NSColor.whiteColor;
         button.font=[NSFont systemFontOfSize:13]; button.alignment=NSTextAlignmentLeft;
         if ([node[@"children"] isKindOfClass:NSArray.class]) {
             button.image=bookmarkFolderIcon();
@@ -884,13 +903,25 @@ static CGFloat chipWidth(NSString *name) {
             button.imagePosition=NSImageLeft;
         }
         button.frame=NSMakeRect(x,y,width,24); [self addSubview:button];
-        x+=width+8; index++;
+        x+=width+8;
+    }
+    if (index<nodes.count) {
+        BookmarkButton *more=[BookmarkButton new];
+        more.title=@"»"; more.target=self; more.action=@selector(bookmarkOverflow:);
+        more.tag=34; more.bordered=NO; more.contentTintColor=NSColor.whiteColor;
+        more.accessibilityLabel=@"More bookmarks"; more.toolTip=@"More bookmarks";
+        more.frame=NSMakeRect(MAX(0,limit),y,30,24);
+        more.payload=[nodes subarrayWithRange:NSMakeRange(index,nodes.count-index)];
+        [self addSubview:more];
     }
 }
--(void)bookmarkClicked:(NSButton *)sender {
-    NSUInteger index=sender.tag-1000;
-    if (index>=self.bookmarkNodes.count) return;
-    NSDictionary *node=self.bookmarkNodes[index];
+-(void)bookmarkOverflow:(BookmarkButton *)sender {
+    NSMenu *menu=[self bookmarkMenu:sender.payload];
+    [menu popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:sender];
+}
+-(void)bookmarkClicked:(BookmarkButton *)sender {
+    NSDictionary *node=sender.payload;
+    if (!node) return;
     if ([node[@"children"] isKindOfClass:NSArray.class]) {
         NSMenu *menu=[self bookmarkMenu:node[@"children"]];
         [menu popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:sender];

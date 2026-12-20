@@ -65,6 +65,13 @@ int main(void) {
             assert(star && !NSIntersectsRect(star.frame,shell.address.frame));
             assert(NSContainsRect(shell.addressPill,star.frame));
             assert(NSContainsRect(shell.addressPill,shell.address.frame));
+            NSMutableArray *bookmarks=[NSMutableArray array];
+            for (NSUInteger i=0;i<20;i++) [bookmarks addObject:@{@"title":[NSString stringWithFormat:@"Folder %lu",(unsigned long)i],@"children":@[]}];
+            shell.bookmarkNodes=bookmarks;
+            BookmarkButton *overflow=(BookmarkButton *)[shell viewWithTag:34];
+            assert(overflow && [overflow.payload count]>0);
+            NSMenu *remaining=[shell bookmarkMenu:overflow.payload];
+            assert(remaining.numberOfItems==[overflow.payload count] && remaining.itemArray.firstObject.submenu);
             shell.address.stringValue=@"https://example.org/a/very/long/path?query=abcdefghijklmnopqrstuvwxyz0123456789";
             assert(shell.address.stringValue.length > 60);
         }

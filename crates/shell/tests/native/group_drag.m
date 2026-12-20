@@ -26,7 +26,8 @@ static void drag(ShellView *shell,NSUInteger index,CGFloat x,CGFloat y,NSString 
     NSView *source=shell.strip.subviews[index];
     NSPoint start=[source convertPoint:NSMakePoint(NSMidX(source.bounds),16) toView:nil];
     NSPoint end=[shell.strip convertPoint:NSMakePoint(x,y) toView:nil];
-    assert([window.contentView.superview hitTest:start]==source);
+    NSView *parent=shell.superview;
+    assert([shell hitTest:[parent convertPoint:start fromView:nil]]==source);
     command=nil;
     window.events=[@[mouse(window,NSEventTypeLeftMouseDragged,end),mouse(window,NSEventTypeLeftMouseUp,end)] mutableCopy];
     [source mouseDown:mouse(window,NSEventTypeLeftMouseDown,start)];
@@ -36,13 +37,18 @@ static void drag(ShellView *shell,NSUInteger index,CGFloat x,CGFloat y,NSString 
 int main(void) {
  @autoreleasepool {
     [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular]; [NSApp finishLaunching];
     ShellSetCommandSink(receive);
     DragWindow *window=[[DragWindow alloc] initWithContentRect:NSMakeRect(0,0,1100,400)
         styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
     window.releasedWhenClosed=NO;
-    ShellView *shell=[[ShellView alloc] initWithFrame:window.contentView.bounds];
+    ShellView *shell=[[ShellView alloc] initWithFrame:NSMakeRect(0,0,1100,400)];
+    shell.autoresizingMask=NSViewWidthSizable|NSViewHeightSizable;
     window.contentView=shell;
-    [window orderFront:nil];
+    [window makeKeyAndOrderFront:nil]; [NSApp activateIgnoringOtherApps:YES];
+    [window setContentSize:NSMakeSize(1100,400)];
+    [shell setFrame:NSMakeRect(0,0,1100,400)];
+    [shell layout];
     NSArray *snapshot=@[@"S",@"1",@"1",@"1|41||41|626c7565|10|0",@"2|42||42|726564|11|1",
         @"3|43||42|726564|11|1",@"4|44|||||0"];
     [shell apply:snapshot]; [shell layoutSubtreeIfNeeded];
@@ -61,7 +67,7 @@ int main(void) {
     [shell apply:crowded];
     for (NSNumber *width in @[@440,@640,@440,@1100,@440]) {
         [window setContentSize:NSMakeSize(width.doubleValue,340)];
-        [shell layoutSubtreeIfNeeded];
+        [shell layout]; [shell layoutSubtreeIfNeeded];
         NSView *last=shell.strip.subviews.lastObject;
         NSLog(@"width %@ visible %@ selected %@",width,NSStringFromRect(shell.strip.visibleRect),NSStringFromRect(last.frame));
         assert(NSContainsRect(shell.strip.visibleRect,last.frame));
