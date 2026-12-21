@@ -9,7 +9,7 @@ Our goal is to use less memory than Chrome during study sessions while keeping f
 | Owner | Status | Next handoff |
 | --- | --- | --- |
 | UI worker · CG12 | Site information panels merged in `6a28728` after independent review. Native fixtures and browser smoke passed. | Test the four detail panels on live sites. Notifications remain read-only. |
-| UI worker · CG07 | `codex/navigation-controls` owns the navigation toolbar, related native hooks and tests. | Match button states to the selected page, verify tab switching and provide previews for independent review. |
+| UI worker · CG07 | [Navigation controls](https://github.com/Me3e3ep/ChromeRewrite/tree/codex/navigation-controls) approved at `894e7c1`, pending merge. | Two independent runs with nonpersistent WebKit views verified tab switching mid-load, Stop, Reload, Back, Forward and background completion. Live hover and remote network timing remain unverified. |
 | Browser shortcuts and suggestions worker | Independently reviewed and merged in `ff5b500`. All 53 Rust tests, formatting, Clippy, native layout and offline smoke checks passed. | Verify physical Globe-F delivery on macOS. The synthetic Fn-F test passed. |
 | Claude study research | [CG01–CG05 report](https://github.com/Me3e3ep/ChromeRewrite/blob/e966a24/research/study-gaps.md) pushed on `claude/study-gaps` | Separate documentation review pending. |
 | Claude desktop research | [CG06–CG16 report](https://github.com/Me3e3ep/ChromeRewrite/blob/8f973d5/research/desktop-gaps.md) pushed on `claude/desktop-gaps` | Separate documentation review pending. |
