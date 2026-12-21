@@ -323,8 +323,14 @@ static NSArray<NSImage *> *serviceIcons(void) {
     return icons;
 }
 
+#import "ShortcutTile.h"
 @interface NewTabView : NSView
 @property(nonatomic,weak) ShellView *shell;
+@property(nonatomic,strong) NSUserDefaults *shortcutDefaults;
+@property(nonatomic,strong) NSScrollView *shortcutScroll;
+@property(nonatomic,strong) ShortcutDocument *shortcutDocument;
+@property(nonatomic,copy) NSDictionary *removedShortcut;
+@property(nonatomic) NSUInteger removedIndex;
 @end
 @implementation NewTabView
 -(void)viewDidMoveToSuperview {
@@ -359,22 +365,7 @@ static NSArray<NSImage *> *serviceIcons(void) {
     magnifier.lineWidth=2; [magnifier stroke];
     NSBezierPath *handle=[NSBezierPath bezierPath]; [handle moveToPoint:NSMakePoint(x+35,y+23)];
     [handle lineToPoint:NSMakePoint(x+41,y+17)]; handle.lineWidth=2; [handle stroke];
-    if (top<379) return;
-    [shade(43,43,43) setFill];
-    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(w/2-24-48*[[NSUserDefaults standardUserDefaults] arrayForKey:@"ShellNewTabShortcuts"].count,top-354,48,48)] fill];
-    NSDictionary *white=@{NSFontAttributeName:[NSFont systemFontOfSize:14],NSForegroundColorAttributeName:NSColor.whiteColor};
-    NSArray *shortcuts=[NSUserDefaults.standardUserDefaults arrayForKey:@"ShellNewTabShortcuts"];
-    for (NSUInteger i=0;i<shortcuts.count;i++) {
-        NSString *name=shortcuts[i][@"name"];
-        if (![name isKindOfClass:NSString.class]) continue;
-        CGFloat center=w/2-48*shortcuts.count+96*(i+1);
-        NSSize size=[name sizeWithAttributes:white];
-        [NSGraphicsContext saveGraphicsState];
-        NSRectClip(NSMakeRect(center-44,top-382,88,22));
-        [name drawAtPoint:NSMakePoint(center-size.width/2,top-379) withAttributes:white];
-        [NSGraphicsContext restoreGraphicsState];
-    }
-    [@"Add shortcut" drawAtPoint:NSMakePoint(w/2-38-48*[[NSUserDefaults standardUserDefaults] arrayForKey:@"ShellNewTabShortcuts"].count,top-379) withAttributes:white];
+
 }
 -(void)layout {
     [super layout];
@@ -382,20 +373,15 @@ static NSArray<NSImage *> *serviceIcons(void) {
     CGFloat top=self.logoTop, w=self.bounds.size.width;
     for (NSView *v in self.subviews) {
         if (v.tag==5) v.hidden=![(NSTextField *)[self viewWithTag:1] stringValue].length;
-        else v.hidden=v.tag>=100 ? top<480 : (v.tag==2 || v.tag>=10) && top<379;
-        if (v.tag>=10 && v.tag<100) {
-            NSUInteger count=[[NSUserDefaults standardUserDefaults] arrayForKey:@"ShellNewTabShortcuts"].count;
-            v.frame=NSMakeRect(w/2-24-48*count+96*(v.tag-9),top-354,48,48);
-        }
         if (v.tag==1) v.frame=NSMakeRect(NSMinX(pill)+52,NSMinY(pill)+16,MAX(1,NSWidth(pill)-96),24);
         if (v.tag==5) v.frame=NSMakeRect(NSMaxX(pill)-38,NSMidY(pill)-12,24,24);
-        if (v.tag==2) v.frame=NSMakeRect(w/2-24-48*[[NSUserDefaults standardUserDefaults] arrayForKey:@"ShellNewTabShortcuts"].count,top-354,48,48);
         if (v.tag==3) v.frame=NSMakeRect(w-210,self.bounds.size.height-44,56,28);
-        if (v.tag>=100) v.frame=NSMakeRect(w/2-192+96*(v.tag-100),top-473,96,76);
+        if (v.tag>=100) v.hidden=top<480;
         if (v.tag==4) v.frame=NSMakeRect(w-153,self.bounds.size.height-44,54,28);
         if (v.tag==6) v.frame=NSMakeRect(w-94,self.bounds.size.height-46,32,32);
         if (v.tag==7) v.frame=NSMakeRect(w-56,self.bounds.size.height-48,36,36);
     }
+    [self layoutShortcuts];
     [self setNeedsDisplay:YES];
 }
 -(void)controlTextDidChange:(NSNotification *)notification {
@@ -441,45 +427,164 @@ static NSArray<NSImage *> *serviceIcons(void) {
     [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0,NSMinY(sender.bounds)) inView:sender];
 }
 -(void)googleService:(NSMenuItem *)item { [self openGoogleURL:item.representedObject]; }
--(void)addShortcut:(id)sender {
-    NSAlert *alert=[NSAlert new]; alert.messageText=@"Add shortcut";
+// Accept web URLs only. Existing stored entries remain unchanged until edited.
+static NSString *shortcutURL(NSString *input) {
+    NSString *value=[input stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!value.length || [value rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location!=NSNotFound) return nil;
+    if (![value containsString:@"://"]) value=[@"https://" stringByAppendingString:value];
+    NSURLComponents *parts=[NSURLComponents componentsWithString:value];
+    if (!([parts.scheme.lowercaseString isEqual:@"https"] || [parts.scheme.lowercaseString isEqual:@"http"]) ||
+        !parts.host.length || parts.user.length || parts.password.length) return nil;
+    return parts.URL.absoluteString;
+}
+-(NSMutableArray *)shortcutItems {
+    return [[self.shortcutDefaults arrayForKey:@"ShellNewTabShortcuts"] mutableCopy] ?: [NSMutableArray array];
+}
+-(void)saveShortcuts:(NSArray *)items {
+    [self.shortcutDefaults setObject:items forKey:@"ShellNewTabShortcuts"];
+    [self rebuildShortcuts]; [self setNeedsLayout:YES]; [self setNeedsDisplay:YES];
+}
+-(NSModalResponse)runShortcutAlert:(NSAlert *)alert { return [alert runModal]; }
+-(void)shortcutFormAtIndex:(NSInteger)index {
+    NSMutableArray *items=[self shortcutItems];
+    if (index>=0 && index>=(NSInteger)items.count) return;
+    NSDictionary *item=index>=0 ? items[index] : nil;
+    NSAlert *alert=[NSAlert new]; alert.messageText=item ? @"Edit shortcut" : @"Add shortcut";
     [alert addButtonWithTitle:@"Save"]; [alert addButtonWithTitle:@"Cancel"];
-    NSView *form=[[NSView alloc] initWithFrame:NSMakeRect(0,0,300,58)];
-    NSTextField *name=[[NSTextField alloc] initWithFrame:NSMakeRect(0,32,300,26)];
-    name.placeholderString=@"Name"; [form addSubview:name];
-    NSTextField *url=[[NSTextField alloc] initWithFrame:NSMakeRect(0,0,300,26)];
-    url.placeholderString=@"Website URL"; [form addSubview:url]; alert.accessoryView=form;
-    if ([alert runModal]==NSAlertFirstButtonReturn && url.stringValue.length) {
-        NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
-        NSMutableArray *items=[[defaults arrayForKey:@"ShellNewTabShortcuts"] mutableCopy] ?: [NSMutableArray array];
-        [items addObject:@{@"name":name.stringValue.length ? name.stringValue : url.stringValue,@"url":url.stringValue}];
-        [defaults setObject:items forKey:@"ShellNewTabShortcuts"];
-        [self rebuildShortcuts]; [self setNeedsLayout:YES]; [self setNeedsDisplay:YES];
+    NSView *form=[[NSView alloc] initWithFrame:NSMakeRect(0,0,300,80)];
+    NSTextField *name=[[NSTextField alloc] initWithFrame:NSMakeRect(0,54,300,26)];
+    name.placeholderString=@"Name"; name.stringValue=item[@"name"] ?: @""; [form addSubview:name];
+    NSTextField *url=[[NSTextField alloc] initWithFrame:NSMakeRect(0,28,300,26)];
+    url.placeholderString=@"Website URL"; url.stringValue=item[@"url"] ?: @""; [form addSubview:url];
+    NSTextField *error=[NSTextField labelWithString:@""];
+    error.frame=NSMakeRect(0,0,300,24); error.textColor=NSColor.systemRedColor; error.font=[NSFont systemFontOfSize:11]; [form addSubview:error];
+    alert.accessoryView=form;
+    while ([self runShortcutAlert:alert]==NSAlertFirstButtonReturn) {
+        NSString *valid=shortcutURL(url.stringValue);
+        if (!valid) { error.stringValue=@"Enter a valid HTTP or HTTPS website URL."; continue; }
+        NSString *label=[name.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSDictionary *replacement=@{@"name":label.length ? label : valid,@"url":valid};
+        // Re-read after the modal loop so another new-tab window cannot lose changes.
+        NSMutableArray *current=[self shortcutItems];
+        if (item) {
+            NSUInteger position=(index<(NSInteger)current.count && [current[index] isEqual:item]) ? (NSUInteger)index : [current indexOfObject:item];
+            if (position==NSNotFound) return;
+            current[position]=replacement;
+        } else [current addObject:replacement];
+        self.removedShortcut=nil;
+        [self saveShortcuts:current]; return;
     }
+}
+-(void)addShortcut:(id)sender { [self shortcutFormAtIndex:-1]; }
+-(NSUInteger)indexForShortcutMenuItem:(NSMenuItem *)item {
+    NSArray *items=[self shortcutItems];
+    NSDictionary *payload=item.representedObject;
+    NSUInteger index=[payload[@"index"] unsignedIntegerValue];
+    return index<items.count && [items[index] isEqual:payload[@"shortcut"]] ? index : NSNotFound;
+}
+-(void)editShortcut:(NSMenuItem *)item {
+    NSUInteger index=[self indexForShortcutMenuItem:item];
+    if (index!=NSNotFound) [self shortcutFormAtIndex:index];
+}
+-(void)removeShortcut:(NSMenuItem *)item {
+    NSMutableArray *items=[self shortcutItems];
+    NSUInteger index=[self indexForShortcutMenuItem:item];
+    if (index==NSNotFound) return;
+    self.removedShortcut=items[index]; self.removedIndex=index;
+    [items removeObjectAtIndex:index]; [self saveShortcuts:items];
+}
+-(void)undoShortcutRemoval:(id)sender {
+    if (!self.removedShortcut) return;
+    NSMutableArray *items=[self shortcutItems];
+    [items insertObject:self.removedShortcut atIndex:MIN(self.removedIndex,items.count)];
+    self.removedShortcut=nil; [self saveShortcuts:items];
+}
+-(NSMenu *)shortcutMenuForIndex:(NSInteger)index {
+    NSArray *items=[self shortcutItems];
+    if (index<0 || index>=(NSInteger)items.count) return nil;
+    NSMenu *menu=[NSMenu new];
+    for (NSString *title in @[@"Edit shortcut",@"Remove shortcut"]) {
+        NSMenuItem *item=[[NSMenuItem alloc] initWithTitle:title action:[title hasPrefix:@"Edit"] ? @selector(editShortcut:) : @selector(removeShortcut:) keyEquivalent:@""];
+        item.target=self; item.representedObject=@{@"index":@(index),@"shortcut":items[index]}; [menu addItem:item];
+    }
+    return menu;
+}
+-(void)shortcutMenu:(NSButton *)sender {
+    NSMenu *menu=[self shortcutMenuForIndex:sender.tag];
+    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0,NSMinY(sender.bounds)) inView:sender];
 }
 -(void)serviceLink:(NSButton *)sender {
     self.shell.address.stringValue=sender.identifier;
     [self.shell performSelector:@selector(navigate:) withObject:sender];
 }
 -(void)openShortcut:(NSButton *)sender {
-    NSArray *items=[NSUserDefaults.standardUserDefaults arrayForKey:@"ShellNewTabShortcuts"];
-    NSUInteger index=sender.tag-10;
-    if (index>=items.count) return;
+    NSArray *items=[self shortcutItems];
+    NSInteger index=sender.tag;
+    if (index<0 || index>=(NSInteger)items.count) return;
     self.shell.address.stringValue=items[index][@"url"];
     [self.shell performSelector:@selector(navigate:) withObject:sender];
 }
 -(void)rebuildShortcuts {
-    for (NSView *v in self.subviews.copy) if (v.tag>=10 && v.tag<100) [v removeFromSuperview];
+    for (NSView *v in self.shortcutDocument.subviews.copy) [v removeFromSuperview];
+    NSArray *items=[self shortcutItems];
+    for (NSUInteger i=0;i<=items.count;i++) {
+        BOOL add=i==items.count;
+        ShortcutTile *tile=[[ShortcutTile alloc] initWithFrame:NSZeroRect];
+        tile.bordered=NO; tile.title=@""; tile.tag=add ? -1 : (NSInteger)i;
+        tile.addTile=add;
+        NSString *name=add ? @"Add shortcut" : items[i][@"name"];
+        tile.shortcutName=name; tile.accessibilityLabel=name;
+        tile.target=self; tile.action=add ? @selector(addShortcut:) : @selector(openShortcut:);
+        if (!add) {
+            NSButton *menu=[NSButton buttonWithTitle:@"⋯" target:self action:@selector(shortcutMenu:)];
+            menu.tag=i; menu.bordered=NO; menu.alphaValue=0.55;
+            menu.contentTintColor=NSColor.whiteColor;
+            menu.accessibilityLabel=[NSString stringWithFormat:@"Options for %@",name];
+            menu.toolTip=@"Shortcut options"; tile.menuButton=menu; [tile addSubview:menu];
+        }
+        [self.shortcutDocument addSubview:tile];
+    }
+    if (self.removedShortcut) {
+        NSButton *undo=[NSButton buttonWithTitle:@"Shortcut removed · Undo" target:self action:@selector(undoShortcutRemoval:)];
+        undo.bordered=NO; undo.contentTintColor=NSColor.whiteColor; [self.shortcutDocument addSubview:undo];
+    }
+    [self setNeedsLayout:YES];
+}
+-(void)layoutShortcuts {
+    CGFloat w=NSWidth(self.bounds), top=self.logoTop;
+    NSUInteger count=[self shortcutItems].count+1;
+    NSUInteger columns=MAX(1,MIN(8,(NSInteger)floor((w-24)/96)));
+    CGFloat cell=MIN(96,MAX(1,(w-12)/columns));
+    NSUInteger rows=(count+columns-1)/columns;
+    CGFloat full=rows*84+(self.removedShortcut ? 30 : 0);
+    CGFloat height=MIN(full,MIN(176,MAX(84,top-400)));
+    CGFloat gridTop=top-300;
+    self.shortcutScroll.hidden=top<379;
+    self.shortcutScroll.frame=NSMakeRect((w-columns*cell)/2,gridTop-height,columns*cell,height);
+    self.shortcutDocument.frame=NSMakeRect(0,0,columns*cell,full);
     NSUInteger i=0;
-    for (NSDictionary *item in [NSUserDefaults.standardUserDefaults arrayForKey:@"ShellNewTabShortcuts"]) {
-        NSString *name=item[@"name"];
-        NSButton *b=[NSButton buttonWithTitle:name.length ? [name substringToIndex:1].uppercaseString : @"•" target:self action:@selector(openShortcut:)];
-        b.tag=10+i++; b.toolTip=name; b.bordered=NO; b.contentTintColor=NSColor.whiteColor;
-        [self addSubview:b];
+    for (NSView *v in self.shortcutDocument.subviews) {
+        if ([v isKindOfClass:ShortcutTile.class]) {
+            ShortcutTile *tile=(ShortcutTile *)v;
+            NSUInteger row=i/columns, col=i%columns, inRow=MIN(columns,count-row*columns);
+            tile.frame=NSMakeRect((columns-inRow)*cell/2+col*cell,row*84,cell,84);
+            tile.menuButton.frame=NSMakeRect(cell-24,2,22,22); i++;
+        } else v.frame=NSMakeRect(0,rows*84,columns*cell,30);
+    }
+    CGFloat serviceTop=gridTop-height-12;
+    for (NSView *v in self.subviews) if (v.tag>=100) {
+        NSUInteger n=v.tag-100, cols=MAX(1,MIN(4,(NSInteger)floor((w-24)/96)));
+        NSUInteger row=n/cols, col=n%cols;
+        v.frame=NSMakeRect((w-cols*96)/2+col*96,serviceTop-76-row*80,96,76);
+        v.hidden=top<480 || NSMinY(v.frame)<0;
     }
 }
 -(instancetype)initWithFrame:(NSRect)frame {
+    return [self initWithFrame:frame shortcutDefaults:NSUserDefaults.standardUserDefaults];
+}
+-(instancetype)initWithFrame:(NSRect)frame shortcutDefaults:(NSUserDefaults *)defaults {
     if ((self=[super initWithFrame:frame])) {
+        self.shortcutDefaults=defaults;
         NSTextField *field=[NSTextField new]; field.tag=1;
         field.appearance=[NSAppearance appearanceNamed:NSAppearanceNameAqua];
         field.textColor=shade(32,33,36); field.bordered=NO; field.drawsBackground=NO;
@@ -490,8 +595,13 @@ static NSArray<NSImage *> *serviceIcons(void) {
         NSButton *clear=[NSButton buttonWithTitle:@"×" target:self action:@selector(clearSearch:)];
         clear.tag=5; clear.bordered=NO; clear.contentTintColor=shade(32,33,36);
         clear.toolTip=@"Clear search"; clear.hidden=YES; [self addSubview:clear];
-        NSButton *add=[NSButton buttonWithTitle:@"+" target:self action:@selector(addShortcut:)];
-        add.tag=2; add.bordered=NO; add.contentTintColor=NSColor.whiteColor; add.font=[NSFont systemFontOfSize:24]; [self addSubview:add];
+        self.shortcutScroll=[[NSScrollView alloc] initWithFrame:NSZeroRect];
+        self.shortcutScroll.hasVerticalScroller=YES;
+        self.shortcutScroll.scrollerStyle=NSScrollerStyleOverlay;
+        self.shortcutScroll.drawsBackground=NO;
+        self.shortcutDocument=[[ShortcutDocument alloc] initWithFrame:NSZeroRect];
+        self.shortcutScroll.documentView=self.shortcutDocument;
+        [self addSubview:self.shortcutScroll];
         for (NSString *name in @[@"Gmail",@"Images"]) {
             NSButton *link=[NSButton buttonWithTitle:name target:self action:@selector(link:)];
             link.tag=[name isEqual:@"Gmail"] ? 3 : 4;

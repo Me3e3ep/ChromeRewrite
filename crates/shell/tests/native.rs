@@ -60,3 +60,24 @@ fn native_tab_search() {
     assert!(std::process::Command::new(exe).status().unwrap().success());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_new_tab_shortcuts() {
+    let dir = std::env::temp_dir().join(format!("shell-shortcuts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("shortcuts");
+    let status = std::process::Command::new("xcrun")
+        .args(["clang", "-fobjc-arc", "-fblocks", "-framework", "AppKit"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native/new_tab_shortcuts.m"
+        ))
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(std::process::Command::new(exe).status().unwrap().success());
+    std::fs::remove_dir_all(dir).unwrap();
+}
