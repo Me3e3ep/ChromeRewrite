@@ -1137,8 +1137,13 @@ static CGFloat chipWidth(NSString *name) {
     self.siteButton.imagePosition=site ? NSImageOnly : NSNoImage;
     [self updateStar];
     if (![old isEqual:self.selected] || !self.address.currentEditor) {
-        self.address.stringValue=url;
+        BOOL blank=!url.length || [url isEqual:@"about:blank"];
+        self.address.stringValue=blank ? @"" : url;
         if (!self.address.currentEditor) [self styleAddress];
+        if (blank && ![old isEqual:self.selected] && self.window.isKeyWindow) {
+            [self.window makeFirstResponder:self.address];
+            [self.address selectText:nil];
+        }
     }
     [self rebuild];
     if (oldTabs.count && !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
@@ -1503,6 +1508,16 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
 }
 -(void)controlTextDidChange:(NSNotification *)n { [self updateSuggestions]; }
 -(BOOL)control:(NSControl *)control textView:(NSTextView *)view doCommandBySelector:(SEL)selector {
+    if (control==self.address && selector==@selector(cancelOperation:)) {
+        if (self.suggestions.count) { [self hideSuggestions]; return YES; }
+        NSString *committed=@"";
+        for (NSArray *tab in self.tabs) if ([tab[0] isEqual:self.selected]) committed=tab[2];
+        if ([committed isEqual:@"about:blank"]) committed=@"";
+        self.address.stringValue=committed;
+        NSText *editor=self.address.currentEditor;
+        if (editor) { editor.string=committed; [editor setSelectedRange:NSMakeRange(committed.length,0)]; }
+        return YES;
+    }
     if (!self.suggestions.count) return NO;
     if (selector==@selector(moveDown:) || selector==@selector(moveUp:)) {
         NSInteger count=self.suggestions.count;
