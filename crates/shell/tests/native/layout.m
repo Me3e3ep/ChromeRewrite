@@ -223,6 +223,23 @@ int main(void) {
                 [[bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:path atomically:YES];
             }
         }
+        {
+            ShellView *shell=[[ShellView alloc] initWithFrame:NSMakeRect(0,0,1100,760)];
+            NSButton *back=(NSButton *)[shell viewWithTag:21];
+            NSButton *forward=(NSButton *)[shell viewWithTag:22];
+            NSButton *reload=(NSButton *)[shell viewWithTag:23];
+            assert(!back.enabled && !forward.enabled && !reload.enabled);
+            [shell setNavigationBack:YES forward:NO loading:YES reload:YES];
+            assert(back.enabled && !forward.enabled && reload.enabled);
+            assert([reload.toolTip isEqual:@"Stop loading"]);
+            __block BOOL stopped=NO;
+            shell.stopNavigation=^{ stopped=YES; };
+            [shell pageControl:reload]; assert(stopped);
+            [shell setNavigationBack:NO forward:YES loading:NO reload:YES];
+            assert(!back.enabled && forward.enabled && [reload.toolTip isEqual:@"Reload"]);
+            [shell setNavigationBack:NO forward:NO loading:NO reload:NO];
+            assert(!back.enabled && !forward.enabled && !reload.enabled);
+        }
         TabButton *tab=[[TabButton alloc] initWithFrame:NSMakeRect(0,0,30,34)];
         tab.hovered=YES;
         assert(NSIsEmptyRect(tab.closeRect));

@@ -596,6 +596,56 @@ void page_control(uint64_t load, int action) {
     else if (action > 0 && web.canGoForward) [web goForward];
 }
 
+// Observe only the selected view. Replacing this object retires all observations
+// before another tab can update the toolbar.
+@interface NavigationObserver : NSObject
+@property(nonatomic,strong) WKWebView *web;
+@property(nonatomic,weak) ShellView *shell;
+@property(nonatomic,weak) BrowserPage *page;
+-(void)refresh;
+@end
+@implementation NavigationObserver
+-(void)refresh {
+    ShellView *shell=self.shell;
+    if (!shell || shell.navigationObserver!=self || self.page.view!=self.web) return;
+    [shell setNavigationBack:self.web.canGoBack || self.page.errorPage
+                     forward:self.web.canGoForward loading:self.web.loading
+                      reload:self.web.URL!=nil || self.page.errorPage];
+}
+-(void)observeValueForKeyPath:(NSString *)key ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
+    if (context==(__bridge void *)self) { [self refresh]; return; }
+    [super observeValueForKeyPath:key ofObject:object change:change context:context];
+}
+-(void)dealloc {
+    for (NSString *key in @[@"canGoBack",@"canGoForward",@"loading",@"URL"])
+        [_web removeObserver:self forKeyPath:key context:(__bridge void *)self];
+}
+@end
+
+static void bindNavigation(ShellView *shell, BrowserPage *page) {
+    NSView *view=page.view;
+    if ([view isKindOfClass:WKWebView.class] && ((NavigationObserver *)shell.navigationObserver).web==view) {
+        [(NavigationObserver *)shell.navigationObserver refresh]; return;
+    }
+    shell.navigationObserver=nil; shell.stopNavigation=nil;
+    if (![view isKindOfClass:WKWebView.class]) {
+        [shell setNavigationBack:NO forward:NO loading:NO reload:NO]; return;
+    }
+    WKWebView *web=(WKWebView *)view;
+    NavigationObserver *observer=[NavigationObserver new];
+    observer.web=web; observer.shell=shell; observer.page=page;
+    shell.navigationObserver=observer;
+    __weak WKWebView *weakWeb=web;
+    __weak ShellView *weakShell=shell;
+    __weak NavigationObserver *weakObserver=observer;
+    shell.stopNavigation=^{
+        if (weakShell.navigationObserver==weakObserver) [weakWeb stopLoading];
+    };
+    for (NSString *key in @[@"canGoBack",@"canGoForward",@"loading",@"URL"])
+        [web addObserver:observer forKeyPath:key options:0 context:(__bridge void *)observer];
+    [observer refresh];
+}
+
 static void showSiteCard(ShellView *shell, BrowserPage *page) {
     if (!page || page.view.superview!=shell.content) return;
     if (page.sitePopup.shown) { [page.sitePopup close]; return; }
@@ -658,6 +708,7 @@ void present_window(const char *snapshot, uint64_t load) {
             if (old.view.superview==shell.content) [old.sitePopup close];
     }
     shell.showSiteInfo=^(ShellView *current) { showSiteCard(current,pages[@(load)]); };
+    bindNavigation(shell,pages[@(load)]);
     [shell apply:parts];
     [shell layoutSubtreeIfNeeded];
     BrowserPage *page = pages[@(load)];
