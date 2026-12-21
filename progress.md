@@ -8,6 +8,7 @@ Our goal is to use less memory than Chrome during study sessions while keeping f
 
 | Owner | Status | Next handoff |
 | --- | --- | --- |
+| Chrome feature gap research chat | Research only on `codex/chrome-feature-gaps` | Review `research/chrome-feature-gaps.md` for missing and partial features, then assign deeper research by feature ID. |
 | Google apps and account menu chat | Assigned to `codex/google-apps-account` from `65f8a76` | Add the nine-dot launcher and round account button beside Gmail and Images. Push the branch with test results and previews at normal and narrow widths. |
 | Main chat | UI review complete and pushed. Account controls pending review. | Review the worker’s diff and previews, verify account behavior and rerun tests before merging. |
 
