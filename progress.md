@@ -1,6 +1,6 @@
 # ChromeRewrite progress
 
-Updated 2026-12-20 · macOS prototype · Latest reviewed browser build [90d5c81](https://github.com/Me3e3ep/ChromeRewrite/commit/90d5c81a0271a81e9af868b1872698e2dd0512b7)
+Updated 2026-12-20 · macOS prototype · Latest reviewed browser build [ff5b500](https://github.com/Me3e3ep/ChromeRewrite/commit/ff5b500c25c28a736ba8427e641b35a2f7ba8197)
 
 Our goal is to use less memory than Chrome during study sessions while keeping familiar tab controls and protecting work in progress.
 
@@ -8,7 +8,7 @@ Our goal is to use less memory than Chrome during study sessions while keeping f
 
 | Owner | Status | Next handoff |
 | --- | --- | --- |
-| Browser shortcuts and suggestions worker | Independent review recommended merging `codex/shortcuts-suggestions` at `b6e6ab9` | Pending merge. Three-tab cycling, wraparound, synthetic Fn-F and suggestion clicks passed. Physical Globe-F delivery is unverified. |
+| Browser shortcuts and suggestions worker | Independently reviewed and merged in `ff5b500`. All 53 Rust tests, formatting, Clippy, native layout and offline smoke checks passed. | Verify physical Globe-F delivery on macOS. The synthetic Fn-F test passed. |
 | Claude study research | `claude/study-gaps` owns `research/study-gaps.md` | CG01–CG05. Reuse the public research session where possible. See [Claude handoff](CLAUDE_TASKS.md). |
 | Claude desktop research | `claude/desktop-gaps` owns `research/desktop-gaps.md` | CG06–CG16. Awaiting user launch via the [Claude handoff](CLAUDE_TASKS.md). |
 | Chrome feature gap research chat | [16 research assignments](research/chrome-feature-gaps.md) complete | Main chat can assign follow-ups by ID. The verification column describes proposed checks. |
@@ -19,6 +19,8 @@ Our goal is to use less memory than Chrome during study sessions while keeping f
 Keep the generic avatar. The research found no supported way to reliably identify the active Google website account from WebKit. A separately authorized browser profile could show a different account. Keep personal data out of previews and logs.
 
 ## What works on main
+
+- Control-Tab and Control-Shift-Tab cycle forward and backward with wraparound. Globe-F requests fullscreen. [Address suggestions](previews/address-suggestions.png) use local history, bookmarks and recent session searches. Partial queries stay local.
 
 - The Rust coordinator runs a native macOS shell with WebKit pages and PDFKit documents. Tabs support adjacent creation, moving, reopening, grouping, collapsing and dragging.
 - New tabs have a nine-dot menu with nine destinations and a generic avatar that requests Google's account chooser URL. Google may redirect or decline embedded sign-in. See [wide](previews/google-1470.png) and [narrow](previews/google-440.png) previews.
