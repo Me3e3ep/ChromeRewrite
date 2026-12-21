@@ -483,6 +483,7 @@ void present_window(const char *snapshot, uint64_t load) {
     }
     ShellView *shell = (ShellView *)w.contentView;
     shell.bookmarkNodes = bookmarkTree ?: @[];
+    shell.recentPages = recentPages ?: @[];
     if (![shell.selected isEqual:parts[2]]) {
         for (BrowserPage *old in pages.allValues)
             if (old.view.superview==shell.content) [old.sitePopup close];
@@ -546,7 +547,7 @@ void update_menus(const char *json) {
     bookmarkTree = menus[@"bookmarks"] ?: @[];
     recentPages = menus[@"recent"] ?: @[];
     for (NSWindow *w in windows.allValues)
-        ((ShellView *)w.contentView).bookmarkNodes = bookmarkTree;
+        { ((ShellView *)w.contentView).bookmarkNodes = bookmarkTree; ((ShellView *)w.contentView).recentPages = recentPages; }
 }
 
 // Prompt access requires explicit opt-in for this document. The local account label is
