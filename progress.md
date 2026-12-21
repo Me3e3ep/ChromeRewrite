@@ -1,6 +1,6 @@
 # ChromeRewrite progress
 
-Updated 2026-12-21 · macOS prototype · Latest reviewed browser build [6a28728](https://github.com/Me3e3ep/ChromeRewrite/commit/6a287282eff37f3249316e9380609de2d0a3923b)
+Updated 2026-12-21 · macOS prototype · Latest reviewed browser build [0275ae5](https://github.com/Me3e3ep/ChromeRewrite/commit/0275ae5b980b8f172dd619352d8a8aa0fb7a0054)
 
 Our goal is to use less memory than Chrome during study sessions while keeping familiar tab controls and protecting work in progress.
 
@@ -9,7 +9,8 @@ Our goal is to use less memory than Chrome during study sessions while keeping f
 | Owner | Status | Next handoff |
 | --- | --- | --- |
 | UI worker · CG12 | Site information panels merged in `6a28728` after independent review. Native fixtures and browser smoke passed. | Test the four detail panels on live sites. Notifications remain read-only. |
-| UI worker · CG07 | [Navigation controls](https://github.com/Me3e3ep/ChromeRewrite/tree/codex/navigation-controls) approved at `894e7c1`, pending merge. | Two independent runs with nonpersistent WebKit views verified tab switching mid-load, Stop, Reload, Back, Forward and background completion. Live hover and remote network timing remain unverified. |
+| UI worker · CG07 | Navigation controls merged in `0275ae5`. All 76 Rust tests, formatting, Clippy, native layout, WebKit navigation and browser smoke passed. | Live hover and remote network timing remain unverified. |
+| UI worker · CG06 | `codex/tab-hover-cards` owns tab hover details, shell interactions, previews and native tests. | Show title and site for crowded tabs without loading pages. Check narrow windows, groups, drag and dismissal before independent review. |
 | Browser shortcuts and suggestions worker | Independently reviewed and merged in `ff5b500`. All 53 Rust tests, formatting, Clippy, native layout and offline smoke checks passed. | Verify physical Globe-F delivery on macOS. The synthetic Fn-F test passed. |
 | Claude study research | [CG01–CG05 report](https://github.com/Me3e3ep/ChromeRewrite/blob/e966a24/research/study-gaps.md) pushed on `claude/study-gaps` | Separate documentation review pending. |
 | Claude desktop research | [CG06–CG16 report](https://github.com/Me3e3ep/ChromeRewrite/blob/8f973d5/research/desktop-gaps.md) pushed on `claude/desktop-gaps` | Separate documentation review pending. |
@@ -32,6 +33,8 @@ All three desktop branches merged into main in `9e32749` after independent appro
 - **Combined checks** passed with 76 Rust tests, formatting, Clippy, native layout, downloads, library, groups and eight drag cases with window activation. Isolated loopback smoke checks covered transfers, navigation restoration and history clearing. Live sites and manual interactions remain unverified.
 
 ## What works on main
+
+- Back and Forward reflect the selected tab’s history. Reload switches to Stop while loading. The WebKit regression test covers switching tabs mid-load and verifies that background completions leave the active toolbar alone.
 
 - The site information button opens connection details, cookies and storage, playback settings and page information. Removing listed records requires confirmation. WebKit may group related subdomains.
 
