@@ -20,7 +20,7 @@ clang -fobjc-arc -framework Cocoa -framework WebKit -framework PDFKit crates/eng
 | Blocking | WK content rule lists can block requests before network access; compilation and enforcement untested | CEF request handlers can intercept requests; integration untested |
 | Updates | System WebKit updates with OS | Application must ship and update CEF |
 | Google, ChatGPT, media | Login, streaming, playback and Docs edits untested | Same checks untested |
-| Recovery | WK interaction state requires native integration and validation; drafts need site-specific support | Navigation and form restoration require validation |
+| Recovery | Typed navigation keeps the view (`Backend::navigate`). Unloaded tabs restore back/forward lists from WK interaction state, about 1 KB for five short entries. Drafts need site-specific support | Navigation and form restoration require validation |
 
 The Rust tests simulate missing files, close failure, activity changes and stale callbacks. They do not establish renderer crash isolation or actual PDF restoration. No accounts were used. Memory and security acceptance remain unmeasured.
 

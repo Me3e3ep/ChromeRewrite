@@ -55,12 +55,35 @@ fn all_busy_states_defer_and_end_reassesses_without_reset() {
             streaming: true,
             ..Activity::default()
         },
+        Activity {
+            loading: true,
+            ..Activity::default()
+        },
     ] {
         policy.observe(time(0), &p, false, &activity);
         assert!(policy.candidates(time(301)).is_empty());
     }
     policy.observe(time(302), &p, false, &Activity::default());
     assert_eq!(policy.candidates(time(302)), vec![p]);
+}
+
+// CG01/CG10: a slow download in a background tab survives repeated sweeps
+// and the tab becomes eligible as soon as the transfer ends.
+#[test]
+fn active_transfer_keeps_background_tab_through_sweeps() {
+    let mut policy = MemoryPolicy::new();
+    let p = page(1);
+    let transferring = Activity {
+        transferring: true,
+        ..Activity::default()
+    };
+    policy.observe(time(0), &p, true, &Activity::default());
+    for second in (5..=1200).step_by(5) {
+        policy.observe(time(second), &p, false, &transferring);
+        assert!(policy.candidates(time(second)).is_empty());
+    }
+    policy.observe(time(1205), &p, false, &Activity::default());
+    assert_eq!(policy.candidates(time(1205)), vec![p]);
 }
 
 #[test]

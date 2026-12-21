@@ -19,12 +19,21 @@ pub struct Activity {
     pub playing: bool,
     pub call: bool,
     pub sharing: bool,
+    /// A download this tab started is unfinished, or the user picked files to
+    /// upload in a document that is still open on the same origin.
     pub transferring: bool,
     pub streaming: bool,
+    /// The main frame is still loading.
+    pub loading: bool,
 }
 impl Activity {
     pub fn busy(&self) -> bool {
-        self.playing || self.call || self.sharing || self.transferring || self.streaming
+        self.playing
+            || self.call
+            || self.sharing
+            || self.transferring
+            || self.streaming
+            || self.loading
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,6 +91,10 @@ pub enum Command {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PageRequest {
     Open(PageKey, String),
+    /// A typed address for a live tab: current key, fresh key, address. The
+    /// engine may keep the native page and its back/forward history under the
+    /// fresh key. Otherwise it closes the current page and opens a new one.
+    Navigate(PageKey, PageKey, String),
     Close(PageKey),
     Save(PageKey, Revision),
     Release(PageKey, Revision),

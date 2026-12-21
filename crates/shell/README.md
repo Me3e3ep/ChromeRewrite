@@ -14,6 +14,8 @@ Back, forward and reload use `parse_page_control` and require the host to call t
 
 Drag insertion indices exclude the dragged tab in the same window. The native index test exercises both directions, edges and cross-window insertion. Fullscreen and real web editor keyboard handling still require interactive engine verification.
 
+The toolbar Downloads button calls the handler installed with `ShellSetDownloadsHandler` and falls back to opening `~/Downloads`. `DownloadList` renders host-owned `DownloadItem`s with progress, Cancel, Open and Show in Finder, and never deletes files. Set `downloadsActive` on each window while a transfer runs. Run the native test with `clang -fobjc-arc -fblocks -framework AppKit crates/shell/tests/native/downloads.m -o /tmp/shell-downloads && /tmp/shell-downloads`.
+
 Address suggestions use the current window's in-memory search submissions and
 the app's local recent visits and bookmarks. Search submissions are bounded to
 20 entries and disappear with the window. The app currently has no history

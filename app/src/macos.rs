@@ -12,6 +12,8 @@ use std::{
 use tabs::Tabs;
 
 type DraftReply = extern "C" fn(*mut std::ffi::c_void, *const c_char);
+type LibraryReply = extern "C" fn(*mut std::ffi::c_void, *const c_char);
+type LibraryCall = extern "C" fn(*const c_char, *mut std::ffi::c_void, LibraryReply) -> bool;
 type DraftAction = extern "C" fn(
     *const c_char,
     *const c_char,
@@ -19,7 +21,19 @@ type DraftAction = extern "C" fn(
     *mut std::ffi::c_void,
     DraftReply,
 ) -> bool;
-type WebReady = extern "C" fn(u64, u64, *const c_char, f64, f64, f64, bool);
+type WebReady = extern "C" fn(
+    u64,
+    u64,
+    *const c_char,
+    f64,
+    f64,
+    f64,
+    bool,
+    *const u8,
+    usize,
+    *const c_char,
+    *const c_char,
+);
 type Report = extern "C" fn(u64, u64, *const c_char, *const c_char, bool, bool);
 unsafe extern "C" {
     fn browser_run(
@@ -32,8 +46,12 @@ unsafe extern "C" {
         passive: *const c_char,
     ) -> i32;
     fn update_menus(json: *const c_char);
+    fn library_set_bridge(call: LibraryCall);
     fn user_notice(message: *const c_char);
     fn page_open(tab: u64, load: u64, url: *const c_char);
+    fn page_navigate(tab: u64, from: u64, to: u64, url: *const c_char);
+    fn web_invalidate_history();
+    fn web_stage_history(tab: u64, url: *const c_char, bytes: *const u8, length: usize);
     fn page_activity(load: u64) -> u32;
     fn web_probe(load: u64, simulate: bool, ready: WebReady);
     fn web_certified(load: u64) -> bool;
@@ -54,8 +72,9 @@ fn activity(key: &PageKey) -> Activity {
     Activity {
         playing: flags & 1 != 0,
         call: flags & 2 != 0,
-        transferring: flags & 4 != 0,
+        loading: flags & 4 != 0,
         streaming: flags & 8 != 0,
+        transferring: flags & 16 != 0,
         ..Default::default()
     }
 }
@@ -65,6 +84,11 @@ impl Backend for Native {
     fn open(&mut self, key: &PageKey, url: &str) -> Result<(), String> {
         let url = CString::new(url).map_err(|_| "Invalid URL")?;
         unsafe { page_open(key.tab.0, key.load.0, url.as_ptr()) };
+        Ok(())
+    }
+    fn navigate(&mut self, from: &PageKey, to: &PageKey, url: &str) -> Result<(), String> {
+        let url = CString::new(url).map_err(|_| "Invalid URL")?;
+        unsafe { page_navigate(to.tab.0, from.load.0, to.load.0, url.as_ptr()) };
         Ok(())
     }
     fn capture(&self, key: &PageKey, _revision: contracts::Revision) -> Option<Vec<u8>> {
@@ -220,6 +244,18 @@ impl Browser {
             self.process(effects);
         }
     }
+    // Reopening an unloaded tab restores its back/forward list with the page.
+    fn stage_history(&self, key: &PageKey, url: &str) {
+        let Some((_, state)) = self.web.get(&key.tab) else {
+            return;
+        };
+        let (Some(data), Ok(current)) = (&state.interaction, CString::new(url)) else {
+            return;
+        };
+        if state.current == url {
+            unsafe { web_stage_history(key.tab.0, current.as_ptr(), data.as_ptr(), data.len()) };
+        }
+    }
     fn forget_web(&mut self, id: TabId) {
         if let Some((key, _)) = self.web.remove(&id) {
             self.services.forget_web(&key);
@@ -281,12 +317,64 @@ impl Browser {
     fn process(&mut self, effects: Vec<Effect>) {
         for effect in effects {
             if let Effect::Page(request) = effect {
+                if let PageRequest::Open(key, url) = &request {
+                    self.stage_history(key, url);
+                }
                 if let Some(event) = self.engine.request(request) {
                     self.tabs.event(event);
                 }
             }
         }
         self.render();
+    }
+    /// Serve the native library windows. `star-tab` bookmarks the selected
+    /// page of a window, like ⌘D, and returns the editor's data.
+    fn library(&mut self, req: serde_json::Value) -> serde_json::Value {
+        let req = if req["op"] == "star-tab" {
+            let tab = req["window"]
+                .as_u64()
+                .and_then(|id| self.tabs.window(contracts::WindowId(id)))
+                .and_then(|w| {
+                    w.tabs.iter().find(|t| {
+                        Some(t.id) == w.selected && t.state == contracts::PageState::Ready
+                    })
+                })
+                .map(|t| (t.url.clone(), t.title.clone()));
+            match tab {
+                Some((url, title)) => serde_json::json!({"op": "star", "url": url, "title": title}),
+                None => return serde_json::json!({"error": "Open a page first."}),
+            }
+        } else {
+            req
+        };
+        let clears_history = matches!(
+            req["op"].as_str(),
+            Some("history-delete-range" | "history-delete-site" | "history-delete")
+        );
+        if clears_history {
+            // Fail closed before deleting visits if the encrypted checkpoint
+            // file cannot be authenticated and rewritten.
+            if let Err(error) = self.services.clear_navigation() {
+                return serde_json::json!({"error": error});
+            }
+        }
+        match self.services.library(&req) {
+            Ok(reply) => {
+                if clears_history {
+                    // Unloaded tabs retain their current address and reading position.
+                    // Opaque WebKit state can contain cleared URLs in either direction.
+                    for (_, state) in self.web.values_mut() {
+                        crate::services::forget_navigation_history(state);
+                    }
+                    unsafe { web_invalidate_history() };
+                }
+                if reply["changed"] == true {
+                    self.menus();
+                }
+                reply
+            }
+            Err(error) => serde_json::json!({ "error": error }),
+        }
     }
     fn menus(&self) {
         let data = CString::new(self.services.menu().to_string()).expect("escaped JSON");
@@ -314,6 +402,12 @@ impl Browser {
             }
             "idle" => self.sweep(false),
             "simulate-idle" if smoke_mode() => self.sweep(true),
+            "smoke-clear-history" if smoke_mode() => {
+                let reply = self.library(serde_json::json!({"op":"history-delete-range"}));
+                if reply.get("error").is_some() {
+                    return Err("Smoke history clear failed.");
+                }
+            }
             "save-positions" => self.save_positions(self.tabs.windows(), false),
             "session-save" => {
                 self.save_positions(self.tabs.windows(), false);
@@ -406,6 +500,28 @@ extern "C" fn draft(
     }
 }
 
+// Native library windows call this synchronously from user actions. A call
+// that arrives while the browser is busy is refused instead of reentering.
+extern "C" fn library_call(
+    request: *const c_char,
+    context: *mut std::ffi::c_void,
+    reply: LibraryReply,
+) -> bool {
+    let Ok(req) = serde_json::from_str(&unsafe { CStr::from_ptr(request) }.to_string_lossy())
+    else {
+        return false;
+    };
+    let answer = APP.with(|app| match app.try_borrow_mut() {
+        Ok(mut app) => app.library(req),
+        Err(_) => serde_json::json!({"error": "The browser is busy. Try again."}),
+    });
+    let Ok(text) = CString::new(answer.to_string()) else {
+        return false;
+    };
+    reply(context, text.as_ptr());
+    true
+}
+
 extern "C" fn command(input: *const c_char) {
     let line = unsafe { CStr::from_ptr(input) }.to_string_lossy();
     APP.with_borrow_mut(|app| {
@@ -430,6 +546,19 @@ extern "C" fn command(input: *const c_char) {
     });
 }
 
+fn history_list(raw: *const c_char) -> Vec<String> {
+    if raw.is_null() {
+        return vec![];
+    }
+    unsafe { CStr::from_ptr(raw) }
+        .to_string_lossy()
+        .split('\n')
+        .filter(|url| !url.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 extern "C" fn web_ready(
     tab: u64,
     load: u64,
@@ -438,6 +567,10 @@ extern "C" fn web_ready(
     y: f64,
     zoom: f64,
     simulate: bool,
+    history: *const u8,
+    length: usize,
+    back: *const c_char,
+    forward: *const c_char,
 ) {
     let key = PageKey {
         tab: TabId(tab),
@@ -451,9 +584,12 @@ extern "C" fn web_ready(
         scroll_x: x,
         scroll_y: y,
         zoom,
-        back: vec![],
-        forward: vec![],
+        back: history_list(back),
+        forward: history_list(forward),
         pdf_page: None,
+        // WebKit's opaque session history, copied before the callback returns.
+        interaction: (!history.is_null() && length > 0)
+            .then(|| unsafe { std::slice::from_raw_parts(history, length) }.to_vec()),
     };
     APP.with_borrow_mut(|app| app.release_web(key, state, simulate));
 }
@@ -511,6 +647,7 @@ pub fn run() {
     let rules = APP.with_borrow_mut(|app| CString::new(app.services.rules()).unwrap());
     let youtube = CString::new(include_str!("../native/youtube.js")).unwrap();
     let passive = CString::new(include_str!("../native/passive.js")).unwrap();
+    unsafe { library_set_bridge(library_call) };
     let status = unsafe {
         browser_run(
             command,

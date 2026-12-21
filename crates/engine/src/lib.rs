@@ -33,6 +33,12 @@ struct Page {
 pub trait Backend {
     fn open(&mut self, key: &PageKey, url: &str) -> Result<(), String>;
     fn close(&mut self, key: &PageKey) -> Result<(), String>;
+    /// Load a typed address into the live page, re-keyed from `from` to `to`.
+    /// Backends that can keep the view keep its back/forward history.
+    fn navigate(&mut self, from: &PageKey, to: &PageKey, url: &str) -> Result<(), String> {
+        self.close(from)?;
+        self.open(to, url)
+    }
     /// Return None when edits cannot be reliably captured or ruled out.
     /// An empty payload explicitly certifies there are no unsaved edits.
     fn capture(&self, _key: &PageKey, _revision: Revision) -> Option<Vec<u8>> {
@@ -74,6 +80,30 @@ impl<B: Backend> Engine<B> {
                         saved: None,
                     },
                 );
+                None
+            }
+            PageRequest::Navigate(from, to, url) => {
+                let Some(page) = self.pages.get_mut(&from.tab) else {
+                    // The handle is already gone, for example after a release
+                    // B did not accept. Open a fresh page instead.
+                    return self.request(PageRequest::Open(to, url));
+                };
+                if page.key != from || to.tab != from.tab {
+                    return Some(EngineEvent::Failed(to, "stale page handle".into()));
+                }
+                if let Err(error) = self.backend.navigate(&from, &to, &url) {
+                    self.pages.remove(&from.tab);
+                    return Some(EngineEvent::Failed(to, error));
+                }
+                *page = Page {
+                    key: to,
+                    url,
+                    revision: Revision(0),
+                    activity: Activity::default(),
+                    visible: page.visible,
+                    pdf: None,
+                    saved: None,
+                };
                 None
             }
             PageRequest::Close(key) => self.remove(key, None),

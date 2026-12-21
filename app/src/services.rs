@@ -28,6 +28,13 @@ impl KeyProvider for SessionKey {
     }
 }
 
+/// Drop the opaque WebKit list as a unit. Its contents cannot be selectively redacted.
+pub(crate) fn forget_navigation_history(state: &mut NavigationState) {
+    state.back.clear();
+    state.forward.clear();
+    state.interaction = None;
+}
+
 pub struct Services {
     dir: Option<PathBuf>,
     smoke: bool,
@@ -38,6 +45,7 @@ pub struct Services {
     metrics: Recorder,
     filter_bytes: u64,
     live: Option<RecoveryStore<SessionKey>>,
+    library_ui: library::api::Session,
 }
 
 fn folder(b: &Bookmark) -> Value {
@@ -89,6 +97,17 @@ pub fn web_candidate(raw: &str) -> bool {
         .any(|site| host == *site || host.strip_suffix(site).is_some_and(|s| s.ends_with('.')))
 }
 
+// History entries reload from the network on Back, so they may use HTTP or
+// carry queries. Embedded credentials and other schemes keep the tab loaded.
+fn history_entry(raw: &str) -> bool {
+    Url::parse(raw).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
+}
+
 impl Services {
     pub fn new(smoke: bool) -> Self {
         // Tests must never open the user's profile or Keychain.
@@ -123,6 +142,7 @@ impl Services {
             metrics: Recorder::default(),
             filter_bytes: 0,
             live: None,
+            library_ui: Default::default(),
         }
     }
     pub fn rules(&mut self) -> String {
@@ -173,14 +193,33 @@ impl Services {
             eprintln!("Could not store visit");
         }
     }
+    /// Bookmark a page unless its normalized URL is already bookmarked.
     pub fn bookmark(&mut self, url: &str, title: &str) -> Result<(), &'static str> {
         let url = safe_url(url).ok_or("Open a website or PDF first.")?;
-        self.db
-            .as_mut()
-            .ok_or("Library unavailable.")?
-            .add_bookmark(None, title, Some(url.as_str()))
-            .map_err(|_| "Bookmark could not be saved.")?;
+        let db = self.db.as_mut().ok_or("Library unavailable.")?;
+        if db
+            .bookmarks_for_url(url.as_str())
+            .map_err(|_| "Bookmark could not be saved.")?
+            .is_empty()
+        {
+            db.add_bookmark(None, title, Some(url.as_str()))
+                .map_err(|_| "Bookmark could not be saved.")?;
+        }
         Ok(())
+    }
+    /// Handle a request from the native library windows. Pages are starred
+    /// only with addresses that pass the same check as ⌘D.
+    pub fn library(&mut self, req: &Value) -> Result<Value, String> {
+        let mut req = req.clone();
+        if req["op"] == "star" {
+            let url = req["url"]
+                .as_str()
+                .and_then(safe_url)
+                .ok_or("Open a website or PDF first.")?;
+            req["url"] = Value::String(url.into());
+        }
+        let db = self.db.as_mut().ok_or("Library unavailable.")?;
+        self.library_ui.handle(db, &req)
     }
     pub fn menu(&self) -> Value {
         let Some(db) = &self.db else {
@@ -312,13 +351,40 @@ impl Services {
                 .map_err(|_| "Unable to read the draft.")
         }
     }
+    pub fn clear_navigation(&mut self) -> Result<(), &'static str> {
+        let path = self
+            .dir
+            .as_ref()
+            .ok_or("Private profile unavailable.")?
+            .join("live.enc");
+        if !path
+            .try_exists()
+            .map_err(|_| "Unable to check navigation recovery.")?
+        {
+            return Ok(());
+        }
+        self.live(false)?
+            .clear_navigation()
+            .map_err(|_| "Could not clear navigation recovery. Check Keychain and profile access.")
+    }
     pub fn save_web(
         &mut self,
         key: &PageKey,
         rev: contracts::Revision,
         state: &NavigationState,
     ) -> bool {
-        if !web_candidate(&state.current) || !state.back.is_empty() || !state.forward.is_empty() {
+        // Back and forward entries are kept only as part of a complete WebKit
+        // session history. Without one, the page stays loaded.
+        let history = !state.back.is_empty() || !state.forward.is_empty();
+        if !web_candidate(&state.current)
+            || !state.valid()
+            || history != state.interaction.is_some()
+            || !state
+                .back
+                .iter()
+                .chain(&state.forward)
+                .all(|u| history_entry(u))
+        {
             return false;
         }
         let Ok(store) = self.live(true) else {
@@ -510,16 +576,65 @@ mod tests {
         s.observe_activity(&windows, |_| Activity::default());
         assert!(s.candidates(true).is_empty());
         windows[0].selected = None;
-        s.observe_activity(&windows, |_| Activity {
-            playing: true,
-            ..Default::default()
-        });
-        assert!(s.candidates(true).is_empty());
+        for busy in [
+            Activity {
+                playing: true,
+                ..Default::default()
+            },
+            Activity {
+                transferring: true,
+                ..Default::default()
+            },
+            Activity {
+                loading: true,
+                ..Default::default()
+            },
+        ] {
+            s.observe_activity(&windows, |_| busy.clone());
+            assert!(s.candidates(true).is_empty());
+            assert!(s
+                .diagnostics(&windows)
+                .contains("Idle candidates over 5 minutes: 0"));
+        }
         s.observe_activity(&windows, |_| Activity::default());
         assert!(s.candidates(false).is_empty());
         assert_eq!(s.candidates(true), vec![key]);
         s.observe_activity(&[], |_| Activity::default());
         assert!(s.candidates(true).is_empty());
+    }
+
+    #[test]
+    fn clear_history_redacts_previously_saved_back_and_forward() {
+        let mut services = Services::new(true);
+        let key = PageKey {
+            tab: contracts::TabId(1),
+            load: contracts::LoadId(2),
+        };
+        let rev = contracts::Revision(0);
+        let state = NavigationState {
+            current: "https://example.org/current".into(),
+            back: vec!["https://example.org/cleared-back".into()],
+            forward: vec!["https://example.org/cleared-forward".into()],
+            interaction: Some(vec![1, 2, 3]),
+            scroll_x: 0.,
+            scroll_y: 42.,
+            zoom: 1.,
+            pdf_page: None,
+        };
+        assert!(services.save_web(&key, rev, &state));
+        let mut restored = services
+            .live(false)
+            .unwrap()
+            .restore_navigation(&key, rev)
+            .unwrap()
+            .unwrap();
+        forget_navigation_history(&mut restored);
+        assert!(restored.back.is_empty() && restored.forward.is_empty());
+        assert!(restored.interaction.is_none());
+        assert_eq!(restored.current, state.current);
+        assert_eq!(restored.scroll_y, 42.);
+        // The unloaded tab opens its current URL without staging WebKit state.
+        assert!(services.save_web(&key, rev, &restored));
     }
 
     #[test]
@@ -551,6 +666,7 @@ mod tests {
             scroll_x: 0.,
             scroll_y: 412.25,
             zoom: 1.25,
+            interaction: None,
         };
         let rev = contracts::Revision(0);
         assert!(s.save_web(&key, rev, &state));
@@ -564,11 +680,54 @@ mod tests {
         state.scroll_y = f64::NAN;
         assert!(!s.save_web(&key, rev, &state));
         state.scroll_y = 0.;
-        state.back.push("other".into());
+        // History needs the opaque WebKit session history, and every entry
+        // must reload over HTTP(S) without embedded credentials.
+        state.back.push("https://example.org/previous?q=1".into());
         assert!(!s.save_web(&key, rev, &state));
+        state.interaction = Some(vec![1, 2, 3]);
+        assert!(s.save_web(&key, rev, &state));
+        state.forward.push("http://127.0.0.1:8080/next".into());
+        assert!(s.save_web(&key, rev, &state));
+        for entry in [
+            "other",
+            "https://user:pw@example.org/",
+            "javascript:alert(1)",
+            "file:///a.pdf",
+        ] {
+            state.forward = vec![entry.into()];
+            assert!(!s.save_web(&key, rev, &state), "{entry}");
+        }
+        state.forward.clear();
         state.back.clear();
+        assert!(!s.save_web(&key, rev, &state));
+        state.interaction = None;
         std::fs::write(s.dir.as_ref().unwrap().join("live.enc"), b"corrupt").unwrap();
         assert!(!s.save_web(&key, rev, &state));
+    }
+    #[test]
+    fn library_requests_validate_pages_and_never_duplicate() {
+        let mut s = Services::new(true);
+        assert!(s
+            .library(&json!({"op":"star","url":"javascript:alert(1)","title":"x"}))
+            .is_err());
+        assert!(s
+            .library(&json!({"op":"star","url":"https://user@example.org/","title":"x"}))
+            .is_err());
+        let star = s
+            .library(&json!({"op":"star","url":"https://example.org/a#frag","title":"A"}))
+            .unwrap();
+        assert_eq!(star["created"], true);
+        s.bookmark("https://EXAMPLE.org/a", "A again").unwrap();
+        assert_eq!(s.menu()["bookmarks"].as_array().unwrap().len(), 1);
+        let id = star["bookmark"]["id"].clone();
+        assert_eq!(
+            s.library(&json!({"op":"remove","id":id})).unwrap()["changed"],
+            true
+        );
+        assert!(s.menu()["bookmarks"].as_array().unwrap().is_empty());
+        s.library(&json!({"op":"undo"})).unwrap();
+        assert_eq!(s.menu()["bookmarks"][0]["title"], "A");
+        assert!(s.library(&json!({"op":"unknown"})).is_err());
     }
     #[test]
     fn private_library_and_encrypted_window_round_trip() {

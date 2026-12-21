@@ -27,7 +27,7 @@
             !['text/html','text/plain'].includes(document.contentType) ||
             !document.body || document.designMode !== 'off' || document.querySelector(unsafe) ||
             !getSelection()?.isCollapsed || document.fullscreenElement || document.pictureInPictureElement ||
-            history.length !== 1 || history.state != null || window.opener ||
+            history.state != null || window.opener ||
             navigator.serviceWorker?.controller || sessionStorage.length) return null;
         for (const element of document.querySelectorAll('*')) {
             if (element.shadowRoot || element.localName.includes('-') ||

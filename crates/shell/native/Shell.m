@@ -24,7 +24,10 @@ static void emit(NSArray *a) {
     else { puts(line.UTF8String); fflush(stdout); }
 }
 #import "Shell.h"
+#import "Library.h"
 #import "SiteIcons.h"
+static ShellDownloadsHandler downloadsHandler;
+void ShellSetDownloadsHandler(ShellDownloadsHandler handler) { downloadsHandler=handler; }
 static NSColor *shade(CGFloat r, CGFloat g, CGFloat b) {
     return [NSColor colorWithSRGBRed:r/255 green:g/255 blue:b/255 alpha:1];
 }
@@ -756,9 +759,9 @@ static CGFloat chipWidth(NSString *name) {
         star.toolTip=@"Bookmark this tab"; [self addSubview:star];
         NSButton *downloads=[NSButton buttonWithTitle:@"" target:self action:@selector(openDownloadsFolder:)];
         downloads.tag=33; downloads.bordered=NO;
-        downloads.image=[NSImage imageWithSystemSymbolName:@"arrow.down.to.line" accessibilityDescription:@"Open Downloads folder"];
+        downloads.image=[NSImage imageWithSystemSymbolName:@"arrow.down.to.line" accessibilityDescription:@"Downloads"];
         downloads.imagePosition=NSImageOnly; downloads.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-        downloads.contentTintColor=NSColor.whiteColor; downloads.toolTip=@"Open Downloads folder";
+        downloads.contentTintColor=NSColor.whiteColor; downloads.toolTip=@"Downloads";
         [self addSubview:downloads];
         NSButton *profile=[NSButton buttonWithTitle:@"" target:self action:@selector(localProfile:)];
         profile.tag=32; profile.bordered=NO; profile.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
@@ -910,6 +913,7 @@ static CGFloat chipWidth(NSString *name) {
     self.siteButton.title=site ? @"" : @"G";
     self.siteButton.image=site ? [NSImage imageWithSystemSymbolName:@"slider.horizontal.3" accessibilityDescription:@"Site information"] : nil;
     self.siteButton.imagePosition=site ? NSImageOnly : NSNoImage;
+    [self updateStar];
     if (![old isEqual:self.selected] || !self.address.currentEditor) {
         self.address.stringValue=url;
         if (!self.address.currentEditor) [self styleAddress];
@@ -1071,6 +1075,33 @@ static CGFloat chipWidth(NSString *name) {
 -(void)setBookmarkNodes:(NSArray *)nodes {
     _bookmarkNodes=[nodes copy];
     if (self.content) [self layoutBookmarks];
+    [self updateStar];
+}
+static NSString *withoutFragment(NSString *url) {
+    NSRange hash=[url rangeOfString:@"#"];
+    return (hash.location==NSNotFound ? url : [url substringToIndex:hash.location]).lowercaseString;
+}
+static BOOL containsURL(NSArray *nodes, NSString *url) {
+    for (NSDictionary *node in nodes) {
+        if (![node isKindOfClass:NSDictionary.class]) continue;
+        if ([node[@"url"] isKindOfClass:NSString.class] && [withoutFragment(node[@"url"]) isEqual:url]) return YES;
+        if ([node[@"children"] isKindOfClass:NSArray.class] && containsURL(node[@"children"],url)) return YES;
+    }
+    return NO;
+}
+// Approximates the library's normalized match; the editor makes the final decision.
+-(void)updateStar {
+    NSButton *star=[self viewWithTag:31];
+    NSString *url=@"";
+    for (NSArray *t in self.tabs) if ([t[0] isEqual:self.selected]) url=t[2];
+    BOOL saved=url.length && containsURL(self.bookmarkNodes,withoutFragment(url));
+    star.image=[NSImage imageWithSystemSymbolName:saved ? @"star.fill" : @"star" accessibilityDescription:saved ? @"Edit bookmark" : @"Bookmark this tab"];
+    star.toolTip=saved ? @"Edit bookmark for this tab" : @"Bookmark this tab";
+    star.contentTintColor=saved ? shade(138,180,248) : NSColor.whiteColor;
+}
+-(void)forgetSearches {
+    [self.sessionSearches removeAllObjects];
+    [self hideSuggestions];
 }
 -(NSMenu *)bookmarkMenu:(NSArray *)nodes {
     NSMenu *menu=[NSMenu new];
@@ -1092,7 +1123,16 @@ static CGFloat chipWidth(NSString *name) {
 -(void)openBookmark:(NSMenuItem *)item {
     if (self.selected.length) emit(@[@"nav",self.wid,self.selected,encode(item.representedObject)]);
 }
+-(void)setDownloadsActive:(BOOL)active {
+    _downloadsActive=active;
+    NSButton *button=[self viewWithTag:33];
+    button.image=[NSImage imageWithSystemSymbolName:active ? @"arrow.down.circle.fill" : @"arrow.down.to.line"
+                           accessibilityDescription:active ? @"Downloads in progress" : @"Downloads"];
+    button.contentTintColor=active ? shade(138,180,248) : NSColor.whiteColor;
+    button.toolTip=active ? @"Downloads in progress" : @"Downloads";
+}
 -(void)openDownloadsFolder:(id)sender {
+    if (downloadsHandler) { downloadsHandler(self,sender); return; }
     NSURL *url=[NSFileManager.defaultManager URLForDirectory:NSDownloadsDirectory inDomain:NSUserDomainMask appropriateForURL:nil create:NO error:nil];
     if (url) [NSWorkspace.sharedWorkspace openURL:url];
 }
@@ -1109,7 +1149,9 @@ static CGFloat chipWidth(NSString *name) {
 }
 -(void)profileCommand:(NSMenuItem *)item { emit(@[item.representedObject]); }
 -(void)bookmarkCurrent:(id)sender {
-    if (self.wid.length && self.selected.length) emit(@[@"bookmark",self.wid]);
+    if (!self.wid.length || !self.selected.length) return;
+    if (LibraryAvailable()) LibraryShowEditor(self);
+    else emit(@[@"bookmark",self.wid]);
 }
 -(void)browserMenu:(NSButton *)sender {
     NSMenu *menu=[NSMenu new];
@@ -1386,6 +1428,8 @@ static CGFloat chipWidth(NSString *name) {
 }
 -(BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { return YES; }
 @end
+#import "DownloadList.m"
+#import "Library.m"
 #ifndef SHELL_EMBEDDED
 int main(void) {
     @autoreleasepool {

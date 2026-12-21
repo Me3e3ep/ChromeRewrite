@@ -14,3 +14,28 @@ fn native_drag_indices() {
     assert!(std::process::Command::new(exe).status().unwrap().success());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_library_windows() {
+    let dir = std::env::temp_dir().join(format!("shell-library-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("library");
+    let status = std::process::Command::new("xcrun")
+        .args(["clang", "-fobjc-arc", "-fblocks", "-framework", "AppKit"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native/library.m"
+        ))
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let mut run = std::process::Command::new(exe);
+    if let Some(previews) = std::env::var_os("SHELL_PREVIEW_DIR") {
+        run.env("SHELL_PREVIEW_DIR", previews);
+    }
+    assert!(run.status().unwrap().success());
+    std::fs::remove_dir_all(dir).unwrap();
+}
