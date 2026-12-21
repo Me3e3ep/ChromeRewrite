@@ -182,6 +182,7 @@ fn interrupted_write_and_window_navigation_roundtrip() {
                 scroll_y: 200.0,
                 zoom: 1.5,
                 pdf_page: Some(2),
+                interaction: None,
             },
         )
         .unwrap();
@@ -216,6 +217,7 @@ fn pdf_navigation_changes_without_draft_edits() {
         scroll_y: 0.0,
         zoom: 1.0,
         pdf_page: Some(page),
+        interaction: None,
     };
     store
         .save_navigation(&page(), Revision(0), navigation(1))
@@ -247,6 +249,7 @@ fn navigation_rejects_older_revision() {
         scroll_y: 0.0,
         zoom: 1.0,
         pdf_page: Some(2),
+        interaction: None,
     };
     store.save_navigation(&page(), Revision(2), nav()).unwrap();
     assert_eq!(
@@ -307,6 +310,7 @@ fn sequenced_navigation_rejects_delayed_callbacks_at_same_edit_revision() {
         scroll_y: 0.0,
         zoom: 1.0,
         pdf_page: Some(page),
+        interaction: None,
     };
     store
         .save_navigation_sequenced(&page(), Revision(0), 2, nav(2))
@@ -327,4 +331,76 @@ fn sequenced_navigation_rejects_delayed_callbacks_at_same_edit_revision() {
             .pdf_page,
         Some(2)
     );
+}
+
+#[test]
+fn session_history_round_trips_encrypted_and_rejects_oversized_lists() {
+    let tmp = Temp::new();
+    let mut store = RecoveryStore::new(tmp.file(), Keys(Some(7)));
+    let blob: Vec<u8> = (0..=255).cycle().take(4096).collect();
+    let state = NavigationState {
+        back: vec![
+            "https://example.test/a".into(),
+            "https://example.test/b".into(),
+        ],
+        current: "https://example.test/c".into(),
+        forward: vec!["https://example.test/d".into()],
+        scroll_x: 0.0,
+        scroll_y: 120.0,
+        zoom: 1.0,
+        pdf_page: None,
+        interaction: Some(blob.clone()),
+    };
+    store
+        .save_navigation(&page(), Revision(0), state.clone())
+        .unwrap();
+    let raw = fs::read(tmp.file()).unwrap();
+    assert!(!raw.windows(16).any(|w| w == &blob[..16]));
+    drop(store);
+    let mut store = RecoveryStore::new(tmp.file(), Keys(Some(7)));
+    let restored = store
+        .restore_navigation(&page(), Revision(0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.interaction.as_deref(), Some(&blob[..]));
+    assert!(restored == state);
+
+    let mut long = state.clone();
+    long.back = (0..MAX_HISTORY_ENTRIES)
+        .map(|i| format!("https://example.test/{i}"))
+        .collect();
+    assert_eq!(
+        store.save_navigation(&page(), Revision(1), long),
+        Err(Error::Invalid)
+    );
+    for interaction in [Some(vec![]), Some(vec![0; MAX_INTERACTION_BYTES + 1])] {
+        let bad = NavigationState {
+            interaction,
+            ..state.clone()
+        };
+        assert!(!bad.valid());
+    }
+    let control = NavigationState {
+        back: vec!["https://example.test/\nx".into()],
+        ..state.clone()
+    };
+    assert!(!control.valid());
+}
+
+#[test]
+fn navigation_records_without_session_history_still_load() {
+    let old = r#"{"back":[],"current":"https://example.test/","forward":[],"scroll_x":0.0,"scroll_y":4.0,"zoom":1.0,"pdf_page":null}"#;
+    let state: NavigationState = serde_json::from_str(old).unwrap();
+    assert!(state.valid() && state.interaction.is_none());
+    let text = serde_json::to_string(&state).unwrap();
+    assert!(!text.contains("interaction"));
+    let with = NavigationState {
+        interaction: Some(vec![0, 15, 255]),
+        ..state
+    };
+    let text = serde_json::to_string(&with).unwrap();
+    assert!(text.contains(r#""interaction":"000fff""#));
+    let back: NavigationState = serde_json::from_str(&text).unwrap();
+    assert!(back == with);
+    assert!(serde_json::from_str::<NavigationState>(&text.replace("000fff", "0g")).is_err());
 }

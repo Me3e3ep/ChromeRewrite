@@ -406,3 +406,83 @@ fn collapsed_groups_keep_a_visible_selection_and_drag_order() {
     tabs.command(Command::Reopen);
     assert_eq!(order(&tabs), vec![a, b, c]);
 }
+
+#[test]
+fn typed_address_reuses_the_live_page_under_a_fresh_key() {
+    let (mut b, w, a) = setup();
+    let old = key(&b, w, a);
+    ready(&mut b, old.clone());
+    b.command(Command::NewTab(w));
+    assert!(!b.request_save(a).is_empty());
+    let effects = b.command(Command::Navigate(a, "https://example.org/c".into()));
+    let pages: Vec<_> = effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Page(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect();
+    let new = key(&b, w, a);
+    assert_ne!(new, old);
+    assert_eq!(
+        pages,
+        vec![PageRequest::Navigate(
+            old.clone(),
+            new.clone(),
+            "https://example.org/c".into()
+        )]
+    );
+    let tab = &b.window(w).unwrap().tabs[0];
+    assert_eq!(
+        (tab.url.as_str(), &tab.state, tab.revision),
+        ("https://example.org/c", &PageState::Loading, Revision(0))
+    );
+    // The pending save and every callback for the previous address are retired.
+    assert!(b
+        .saved(SaveResult::Saved(old.clone(), Revision(0)))
+        .is_empty());
+    assert!(b
+        .event(EngineEvent::Committed(old.clone(), "x".into(), "x".into()))
+        .is_empty());
+    assert!(b.event(EngineEvent::Failed(old, "late".into())).is_empty());
+    b.event(EngineEvent::Committed(
+        new.clone(),
+        "https://example.org/c".into(),
+        "C".into(),
+    ));
+    assert_eq!(b.window(w).unwrap().tabs[0].state, PageState::Ready);
+    // A failed load stays on the same key so Retry and Back can recover it.
+    b.event(EngineEvent::Failed(new.clone(), "refused".into()));
+    b.event(EngineEvent::Committed(
+        new.clone(),
+        "https://example.org/b".into(),
+        "B".into(),
+    ));
+    let tab = &b.window(w).unwrap().tabs[0];
+    assert_eq!((tab.state.clone(), tab.load), (PageState::Ready, new.load));
+}
+
+#[test]
+fn typed_address_in_an_unloaded_tab_opens_without_closing() {
+    let (mut b, w, a) = setup();
+    let old = key(&b, w, a);
+    ready(&mut b, old.clone());
+    b.command(Command::NewTab(w));
+    b.request_save(a);
+    b.saved(SaveResult::Saved(old.clone(), Revision(0)));
+    b.event(EngineEvent::Released(old.clone()));
+    assert_eq!(b.window(w).unwrap().tabs[0].state, PageState::Unloaded);
+    let pages: Vec<_> = b
+        .command(Command::Navigate(a, "https://example.org/d".into()))
+        .into_iter()
+        .filter(|e| matches!(e, Effect::Page(_)))
+        .collect();
+    let new = key(&b, w, a);
+    assert_eq!(
+        pages,
+        vec![Effect::Page(PageRequest::Open(
+            new,
+            "https://example.org/d".into()
+        ))]
+    );
+}

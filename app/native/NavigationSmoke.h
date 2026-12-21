@@ -1,0 +1,224 @@
+// Offline smoke stage for in-place address navigation. A loopback HTTP server
+// supplies synthetic pages, a redirect and a refused port. No real sites load.
+#include <netinet/in.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+static int navTest;
+static uint64_t navTab, navLoad;
+static WKWebView *navWeb;
+static NSString *fixtureBase, *deadBase;
+static uint16_t deadPort;
+
+static int fixtureListen(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0), on = 1;
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(port),
+                               .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+    if (fd < 0 || bind(fd, (struct sockaddr *)&addr, sizeof addr) || listen(fd, 8)) { close(fd); return -1; }
+    return fd;
+}
+
+static uint16_t fixturePort(int fd) {
+    struct sockaddr_in addr;
+    socklen_t length = sizeof addr;
+    return getsockname(fd, (struct sockaddr *)&addr, &length) ? 0 : ntohs(addr.sin_port);
+}
+
+// One request per connection. /old redirects to /new, every other path is a page.
+static void fixtureServe(int fd) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        for (;;) {
+            int client = accept(fd, NULL, NULL);
+            if (client < 0) return;
+            char request[2048] = {0};
+            ssize_t n = read(client, request, sizeof request - 1);
+            char path[256] = "/";
+            if (n > 0) sscanf(request, "GET %255s", path);
+            NSString *reply;
+            if (!strcmp(path, "/old")) {
+                reply = @"HTTP/1.1 302 Found\r\nLocation: /new\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            } else {
+                NSString *name = [@(path) stringByReplacingOccurrencesOfString:@"<" withString:@""];
+                NSString *body = [NSString stringWithFormat:@"<!doctype html><title>%@</title>"
+                    "<a id=next href=\"/b\">Next</a><p style=\"height:3000px\">%@</p>", name, name];
+                reply = [NSString stringWithFormat:@"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
+                    "Content-Length: %lu\r\nConnection: close\r\n\r\n%@",
+                    (unsigned long)[body lengthOfBytesUsingEncoding:NSUTF8StringEncoding], body];
+            }
+            const char *bytes = reply.UTF8String;
+            write(client, bytes, strlen(bytes));
+            close(client);
+        }
+    });
+}
+
+static NSString *historyPaths(NSArray<WKBackForwardListItem *> *items) {
+    NSMutableArray *paths = [NSMutableArray array];
+    for (WKBackForwardListItem *item in items)
+        [paths addObject:[item.URL.host isEqual:@"127.0.0.1"] ? item.URL.path : item.URL.absoluteString];
+    return [paths componentsJoinedByString:@","];
+}
+
+static BOOL listIs(WKWebView *web, NSString *back, NSString *current, NSString *forward) {
+    WKBackForwardList *list = web.backForwardList;
+    NSURL *now = list.currentItem.URL;
+    NSString *cur = [now.host isEqual:@"127.0.0.1"] ? now.path : now.absoluteString;
+    BOOL ok = [historyPaths(list.backList) isEqual:back] && [cur isEqual:current] &&
+        [historyPaths(list.forwardList) isEqual:forward];
+    if (!ok) fprintf(stderr, "History back=%s current=%s forward=%s\n",
+                     historyPaths(list.backList).UTF8String, cur.UTF8String, historyPaths(list.forwardList).UTF8String);
+    return ok;
+}
+
+// Save sanitized previews when BROWSER_PREVIEW_DIR is set. Only loopback addresses appear.
+static void savePreview(ShellView *shell, NSString *name) {
+    NSString *dir = NSProcessInfo.processInfo.environment[@"BROWSER_PREVIEW_DIR"];
+    if (!dir.length) return;
+    [shell layoutSubtreeIfNeeded];
+    NSBitmapImageRep *image = [shell bitmapImageRepForCachingDisplayInRect:shell.bounds];
+    [shell cacheDisplayInRect:shell.bounds toBitmapImageRep:image];
+    [[image representationUsingType:NSBitmapImageFileTypePNG properties:@{}]
+        writeToFile:[dir stringByAppendingPathComponent:name] atomically:YES];
+}
+
+static void startNavigation(ShellView *shell) {
+    int server = fixtureListen(0), dead = fixtureListen(0);
+    deadPort = fixturePort(dead);
+    close(dead);
+    if (server < 0 || !deadPort) { finishSmoke(30); return; }
+    fixtureServe(server);
+    fixtureBase = [NSString stringWithFormat:@"http://127.0.0.1:%u", fixturePort(server)];
+    deadBase = [NSString stringWithFormat:@"http://127.0.0.1:%u", deadPort];
+    navTest = 1;
+    command([@"new\t" stringByAppendingString:shell.wid]);
+    navigate(shell, [fixtureBase stringByAppendingString:@"/a"]);
+}
+
+static void killWebProcess(BrowserPage *page, WKWebView *web) {
+    pid_t pid = 0;
+    if ([web respondsToSelector:NSSelectorFromString(@"_webProcessIdentifier")])
+        pid = [[web valueForKey:@"_webProcessIdentifier"] intValue];
+    if (pid > 0 && pid != getpid() && !kill(pid, SIGKILL)) return;
+    puts("WebKit process identifier unavailable. Simulating termination.");
+    [page webViewWebContentProcessDidTerminate:web];
+}
+
+static void checkNavigation(BrowserPage *page) {
+    if (page.tab != navTab && navTest != 1) return;
+    WKWebView *web = (WKWebView *)page.view;
+    ShellView *shell = (ShellView *)web.window.contentView;
+    if (![shell isKindOfClass:ShellView.class]) return;
+    NSString *(^control)(NSString *) = ^(NSString *action) {
+        return [NSString stringWithFormat:@"%@\t%@\t%@", action, shell.wid, shell.selected];
+    };
+    NSString *path = [web.URL.host isEqual:@"127.0.0.1"] ? web.URL.path : web.URL.absoluteString;
+    ErrorPage *error = page.errorPage;
+    int step = navTest;
+    #define REQUIRE(condition, code) if (!(condition)) { fprintf(stderr, "Navigation step %d failed\n", step); finishSmoke(code); return; }
+    switch (navTest) {
+    case 1:
+        if (![path isEqual:@"/a"]) return;
+        REQUIRE(!error, 31);
+        navTab = page.tab; navWeb = web; navTest = 2;
+        [web evaluateJavaScript:@"document.getElementById('next').click()" completionHandler:nil];
+        break;
+    case 2:
+        REQUIRE([path isEqual:@"/b"] && web == navWeb, 32);
+        navTest = 3;
+        navigate(shell, [fixtureBase stringByAppendingString:@"/c"]);
+        break;
+    case 3: // A typed address joins the existing history in the same view.
+        REQUIRE(web == navWeb && listIs(web, @"/a,/b", @"/c", @"") &&
+                [shell.address.stringValue isEqual:[fixtureBase stringByAppendingString:@"/c"]], 33);
+        navTest = 4; command(control(@"back"));
+        break;
+    case 4:
+        REQUIRE(listIs(web, @"/a", @"/b", @"/c"), 34);
+        navTest = 5; command(control(@"back"));
+        break;
+    case 5:
+        REQUIRE(listIs(web, @"", @"/a", @"/b,/c"), 35);
+        navTest = 6; command(control(@"forward"));
+        break;
+    case 6:
+        REQUIRE(listIs(web, @"/a", @"/b", @"/c"), 36);
+        navTest = 7;
+        navigate(shell, [fixtureBase stringByAppendingString:@"/old"]);
+        break;
+    case 7: { // A server redirect is one entry, and the forward list is pruned.
+        REQUIRE(web == navWeb && listIs(web, @"/a,/b", @"/new", @""), 37);
+        command(@"menus");
+        for (NSDictionary *visit in recentPages) REQUIRE(![visit[@"url"] hasSuffix:@"/old"], 38);
+        navTest = 8;
+        navigate(shell, [deadBase stringByAppendingString:@"/x"]);
+        break;
+    }
+    case 8: { // A refused connection keeps the view and the previous page.
+        REQUIRE(web == navWeb && error.beforeCommit && !error.crashed && error.superview == web &&
+                [error.code isEqual:@"ERR_CONNECTION_REFUSED"] &&
+                [error.failedURL.absoluteString isEqual:[deadBase stringByAppendingString:@"/x"]] &&
+                listIs(web, @"/a,/b", @"/new", @"") &&
+                [shell.address.stringValue isEqual:[deadBase stringByAppendingString:@"/x"]], 39);
+        savePreview(shell, @"address-error.png");
+        command(control(@"back"));
+        REQUIRE(!page.errorPage && !error.superview && listIs(web, @"/a,/b", @"/new", @""), 40);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            REQUIRE([shell.address.stringValue isEqual:[fixtureBase stringByAppendingString:@"/new"]], 41);
+            navTest = 9;
+            navigate(shell, [deadBase stringByAppendingString:@"/x"]);
+        });
+        break;
+    }
+    case 9: { // Retry after the server comes up commits the failed address.
+        REQUIRE(error.beforeCommit, 42);
+        int revived = fixtureListen(deadPort);
+        REQUIRE(revived >= 0, 43);
+        fixtureServe(revived);
+        navTest = 10; command(control(@"reload"));
+        break;
+    }
+    case 10:
+        REQUIRE(!error && web == navWeb && listIs(web, @"/a,/b,/new", @"/x", @""), 44);
+        navTest = 11; killWebProcess(page, web);
+        break;
+    case 11: // A stopped web process keeps the view and its history.
+        REQUIRE(error.crashed && web == navWeb && listIs(web, @"/a,/b,/new", @"/x", @""), 45);
+        savePreview(shell, @"address-crash.png");
+        navTest = 12; command(control(@"reload"));
+        break;
+    case 12:
+        REQUIRE(!error && listIs(web, @"/a,/b,/new", @"/x", @""), 46);
+        navTest = 13;
+        navigate(shell, @"https://reader.invalid/read");
+        break;
+    case 13: { // Unload a passive page that has history, then restore it.
+        REQUIRE(web == navWeb && listIs(web, @"/a,/b,/new,/x", @"https://reader.invalid/read", @""), 47);
+        if (@available(macOS 12.0, *))
+            printf("Session history checkpoint: %lu bytes for %lu entries\n",
+                   (unsigned long)[web.interactionState length], (unsigned long)web.backForwardList.backList.count + 1);
+        NSString *select = control(@"select");
+        navLoad = page.load; navTest = 14;
+        command([@"new\t" stringByAppendingString:shell.wid]);
+        command(@"simulate-idle");
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            REQUIRE(!pages[@(navLoad)], 48);
+            command(select);
+        });
+        break;
+    }
+    case 14: // The new view has the old list. Offline, the current entry cannot load.
+        REQUIRE(page.load != navLoad && web != navWeb && !page.committed && error.beforeCommit &&
+                listIs(web, @"/a,/b,/new,/x", @"https://reader.invalid/read", @""), 49);
+        navWeb = web; navTest = 15; command(control(@"back"));
+        break;
+    case 15:
+        REQUIRE(!error && web == navWeb && listIs(web, @"/a,/b,/new", @"/x", @"https://reader.invalid/read"), 50);
+        puts("Address history checks passed including typed entry, back and forward, redirect, error page, Back, Retry, web process restart and history after unloading");
+        navTest = 0;
+        finishSmoke(0);
+        break;
+    }
+    #undef REQUIRE
+}
