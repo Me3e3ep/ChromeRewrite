@@ -94,27 +94,24 @@ static void checkGoogleActions(void) {
         [shell.content addSubview:page];
         [page layout];
         ShellSetCommandSink(recordCommand);
-        // These labels describe fixture scenarios only. No identity is passed
-        // to production code because it has no supported website identity API.
-        for (NSString *scenario in @[@"signed out",@"unknown",@"multiple accounts"]) {
-            assert(scenario.length);
-            for (NSString *tab in @[@"1",@"2"]) {
-                [shell apply:@[@"S",@"1",tab,@"1|41|61626f75743a626c616e6b||",@"2|42|61626f75743a626c616e6b||"]];
-                NSButton *account=(NSButton *)[page viewWithTag:7];
-                assert(account.image && [account.accessibilityLabel isEqual:@"Google Account"]);
+        // Website identity is unobservable. Exercise the generic fallback
+        // once for each selected tab.
+        for (NSString *tab in @[@"1",@"2"]) {
+            [shell apply:@[@"S",@"1",tab,@"1|41|61626f75743a626c616e6b||",@"2|42|61626f75743a626c616e6b||"]];
+            NSButton *account=(NSButton *)[page viewWithTag:7];
+            assert(account.image && [account.accessibilityLabel isEqual:@"Google Account"]);
+            lastCommand=nil;
+            [account performClick:nil];
+            NSString *(^expected)(NSString *)=^NSString *(NSString *url) {
+                return [NSString stringWithFormat:@"nav\t1\t%@\t%@",tab,encode(url)];
+            };
+            assert([lastCommand isEqual:expected(urls[0])]);
+            NSMenu *menu=[page googleServicesMenu];
+            assert(menu.numberOfItems==urls.count);
+            for (NSUInteger index=0;index<urls.count;index++) {
                 lastCommand=nil;
-                [account performClick:nil];
-                NSString *(^expected)(NSString *)=^NSString *(NSString *url) {
-                    return [NSString stringWithFormat:@"nav\t1\t%@\t%@",tab,encode(url)];
-                };
-                assert([lastCommand isEqual:expected(urls[0])]);
-                NSMenu *menu=[page googleServicesMenu];
-                assert(menu.numberOfItems==urls.count);
-                for (NSUInteger index=0;index<urls.count;index++) {
-                    lastCommand=nil;
-                    [menu performActionForItemAtIndex:index];
-                    assert([lastCommand isEqual:expected(urls[index])]);
-                }
+                [menu performActionForItemAtIndex:index];
+                assert([lastCommand isEqual:expected(urls[index])]);
             }
         }
         ShellSetCommandSink(NULL);
