@@ -114,9 +114,25 @@ static NSImage *bookmarkFolderIcon(void) {
 @implementation TabStripView
 -(void)mouseDown:(NSEvent *)event { [self.window performWindowDragWithEvent:event]; }
 @end
+static NSString *hoverTitle(NSString *title, NSString *site, NSString *localName) {
+    if (localName.length) {
+        NSString *name=localName.lastPathComponent;
+        return [name rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"\\/?#@="]].location==NSNotFound ? name : @"Local document";
+    }
+    if (!title.length) return @"New Tab";
+    // A page title can embed a URL or path anywhere, including after a label.
+    NSCharacterSet *sensitive=[NSCharacterSet characterSetWithCharactersInString:@"\\/?#@="];
+    if ([title rangeOfCharacterFromSet:sensitive].location!=NSNotFound)
+        return site.length ? site : @"New Tab";
+    return title;
+}
+@interface ShellView (HoverCards)
+-(void)queueHover:(NSView *)tab;
+-(void)dismissHover;
+@end
 @interface TabButton : NSButton
 @property(nonatomic,weak) ShellView *shell;
-@property(nonatomic,copy) NSString *tid, *gid;
+@property(nonatomic,copy) NSString *tid, *gid, *siteLabel, *localName;
 @property(nonatomic,strong) NSImage *siteImage;
 @property(nonatomic,strong) NSColor *groupColor;
 @property(nonatomic) BOOL hovered;
@@ -133,8 +149,8 @@ static NSImage *bookmarkFolderIcon(void) {
     self.tracking=[[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseEnteredAndExited|NSTrackingMouseMoved|NSTrackingActiveInKeyWindow|NSTrackingInVisibleRect owner:self userInfo:nil];
     [self addTrackingArea:self.tracking];
 }
--(void)mouseEntered:(NSEvent *)event { self.hovered=YES; [self setNeedsDisplay:YES]; }
--(void)mouseExited:(NSEvent *)event { self.hovered=NO; self.closeHovered=NO; [self setNeedsDisplay:YES]; }
+-(void)mouseEntered:(NSEvent *)event { self.hovered=YES; [self.shell queueHover:self]; [self setNeedsDisplay:YES]; }
+-(void)mouseExited:(NSEvent *)event { self.hovered=NO; [self.shell dismissHover]; self.closeHovered=NO; [self setNeedsDisplay:YES]; }
 -(void)mouseMoved:(NSEvent *)event {
     BOOL inside=NSPointInRect([self convertPoint:event.locationInWindow fromView:nil],self.closeRect);
     if (inside!=self.closeHovered) { self.closeHovered=inside; [self setNeedsDisplay:YES]; }
@@ -214,6 +230,7 @@ static NSImage *bookmarkFolderIcon(void) {
     if (!NSIsEmptyRect(self.closeRect)) [@"×" drawAtPoint:NSMakePoint(r.size.width-26,9) withAttributes:attrs];
 }
 -(void)mouseDown:(NSEvent *)e {
+    [self.shell dismissHover];
     NSPoint start=e.locationInWindow;
     while (YES) {
         NSEvent *n=[self.window nextEventMatchingMask:NSEventMaskLeftMouseUp|NSEventMaskLeftMouseDragged];
@@ -579,6 +596,7 @@ static NSColor *groupColor(NSString *name) {
     else emit(@[action,self.shell.wid,self.gid]);
 }
 -(void)rightMouseDown:(NSEvent *)event {
+    [self.shell dismissHover];
     NSMenu *menu=[NSMenu new];
     NSArray *titles=@[@"Edit Group…",@"New Tab in Group",@"Ungroup",@"Close Group"];
     NSArray *actions=@[@"edit",@"grouptab",@"ungroup",@"groupclose"];
@@ -636,6 +654,9 @@ static CGFloat chipWidth(NSString *name) {
 @property(nonatomic) NSRect previousSelection;
 @property(nonatomic) CGFloat previousWidth;
 @property(nonatomic,copy) NSArray<NSButton *> *fullscreenButtons;
+@property(nonatomic,strong) NSPanel *hoverPanel;
+@property(nonatomic,weak) TabButton *hoverTab;
+@property(nonatomic) NSTimeInterval hoverShownAt;
 @end
 @implementation ShellView
 -(void)fullscreenChanged:(NSNotification *)notification {
@@ -654,6 +675,9 @@ static CGFloat chipWidth(NSString *name) {
 -(BOOL)acceptsFirstResponder { return YES; }
 -(void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
+    [NSNotificationCenter.defaultCenter removeObserver:self name:NSWindowDidResignKeyNotification object:nil];
+    [self dismissHover];
+    if (self.window) [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(windowLostKey:) name:NSWindowDidResignKeyNotification object:self.window];
     if (self.keyMonitor) { [NSEvent removeMonitor:self.keyMonitor]; self.keyMonitor=nil; }
     NSNotificationCenter *center=NSNotificationCenter.defaultCenter;
     for (NSString *event in @[NSWindowDidEnterFullScreenNotification,NSWindowDidExitFullScreenNotification]) {
@@ -694,6 +718,8 @@ static CGFloat chipWidth(NSString *name) {
     }
 }
 -(void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    [self dismissHover];
     if (_keyMonitor) [NSEvent removeMonitor:_keyMonitor];
 }
 -(instancetype)initWithFrame:(NSRect)frame {
@@ -842,7 +868,57 @@ static CGFloat chipWidth(NSString *name) {
     [self rebuild];
     if (self.suggestionPanel) [self addSubview:self.suggestionPanel positioned:NSWindowAbove relativeTo:nil];
 }
+-(void)dismissHover {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(showHover:) object:nil];
+    if (self.hoverPanel) {
+        self.hoverShownAt=NSProcessInfo.processInfo.systemUptime;
+        [self.hoverPanel.parentWindow removeChildWindow:self.hoverPanel];
+        [self.hoverPanel orderOut:nil]; self.hoverPanel=nil;
+    }
+    self.hoverTab=nil;
+}
+-(void)queueHover:(NSView *)view {
+    [self dismissHover];
+    if (![view isKindOfClass:TabButton.class] || !self.window.isKeyWindow) return;
+    self.hoverTab=(TabButton *)view;
+    NSTimeInterval elapsed=NSProcessInfo.processInfo.systemUptime-self.hoverShownAt;
+    [self performSelector:@selector(showHover:) withObject:view afterDelay:elapsed<0.6 ? 0.10 : 0.65];
+}
+-(void)showHover:(TabButton *)tab {
+    if (self.hoverTab!=tab || !tab.hovered || tab.animationGhost || !self.window.isKeyWindow ||
+        ![self.strip.subviews containsObject:tab] || NSIsEmptyRect([tab convertRect:tab.bounds toView:self.viewport]) ||
+        !NSIntersectsRect([tab convertRect:tab.bounds toView:self.viewport],self.viewport.bounds)) return;
+    NSString *title=hoverTitle(tab.title,tab.siteLabel,tab.localName);
+    CGFloat width=260, height=70;
+    NSView *content=[[NSView alloc] initWithFrame:NSMakeRect(0,0,width,height)];
+    content.wantsLayer=YES;
+    content.layer.backgroundColor=shade( 40, 40, 40).CGColor;
+    content.layer.cornerRadius=10;
+    NSTextField *heading=[NSTextField labelWithString:title];
+    heading.font=[NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+    heading.textColor=NSColor.whiteColor; heading.lineBreakMode=NSLineBreakByTruncatingTail;
+    heading.frame=NSMakeRect(14,39,width-28,20); [content addSubview:heading];
+    NSTextField *site=[NSTextField labelWithString:tab.siteLabel ?: @"New tab"];
+    site.font=[NSFont systemFontOfSize:12]; site.textColor=shade(185,185,185);
+    site.lineBreakMode=NSLineBreakByTruncatingMiddle; site.frame=NSMakeRect(14,13,width-28,20); [content addSubview:site];
+    NSPanel *panel=[[NSPanel alloc] initWithContentRect:content.bounds
+        styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
+        backing:NSBackingStoreBuffered defer:NO];
+    panel.releasedWhenClosed=NO; panel.opaque=NO; panel.backgroundColor=NSColor.clearColor;
+    panel.hasShadow=YES; panel.ignoresMouseEvents=YES; panel.contentView=content;
+    NSRect anchor=[tab convertRect:tab.bounds toView:nil];
+    anchor=[self.window convertRectToScreen:anchor];
+    NSScreen *screen=self.window.screen ?: NSScreen.mainScreen;
+    NSRect visible=screen.visibleFrame;
+    CGFloat x=MIN(NSMaxX(visible)-width,MAX(NSMinX(visible),NSMinX(anchor)+8));
+    CGFloat y=MIN(NSMaxY(visible)-height,MAX(NSMinY(visible),NSMinY(anchor)-height-3));
+    [panel setFrameOrigin:NSMakePoint(x,y)];
+    self.hoverPanel=panel;
+    [self.window addChildWindow:panel ordered:NSWindowAbove]; [panel orderFront:nil];
+}
+-(void)windowLostKey:(NSNotification *)note { [self dismissHover]; }
 -(void)rebuild {
+    [self dismissHover];
     for (NSView *v in self.strip.subviews.copy) [v removeFromSuperview];
     NSUInteger visible=0; CGFloat headers=0;
     NSString *previous=@"";
@@ -875,12 +951,15 @@ static CGFloat chipWidth(NSString *name) {
         TabButton *b=[[TabButton alloc] initWithFrame:NSMakeRect(x,0,width,34)];
         b.shell=self; b.tid=t[0]; b.gid=t[5]; NSURL *url=[NSURL URLWithString:t[2]];
         b.siteImage=siteIcon(url);
+        if (url.isFileURL) b.localName=url.lastPathComponent.length ? url.lastPathComponent : @"Local document";
+        b.siteLabel=([url.scheme.lowercaseString isEqual:@"https"] || [url.scheme.lowercaseString isEqual:@"http"]) && url.host.length ? url.host :
+            [url.scheme.lowercaseString isEqual:@"file"] ? @"Local document" : @"New tab";
         b.separator=(i+1<self.tabs.count && ![self.tabs[i+1][0] isEqual:self.selected]); b.title=[t[1] length] ? t[1] : @"New Tab";
         if ([t[5] length]) {
             b.groupColor=groupColor(t[4]);
-            b.toolTip=t[3];
+            // Group names are available on the group chip; avoid a second tooltip on tabs.
         }
-        if (width<120) b.toolTip=b.title;
+        // Hover cards replace native tooltips for tabs. Group tooltips remain available.
         b.bordered=NO; b.lineBreakMode=NSLineBreakByTruncatingTail;
         if ([b.tid isEqual:self.selected]) { b.state=NSControlStateValueOn; selected=b; }
         [self.strip addSubview:b]; i++; x+=width;
