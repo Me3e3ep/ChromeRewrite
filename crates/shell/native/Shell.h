@@ -17,6 +17,7 @@ void ShellSetDownloadsHandler(ShellDownloadsHandler handler);
 @property(nonatomic,strong) NSView *content;
 @property(nonatomic,copy) void (^findHandler)(NSString *, NSInteger, void (^)(BOOL));
 -(void)closeFind;
+-(void)setFindLimitReached:(BOOL)limited;
 @property(nonatomic,strong) NSTextField *address;
 @property(nonatomic,strong) NSButton *siteButton;
 @property(nonatomic,strong) id navigationObserver;

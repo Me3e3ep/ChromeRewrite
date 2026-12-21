@@ -25,8 +25,17 @@ int main(void) {
     __block BOOL done=NO, found=NO;
     [finder search:@"needle" direction:0 result:^(BOOL f){found=f; done=YES;}];
     assert(waitFor(^BOOL{return done;} ) && found);
+    PDFSelection *first=pdf.currentSelection;
     [finder search:@"needle" direction:1 result:^(BOOL f){found=f;}]; assert(found);
+    PDFSelection *second=pdf.currentSelection;
+    assert(!NSEqualRects([first boundsForPage:[doc pageAtIndex:0]],[second boundsForPage:[doc pageAtIndex:0]]));
+    [finder search:@"needle" direction:-1 result:^(BOOL f){found=f;}]; assert(found);
     [finder clear];
+    assert(!pdf.currentSelection && !doc.isFinding);
+    [finder search:@"needle" direction:0 result:^(BOOL f){}];
+    [finder clear]; // Retiring a view during an in-flight search must cancel it.
+    pdf.document=nil;
+    assert(!doc.isFinding);
     WKWebView *web=[[WKWebView alloc] initWithFrame:NSMakeRect(0,0,400,300) configuration:[WKWebViewConfiguration new]];
     [web loadHTMLString:@"<html><body>Synthetic needle needle</body></html>" baseURL:nil];
     assert(waitFor(^BOOL{return !web.loading;}));

@@ -789,6 +789,7 @@ static CGFloat chipWidth(NSString *name) {
 @property(nonatomic,strong) NSView *findBar;
 @property(nonatomic,strong) NSTextField *findField, *findStatus;
 @property(nonatomic) NSUInteger findGeneration;
+@property(nonatomic) BOOL findLimitReached;
 @property(nonatomic,strong) StripViewport *viewport;
 @property(nonatomic,strong) NSView *suggestionPanel;
 @property(nonatomic,copy) NSArray *suggestions;
@@ -1625,22 +1626,27 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     });
     [self setNeedsDisplay:YES];
 }
+-(void)setFindLimitReached:(BOOL)limited {
+    _findLimitReached=limited;
+    if (limited && self.findBar) { self.findStatus.stringValue=@"2,000 limit"; self.findStatus.toolTip=@"Only the first 2,000 PDF matches can be navigated."; }
+}
 -(void)closeFind {
     if (!self.findBar) return;
-    self.findGeneration++;
+    self.findGeneration++; self.findLimitReached=NO;
     if (self.findHandler) self.findHandler(@"",2,^(BOOL found){});
     [self.findBar removeFromSuperview]; self.findBar=nil; self.findField=nil; self.findStatus=nil;
 }
 -(void)runFind:(NSInteger)direction {
     NSString *query=self.findField.stringValue ?: @"";
     NSUInteger generation=++self.findGeneration;
+    if (!direction) self.findLimitReached=NO;
     self.findStatus.stringValue=@"";
     if (!query.length) { if (self.findHandler) self.findHandler(@"",2,^(BOOL f){}); return; }
     __weak ShellView *weakSelf=self;
     if (self.findHandler) self.findHandler(query,direction,^(BOOL found) {
         dispatch_async(dispatch_get_main_queue(), ^{
             ShellView *s=weakSelf;
-            if (s && s.findBar && s.findGeneration==generation) s.findStatus.stringValue=found ? @"" : @"No results";
+            if (s && s.findBar && s.findGeneration==generation) s.findStatus.stringValue=s.findLimitReached ? @"2,000 limit" : (found ? @"" : @"No results");
         });
     });
     else self.findStatus.stringValue=@"No results";
@@ -1648,24 +1654,26 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
 -(void)showFind {
     if (!self.findBar) {
         CGFloat width=MIN(342,MAX(180,NSWidth(self.bounds)-16));
-        NSView *bar=[[NSView alloc] initWithFrame:NSMakeRect(MAX(8,NSWidth(self.bounds)-width-8),NSHeight(self.bounds)-154,width,34)];
+        BOOL compact=width<300;
+        CGFloat height=compact ? 54 : 34;
+        NSView *bar=[[NSView alloc] initWithFrame:NSMakeRect(MAX(8,NSWidth(self.bounds)-width-8),NSHeight(self.bounds)-120-height,width,height)];
         bar.wantsLayer=YES; bar.layer.backgroundColor=shade(45,45,45).CGColor;
         bar.layer.cornerRadius=8; bar.autoresizingMask=NSViewMinXMargin|NSViewMinYMargin;
         self.findBar=bar;
-        CGFloat fieldWidth=MAX(40,width-184);
-        NSTextField *field=[[NSTextField alloc] initWithFrame:NSMakeRect(8,5,fieldWidth,24)];
+        CGFloat fieldWidth=MAX(40,width-(compact ? 122 : 184));
+        NSTextField *field=[[NSTextField alloc] initWithFrame:NSMakeRect(8,compact ? 27 : 5,fieldWidth,24)];
         field.placeholderString=@"Find in page"; field.textColor=NSColor.whiteColor;
         field.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
         field.delegate=self; field.target=self; field.action=@selector(findNext:);
         self.findField=field; [bar addSubview:field];
         self.findStatus=[NSTextField labelWithString:@""];
-        self.findStatus.font=[NSFont systemFontOfSize:10]; self.findStatus.frame=NSMakeRect(fieldWidth+10,8,60,18);
+        self.findStatus.font=[NSFont systemFontOfSize:10]; self.findStatus.frame=compact ? NSMakeRect(8,3,width-16,20) : NSMakeRect(fieldWidth+10,8,60,18);
         self.findStatus.textColor=NSColor.whiteColor; [bar addSubview:self.findStatus];
         for (NSInteger i=0;i<3;i++) {
             NSButton *button=[NSButton buttonWithTitle:(@[@"↑",@"↓",@"×"])[i] target:self action:@selector(findButton:)];
             button.tag=i; button.bordered=NO; button.contentTintColor=NSColor.whiteColor;
             button.accessibilityLabel=(@[@"Previous match",@"Next match",@"Close find"])[i];
-            button.frame=NSMakeRect(width-108+36*i,3,34,28); [bar addSubview:button];
+            button.frame=NSMakeRect(width-108+36*i,compact ? 24 : 3,34,28); [bar addSubview:button];
         }
         [self addSubview:bar positioned:NSWindowAbove relativeTo:nil];
     }

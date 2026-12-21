@@ -716,7 +716,10 @@ void present_window(const char *snapshot, uint64_t load) {
     BrowserPage *page = pages[@(load)];
     NSView *view = page.view;
     // Retain the search binding only for the selected view.
-    if (shell.content.subviews.firstObject!=view) bindFind(shell,view);
+    if (shell.content.subviews.firstObject!=view) {
+        [shell closeFind];
+        bindFind(shell,view);
+    }
     for (NSView *old in shell.content.subviews.copy)
         if (old != view) [old removeFromSuperview];
     if (view && view.superview != shell.content) {

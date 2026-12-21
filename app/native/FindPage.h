@@ -1,6 +1,7 @@
 // Selected-view search only. PDFKit streams matches without a synchronous full-document scan.
 @interface PDFPageFind : NSObject
 @property(nonatomic,weak) PDFView *view;
+@property(nonatomic,weak) ShellView *shell;
 @property(nonatomic,weak) PDFDocument *document;
 @property(nonatomic,strong) NSMutableArray<PDFSelection *> *matches;
 @property(nonatomic) NSInteger index;
@@ -11,6 +12,7 @@
 @implementation PDFPageFind
 -(void)clear {
     [NSNotificationCenter.defaultCenter removeObserver:self];
+    [self.shell setFindLimitReached:NO];
     [self.document cancelFindString];
     [self.view setCurrentSelection:nil animate:NO];
     self.document=nil; self.matches=nil; self.result=nil;
@@ -20,6 +22,7 @@
     PDFSelection *selection=note.userInfo[PDFDocumentFoundSelectionKey];
     if (!selection || self.matches.count>=2000) return;
     [self.matches addObject:selection];
+    if (self.matches.count==2000) [self.shell setFindLimitReached:YES];
     if (self.matches.count==1) {
         [self.view setCurrentSelection:selection animate:YES]; [self.view scrollSelectionToVisible:nil];
         if (self.result) self.result(YES);
@@ -63,7 +66,7 @@ static void bindFind(ShellView *shell, NSView *view) {
             }];
         };
     } else if ([view isKindOfClass:PDFView.class]) {
-        PDFPageFind *finder=[PDFPageFind new]; finder.view=(PDFView *)view;
+        PDFPageFind *finder=[PDFPageFind new]; finder.view=(PDFView *)view; finder.shell=shell;
         shell.findHandler=^(NSString *query, NSInteger direction, void (^result)(BOOL)) {
             [finder search:query direction:direction result:result];
         };
