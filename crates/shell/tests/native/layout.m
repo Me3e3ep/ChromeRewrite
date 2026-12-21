@@ -240,6 +240,12 @@ int main(void) {
             [shell setNavigationBack:NO forward:NO loading:NO reload:NO];
             assert(!back.enabled && !forward.enabled && !reload.enabled);
         }
+        assert([hoverTitle(@"/Users/test/private.pdf",@"Local document") isEqual:@"Local document"]);
+        assert([hoverTitle(@"https://example.test/private?q=secret",@"example.test") isEqual:@"example.test"]);
+        assert([hoverTitle(@"Research notes",@"example.test") isEqual:@"Research notes"]);
+        ShellView *hoverShell=[[ShellView alloc] initWithFrame:NSMakeRect(0,0,440,300)];
+        [hoverShell dismissHover];
+        assert(!hoverShell.hoverPanel);
         TabButton *tab=[[TabButton alloc] initWithFrame:NSMakeRect(0,0,30,34)];
         tab.hovered=YES;
         assert(NSIsEmptyRect(tab.closeRect));
