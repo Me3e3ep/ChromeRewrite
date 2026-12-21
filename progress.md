@@ -1,6 +1,6 @@
 # ChromeRewrite progress
 
-Updated 2026-12-21 · macOS prototype · Latest reviewed browser build [2faea57](https://github.com/Me3e3ep/ChromeRewrite/commit/2faea575f8d870600d603dd3f747543da6f7e3ce)
+Updated 2026-12-21 · macOS prototype · Latest reviewed browser build [e5ed752](https://github.com/Me3e3ep/ChromeRewrite/commit/e5ed752c87e86f780c341c57642c029ffed7ad80)
 
 Our goal is to use less memory than Chrome during study sessions while keeping familiar tab controls and protecting work in progress.
 
@@ -12,7 +12,8 @@ Our goal is to use less memory than Chrome during study sessions while keeping f
 | UI worker · CG07 | Navigation controls merged in `0275ae5`. All 76 Rust tests, formatting, Clippy, native layout, WebKit navigation and browser smoke passed. | Live hover and remote network timing remain unverified. |
 | UI worker · CG06 | Tab hover cards merged in `2f3d851`. All 76 Rust tests, formatting, Clippy, hover, layout, group, drag and browser smoke checks passed. | Physical pointer timing and multi-monitor placement remain unverified. |
 | UI worker · Tab Search | Merged in `2faea57`. All 77 workspace tests, native search, hover, layout, group and drag checks, formatting, Clippy and browser smoke passed. | Physical keyboard behavior still needs a manual check. |
-| UI worker · CG08 | [New-tab shortcuts](https://github.com/Me3e3ep/ChromeRewrite/tree/codex/new-tab-shortcuts) approved at `d76e0d9`, pending merge. Adds Edit, Remove, Undo and responsive tiles. | Independent checks passed for two-window refresh and stale actions. Previews and tests used synthetic preferences. |
+| UI worker · CG08 | New-tab shortcuts merged in `e5ed752`. All 78 workspace tests, native shortcut, search, hover, layout, group and drag checks, formatting, Clippy and browser smoke passed. | Two-window refresh and stale actions were tested with synthetic preferences. |
+| UI worker · Address bar | `codex/omnibox-focus` owns new-tab address display, focus and editing behavior. | Check new tabs, keyboard shortcuts, suggestions and tab switching. Supply previews for independent review. |
 | Browser shortcuts and suggestions worker | Independently reviewed and merged in `ff5b500`. All 53 Rust tests, formatting, Clippy, native layout and offline smoke checks passed. | Verify physical Globe-F delivery on macOS. The synthetic Fn-F test passed. |
 | Claude study research | [CG01–CG05 report](https://github.com/Me3e3ep/ChromeRewrite/blob/e966a24/research/study-gaps.md) pushed on `claude/study-gaps` | Separate documentation review pending. |
 | Claude desktop research | [CG06–CG16 report](https://github.com/Me3e3ep/ChromeRewrite/blob/8f973d5/research/desktop-gaps.md) pushed on `claude/desktop-gaps` | Separate documentation review pending. |
@@ -35,6 +36,8 @@ All three desktop branches merged into main in `9e32749` after independent appro
 - **Combined checks** passed with 76 Rust tests, formatting, Clippy, native layout, downloads, library, groups and eight drag cases with window activation. Isolated loopback smoke checks covered transfers, navigation restoration and history clearing. Live sites and manual interactions remain unverified.
 
 ## What works on main
+
+- Custom new-tab shortcuts have Edit, Remove and Undo controls. Changes are reflected across open windows.
 
 - Open Tab Search with Shift-Command-A or the tab strip chevron. Filter the current window’s tabs by title or site, including tabs in collapsed groups. Use the arrow keys and Return to select a result or Escape to dismiss.
 
