@@ -135,6 +135,7 @@ static void checkSmoke(BrowserPage *page, NSString *title);
     self.generation++;
     self.finished = NO;
     // Safety is per main-frame document, so history no longer blocks unloading.
+    // Until a navigation commits, the current document stays marked unsafe.
     self.unsafeNavigation = self.pendingUnsafe;
     self.pendingUnsafe = NO;
     self.committed = YES;
@@ -220,13 +221,14 @@ static BOOL ignoredFailure(NSError *error) {
 }
 - (void)webView:(WKWebView *)web decidePolicyForNavigationAction:(WKNavigationAction *)action
   decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
+    // The document this navigation commits starts with its own safety. See didCommit.
+    if (action.targetFrame.mainFrame) self.pendingUnsafe = ![action.request.HTTPMethod isEqual:@"GET"] ||
+        action.request.HTTPBody || action.request.HTTPBodyStream || action.shouldPerformDownload;
+
     self.generation++;
-    BOOL unsafe = ![action.request.HTTPMethod isEqual:@"GET"] || action.request.HTTPBody ||
-        action.request.HTTPBodyStream;
-    // A subframe or download changes the current document. A main-frame
-    // navigation decides the safety of the document it commits.
-    if (!action.targetFrame.mainFrame || action.shouldPerformDownload) self.unsafeNavigation = YES;
-    else self.pendingUnsafe = unsafe;
+    if (!action.targetFrame.mainFrame || ![action.request.HTTPMethod isEqual:@"GET"] ||
+        action.request.HTTPBody || action.request.HTTPBodyStream || action.shouldPerformDownload ||
+        self.finished) self.unsafeNavigation = YES;
     NSString *scheme = action.request.URL.scheme.lowercaseString;
     BOOL ok = [@[@"http", @"https", @"about"] containsObject:scheme];
     if (ok && !action.targetFrame) {
@@ -856,7 +858,10 @@ static void checkProtectedField(BrowserPage *page, NSString *chat, ShellView *sh
             });
         }];
 }
+static BOOL startNavigationOnce(void);
 static void finishSmoke(int code) {
+    // The address navigation stage runs after every earlier stage has passed.
+    if (!code && startNavigationOnce()) return;
     result = code;
     [NSApp stop:nil];
     [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
@@ -912,8 +917,7 @@ static void checkWebIdle(BrowserPage *page) {
                 completionHandler:^(id rejected, NSError *err) {
                     if (err || ![rejected boolValue]) { finishSmoke(26); return; }
                     puts("Web idle checks passed including stale probe, editor and media protection, release, scroll and zoom");
-                    webTest = 0;
-                    startNavigation(shell);
+                    finishSmoke(0);
                 }];
         }];
     }

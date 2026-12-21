@@ -96,6 +96,16 @@ static void startNavigation(ShellView *shell) {
     navigate(shell, [fixtureBase stringByAppendingString:@"/a"]);
 }
 
+static BOOL startNavigationOnce(void) {
+    static BOOL started;
+    ShellView *shell = (ShellView *)windows.allValues.firstObject.contentView;
+    if (started || ![shell isKindOfClass:ShellView.class]) return NO;
+    started = YES;
+    webTest = 0;
+    dispatch_async(dispatch_get_main_queue(), ^{ startNavigation(shell); });
+    return YES;
+}
+
 static void killWebProcess(BrowserPage *page, WKWebView *web) {
     pid_t pid = 0;
     if ([web respondsToSelector:NSSelectorFromString(@"_webProcessIdentifier")])
