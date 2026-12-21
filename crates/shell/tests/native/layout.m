@@ -6,6 +6,14 @@
 static NSString *lastCommand;
 static void recordCommand(const char *line) { lastCommand=@(line); }
 
+// Capture fullscreen requests without changing the desktop.
+@interface RecordingWindow : NSWindow
+@property(nonatomic) NSUInteger fullscreenRequests;
+@end
+@implementation RecordingWindow
+-(void)toggleFullScreen:(id)sender { self.fullscreenRequests++; }
+@end
+
 // Render the full hierarchy together. Clipping each child separately masks
 // a page painting over its siblings during a full-window redraw.
 static void checkToolbar(void) {
@@ -228,21 +236,34 @@ int main(void) {
             @"ShellNewTabShortcuts":@[@{@"name":@"Sample",@"url":@"https://example.org"}]
         } forName:NSArgumentDomain];
         {
-            NSWindow *window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,1000,700) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+            RecordingWindow *window=[[RecordingWindow alloc] initWithContentRect:NSMakeRect(0,0,1000,700) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
             ShellView *shell=[[ShellView alloc] initWithFrame:window.contentView.bounds];
             window.contentView=shell;
             ShellSetCommandSink(recordCommand);
-            [shell apply:@[@"S",@"1",@"1",@"1|41|61||",@"2|42|62||"]];
+            NSArray *snapshot=@[@"S",@"1",@"1",@"1|41|61||",@"2|42|62||",@"3|43|63||"];
+            [shell apply:snapshot];
             NSEvent *(^keyEvent)(NSEventModifierFlags)=^NSEvent *(NSEventModifierFlags flags) {
                 return [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:flags timestamp:0 windowNumber:window.windowNumber context:nil characters:@"\t" charactersIgnoringModifiers:@"\t" isARepeat:NO keyCode:48];
             };
-            assert([shell key:keyEvent(NSEventModifierFlagControl)]);
-            assert([lastCommand isEqual:@"select\t1\t2"]);
-            assert([shell key:keyEvent(NSEventModifierFlagControl|NSEventModifierFlagShift)]);
-            assert([lastCommand isEqual:@"select\t1\t2"]);
-            [shell apply:@[@"S",@"1",@"2",@"1|41|61||",@"2|42|62||"]];
-            assert([shell key:keyEvent(NSEventModifierFlagControl)]);
-            assert([lastCommand isEqual:@"select\t1\t1"]);
+            NSArray *forward=@[@"2",@"3",@"1"], *backward=@[@"3",@"2",@"1"];
+            for (NSString *next in forward) {
+                assert([shell key:keyEvent(NSEventModifierFlagControl)]);
+                assert([lastCommand isEqual:[@"select\t1\t" stringByAppendingString:next]]);
+                NSMutableArray *state=[snapshot mutableCopy]; state[2]=next; [shell apply:state];
+            }
+            for (NSString *next in backward) {
+                assert([shell key:keyEvent(NSEventModifierFlagControl|NSEventModifierFlagShift)]);
+                assert([lastCommand isEqual:[@"select\t1\t" stringByAppendingString:next]]);
+                NSMutableArray *state=[snapshot mutableCopy]; state[2]=next; [shell apply:state];
+            }
+            NSEvent *fnF=[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                modifierFlags:NSEventModifierFlagFunction timestamp:0 windowNumber:window.windowNumber
+                context:nil characters:@"f" charactersIgnoringModifiers:@"f" isARepeat:NO keyCode:3];
+            assert([shell key:fnF] && window.fullscreenRequests==1);
+            NSEvent *commandF=[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:window.windowNumber
+                context:nil characters:@"f" charactersIgnoringModifiers:@"f" isARepeat:NO keyCode:3];
+            assert(![shell key:commandF] && window.fullscreenRequests==1);
             shell.recentPages=@[@{@"title":@"Example research",@"url":@"https://example.org/research"}];
             shell.bookmarkNodes=@[@{@"title":@"Research notes",@"url":@"https://example.org/notes"}];
             [window makeFirstResponder:shell.address];
@@ -254,7 +275,17 @@ int main(void) {
             assert([shell control:shell.address textView:(NSTextView *)shell.address.currentEditor doCommandBySelector:@selector(moveDown:)]);
             assert(shell.suggestionIndex==1);
             assert([shell control:shell.address textView:(NSTextView *)shell.address.currentEditor doCommandBySelector:@selector(insertNewline:)]);
-            assert([lastCommand hasPrefix:@"nav\t1\t2\t"]);
+            assert([lastCommand hasPrefix:@"nav\t1\t1\t"]);
+            assert([lastCommand hasSuffix:encode(@"https://example.org/research")]);
+            [window makeFirstResponder:shell.address];
+            shell.address.stringValue=@"research";
+            [shell updateSuggestions];
+            NSButton *bookmark=(NSButton *)shell.suggestionPanel.subviews[2];
+            NSPoint point=NSMakePoint(NSMidX(bookmark.frame),NSMidY(bookmark.frame));
+            assert([shell.suggestionPanel hitTest:[shell convertPoint:point fromView:shell.suggestionPanel]]==bookmark);
+            [bookmark performClick:nil];
+            assert([lastCommand hasSuffix:encode(@"https://example.org/notes")]);
+            assert(!shell.suggestionPanel);
             [window makeFirstResponder:shell.address];
             shell.address.stringValue=@"research";
             [shell updateSuggestions];

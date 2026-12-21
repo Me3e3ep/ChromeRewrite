@@ -13,3 +13,11 @@ The shell installs a window-scoped keyboard monitor when attached, including in 
 Back, forward and reload use `parse_page_control` and require the host to call the engine. Supply library bookmark trees via `bookmarkNodes`, using dictionaries with `title`, optional `url` and optional `children`. The initial tree is sample data. The host should refresh it after library changes.
 
 Drag insertion indices exclude the dragged tab in the same window. The native index test exercises both directions, edges and cross-window insertion. Fullscreen and real web editor keyboard handling still require interactive engine verification.
+
+Address suggestions use the current window's in-memory search submissions and
+the app's local recent visits and bookmarks. Search submissions are bounded to
+20 entries and disappear with the window. The app currently has no history
+clearing UI or command. The library exposes site and time-range deletion for
+visits, but the app does not call those methods. If a clear-history action is
+introduced, it must also clear the window's session searches and refresh
+suggestions in every window.
