@@ -898,7 +898,7 @@ static const NSTimeInterval ClearRanges[]={3600,86400,7*86400,28*86400,0};
     self.historyBox.state=NSControlStateValueOn;
     self.historyBox.frame=NSMakeRect(18,208,420,20);
     [root addSubview:self.historyBox];
-    NSTextField *historyNote=libraryLabel(@"Visits, the History menu and address suggestions in open windows.",NSMakeRect(40,190,400,16));
+    NSTextField *historyNote=libraryLabel(@"Visits and suggestions are cleared. Open tabs keep Back and Forward.",NSMakeRect(40,190,400,16));
     BOOL web=libraryClearer!=nil;
     self.cookiesBox=[NSButton checkboxWithTitle:@"Cookies and other site data" target:self action:@selector(changed:)];
     self.cookiesBox.frame=NSMakeRect(18,160,420,20);
@@ -912,7 +912,7 @@ static const NSTimeInterval ClearRanges[]={3600,86400,7*86400,28*86400,0};
         note.textColor=NSColor.secondaryLabelColor;
         [root addSubview:note];
     }
-    NSTextField *kept=libraryLabel(@"Bookmarks, ChatGPT draft backups and saved tab sessions are kept.",NSMakeRect(20,62,420,16));
+    NSTextField *kept=libraryLabel(@"Bookmarks, draft backups and explicitly saved sessions are kept.",NSMakeRect(20,62,420,16));
     kept.font=[NSFont systemFontOfSize:11];
     kept.textColor=NSColor.secondaryLabelColor;
     [root addSubview:kept];

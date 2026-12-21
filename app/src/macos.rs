@@ -50,6 +50,7 @@ unsafe extern "C" {
     fn user_notice(message: *const c_char);
     fn page_open(tab: u64, load: u64, url: *const c_char);
     fn page_navigate(tab: u64, from: u64, to: u64, url: *const c_char);
+    fn web_invalidate_history();
     fn web_stage_history(tab: u64, url: *const c_char, bytes: *const u8, length: usize);
     fn page_activity(load: u64) -> u32;
     fn web_probe(load: u64, simulate: bool, ready: WebReady);
@@ -346,8 +347,20 @@ impl Browser {
         } else {
             req
         };
+        let clears_history = matches!(
+            req["op"].as_str(),
+            Some("history-delete-range" | "history-delete-site" | "history-delete")
+        );
         match self.services.library(&req) {
             Ok(reply) => {
+                if clears_history {
+                    // Unloaded tabs retain their current address and reading position.
+                    // Opaque WebKit state can contain cleared URLs in either direction.
+                    for (_, state) in self.web.values_mut() {
+                        crate::services::forget_navigation_history(state);
+                    }
+                    unsafe { web_invalidate_history() };
+                }
                 if reply["changed"] == true {
                     self.menus();
                 }
