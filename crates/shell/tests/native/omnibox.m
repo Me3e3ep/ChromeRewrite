@@ -18,6 +18,20 @@ int main(void) {
     assert([s.address.stringValue isEqual:@"draft"]);
     [s apply:@[@"S",@"1",@"1",@"1|4e657720546162|68747470733a2f2f6578616d706c652e6f7267||"]];
     assert(![s.address.stringValue isEqual:@"draft"]);
+    [w makeFirstResponder:s.address];
+    s.address.stringValue=@"private draft";
+    ((NSText *)s.address.currentEditor).string=@"private draft";
+    [w makeFirstResponder:s];
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+    assert([s.address.stringValue isEqual:@"https://example.org"]);
+    NSEvent *cmdL=[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:w.windowNumber context:nil characters:@"l" charactersIgnoringModifiers:@"l" isARepeat:NO keyCode:37];
+    assert([s key:cmdL]);
+    assert([s.address.stringValue isEqual:@"private draft"]);
+    s.suggestions=@[@{@"url":@"https://example.org",@"label":@"Example"}];
+    [s control:s.address textView:(NSTextView *)[NSTextView new] doCommandBySelector:@selector(cancelOperation:)];
+    assert(!s.suggestions.count);
+    [s control:s.address textView:(NSTextView *)[NSTextView new] doCommandBySelector:@selector(cancelOperation:)];
+    assert([s.address.stringValue isEqual:@"https://example.org"]);
     if (getenv("SHELL_PREVIEW_DIR")) {
       [w makeFirstResponder:s.address]; [s layoutSubtreeIfNeeded];
       NSBitmapImageRep *b=[s bitmapImageRepForCachingDisplayInRect:s.bounds];

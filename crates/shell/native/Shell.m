@@ -1575,9 +1575,12 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     self.address.attributedStringValue=styled;
 }
 -(void)controlTextDidBeginEditing:(NSNotification *)n {
+    if (n.object!=self.address) return;
     self.stripFocus=NO;
     NSTextView *editor=(NSTextView *)self.address.currentEditor;
     if ([editor isKindOfClass:NSTextView.class]) {
+        NSString *draft=self.addressDrafts[self.selected][@"text"];
+        if (draft) { self.address.stringValue=draft; editor.string=draft; }
         [editor.textStorage setAttributes:@{NSFontAttributeName:self.address.font ?: [NSFont systemFontOfSize:15],
                                              NSForegroundColorAttributeName:NSColor.whiteColor}
                                    range:NSMakeRange(0,editor.textStorage.length)];
@@ -1585,11 +1588,25 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     [self setNeedsDisplay:YES];
 }
 -(void)controlTextDidEndEditing:(NSNotification *)n {
+    if (n.object!=self.address) return;
+    NSString *committed=@"";
+    for (NSArray *tab in self.tabs) if ([tab[0] isEqual:self.selected]) committed=tab[2];
+    if (![committed isEqual:@"about:blank"] && self.selected.length) {
+        if (!self.addressDrafts) self.addressDrafts=[NSMutableDictionary dictionary];
+        self.addressDrafts[self.selected]=@{@"text":self.address.stringValue,@"url":committed};
+    } else if (self.selected.length) {
+        self.addressDrafts[self.selected]=@{@"text":self.address.stringValue,@"url":committed};
+    }
     [self hideSuggestions];
     __weak ShellView *weakSelf=self;
     dispatch_async(dispatch_get_main_queue(), ^{
         ShellView *shell=weakSelf;
-        if (shell && !shell.address.currentEditor) [shell styleAddress];
+        if (shell && !shell.address.currentEditor) {
+            NSString *url=@"";
+            for (NSArray *tab in shell.tabs) if ([tab[0] isEqual:shell.selected]) url=tab[2];
+            shell.address.stringValue=[url isEqual:@"about:blank"] ? @"" : url;
+            [shell styleAddress];
+        }
     });
     [self setNeedsDisplay:YES];
 }
@@ -1641,7 +1658,13 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
         if ([c isEqual:@"t"]) { [self newTab:nil]; return YES; }
         if ([c isEqual:@"w"]) { if (self.selected.length) emit(@[@"close",self.wid,self.selected]); return YES; }
         if ([c isEqual:@"n"]) { emit(@[@"window"]); return YES; }
-        if ([c isEqual:@"l"]) { self.stripFocus=NO; [self.window makeFirstResponder:self.address]; [self.address selectText:nil]; return YES; }
+        if ([c isEqual:@"l"]) {
+            self.stripFocus=NO;
+            [self.window makeFirstResponder:self.address];
+            NSString *draft=self.addressDrafts[self.selected][@"text"];
+            if (draft) { self.address.stringValue=draft; ((NSText *)self.address.currentEditor).string=draft; }
+            [self.address selectText:nil]; return YES;
+        }
     }
     if (f==(NSEventModifierFlagCommand|NSEventModifierFlagShift)) {
         if ([c isEqual:@"a"]) { [self searchTabs:self.tabSearch]; return YES; }
