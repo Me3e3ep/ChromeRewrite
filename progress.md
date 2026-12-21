@@ -1,6 +1,6 @@
 # ChromeRewrite progress
 
-Updated 2026-12-21 · macOS prototype · Latest reviewed browser build [e5ed752](https://github.com/Me3e3ep/ChromeRewrite/commit/e5ed752c87e86f780c341c57642c029ffed7ad80)
+Updated 2026-12-21 · macOS prototype · Latest reviewed browser build [404dc09](https://github.com/Me3e3ep/ChromeRewrite/commit/404dc09d97ed003c0d023a9319923eec2be49990)
 
 Our goal is to use less memory than Chrome during study sessions while keeping familiar tab controls and protecting work in progress.
 
@@ -13,7 +13,8 @@ Our goal is to use less memory than Chrome during study sessions while keeping f
 | UI worker · CG06 | Tab hover cards merged in `2f3d851`. All 76 Rust tests, formatting, Clippy, hover, layout, group, drag and browser smoke checks passed. | Physical pointer timing and multi-monitor placement remain unverified. |
 | UI worker · Tab Search | Merged in `2faea57`. All 77 workspace tests, native search, hover, layout, group and drag checks, formatting, Clippy and browser smoke passed. | Physical keyboard behavior still needs a manual check. |
 | UI worker · CG08 | New-tab shortcuts merged in `e5ed752`. All 78 workspace tests, native shortcut, search, hover, layout, group and drag checks, formatting, Clippy and browser smoke passed. | Two-window refresh and stale actions were tested with synthetic preferences. |
-| UI worker · Address bar | [Address bar focus](https://github.com/Me3e3ep/ChromeRewrite/tree/codex/omnibox-focus) approved at `35c38ec`, pending merge. New tabs hide `about:blank`. Unfocused fields show the committed URL and unfinished edits stay in memory per tab. | Independent native checks passed for focus changes, switching tabs, Command-L and Escape. Physical keyboard testing remains open. |
+| UI worker · Address bar | Merged in `404dc09` after independent approval of `0125501`. All 79 workspace tests, formatting, Clippy and browser smoke passed. | Native focus loss, refocus, switching tabs, Command-L and Escape passed. Physical keyboard testing remains open. |
+| UI worker · Find in page | `codex/find-in-page` owns the native Find bar, keyboard handling, WebKit and PDFKit search hooks and tests. | Verify search, dismissal, navigation and tab isolation with synthetic documents. Send previews to independent review. |
 | Browser shortcuts and suggestions worker | Independently reviewed and merged in `ff5b500`. All 53 Rust tests, formatting, Clippy, native layout and offline smoke checks passed. | Verify physical Globe-F delivery on macOS. The synthetic Fn-F test passed. |
 | Claude study research | [CG01–CG05 report](https://github.com/Me3e3ep/ChromeRewrite/blob/e966a24/research/study-gaps.md) pushed on `claude/study-gaps` | Separate documentation review pending. |
 | Claude desktop research | [CG06–CG16 report](https://github.com/Me3e3ep/ChromeRewrite/blob/8f973d5/research/desktop-gaps.md) pushed on `claude/desktop-gaps` | Separate documentation review pending. |
@@ -36,6 +37,8 @@ All three desktop branches merged into main in `9e32749` after independent appro
 - **Combined checks** passed with 76 Rust tests, formatting, Clippy, native layout, downloads, library, groups and eight drag cases with window activation. Isolated loopback smoke checks covered transfers, navigation restoration and history clearing. Live sites and manual interactions remain unverified.
 
 ## What works on main
+
+- New tabs hide `about:blank`. Clicking away from the address bar shows the committed URL. Unsubmitted edits stay in memory per tab and return when editing resumes.
 
 - Custom new-tab shortcuts have Edit, Remove and Undo controls. Changes are reflected across open windows.
 
