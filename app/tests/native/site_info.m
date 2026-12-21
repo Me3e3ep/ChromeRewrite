@@ -9,10 +9,41 @@
 - (BOOL)isShown { return YES; }
 @end
 @interface FixtureWebView : WKWebView
+@property(nonatomic,copy) NSString *fixtureURL;
 @end
 @implementation FixtureWebView
-- (NSURL *)URL { return [NSURL URLWithString:@"https://example.test/guide"]; }
+- (NSURL *)URL { return [NSURL URLWithString:self.fixtureURL ?: @"https://example.test/guide"]; }
 @end
+@interface FixtureCard : SiteInfo
+@property(nonatomic) BOOL approve;
+@property(nonatomic) NSUInteger confirmations;
+@end
+@implementation FixtureCard
+- (BOOL)confirmRemoval:(NSArray<WKWebsiteDataRecord *> *)records {
+    self.confirmations++;
+    return self.approve;
+}
+@end
+static void waitFor(BOOL (^condition)(void)) {
+    NSDate *deadline=[NSDate dateWithTimeIntervalSinceNow:10];
+    while (!condition() && deadline.timeIntervalSinceNow>0)
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+    assert(condition());
+}
+static NSArray *records(WKWebsiteDataStore *store) {
+    __block NSArray *result=nil;
+    [store fetchDataRecordsOfTypes:WKWebsiteDataStore.allWebsiteDataTypes completionHandler:^(NSArray *r){ result=r; }];
+    waitFor(^BOOL{ return result!=nil; });
+    return result;
+}
+static void seed(WKWebsiteDataStore *store, NSString *domain) {
+    NSHTTPCookie *cookie=[NSHTTPCookie cookieWithProperties:@{NSHTTPCookieDomain:domain,
+        NSHTTPCookiePath:@"/",NSHTTPCookieName:@"fixture",NSHTTPCookieValue:@"test",
+        NSHTTPCookieSecure:@"TRUE"}];
+    __block BOOL done=NO;
+    [store.httpCookieStore setCookie:cookie completionHandler:^{ done=YES; }];
+    waitFor(^BOOL{ return done; });
+}
 static void capture(SiteInfo *card, NSString *directory, NSString *name) {
     if (!directory) return;
     NSView *view=card.view;
@@ -29,7 +60,7 @@ int main(void) {
         config.websiteDataStore=WKWebsiteDataStore.nonPersistentDataStore;
         WKWebView *web=[[FixtureWebView alloc] initWithFrame:NSMakeRect(0,0,320,444) configuration:config];
         FixturePopover *popup=[FixturePopover new];
-        SiteInfo *card=[SiteInfo new]; card.popup=popup; card.web=web; card.heading=@"example.test"; card.pageTitle=@"Fixture";
+        FixtureCard *card=[FixtureCard new]; card.popup=popup; card.web=web; card.heading=@"example.test"; card.pageTitle=@"Fixture";
         __block BOOL paused=NO;
         card.setPlayback=^(BOOL value){ paused=value; };
         [card settings:nil];
@@ -48,13 +79,38 @@ int main(void) {
         while (!fetched && deadline.timeIntervalSinceNow>0)
             [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
         assert(fetched);
+        WKWebsiteDataStore *store=config.websiteDataStore;
+        seed(store,@"example.test"); seed(store,@"unrelated.test");
+        NSArray *initial=records(store);
+        assert([[initial valueForKey:@"displayName"] containsObject:@"example.test"]);
+        assert([[initial valueForKey:@"displayName"] containsObject:@"unrelated.test"]);
         NSString *directory=NSProcessInfo.processInfo.environment[@"SITE_INFO_PREVIEW_DIR"];
         NSWindow *window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,320,444) styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
         window.contentView=card.view;
         [card connection:nil]; capture(card,directory,@"connection.png");
         [card data:nil];
         [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.5]];
+        waitFor(^BOOL{ return card.matchedRecords.count>0; });
+        assert(card.matchedRecords.count==1);
         capture(card,directory,@"site-data.png");
+        [card removeData:nil]; // Cancel
+        assert(card.confirmations==1);
+        assert([[records(store) valueForKey:@"displayName"] containsObject:@"example.test"]);
+        // A popup for the previous origin must never remove records after navigation.
+        ((FixtureWebView *)web).fixtureURL=@"https://unrelated.test/";
+        card.approve=YES;
+        [card removeData:nil]; assert(card.confirmations==1);
+        ((FixtureWebView *)web).fixtureURL=nil;
+        [card data:nil];
+        ((FixtureWebView *)web).fixtureURL=@"https://unrelated.test/";
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.5]];
+        assert(![card.matchedURL isEqual:web.URL.absoluteString]);
+        ((FixtureWebView *)web).fixtureURL=nil;
+        [card data:nil];
+        waitFor(^BOOL{ return [card.matchedURL isEqual:web.URL.absoluteString] && [card.matchedPanel isEqual:card.view.identifier] && card.matchedRecords.count==1; });
+        [card removeData:nil]; assert(card.confirmations==2);
+        waitFor(^BOOL{ return ![[records(store) valueForKey:@"displayName"] containsObject:@"example.test"]; });
+        assert([[records(store) valueForKey:@"displayName"] containsObject:@"unrelated.test"]);
         [card settings:nil]; capture(card,directory,@"site-settings.png");
         [card about:nil]; capture(card,directory,@"about-page.png");
         [web stopLoading];

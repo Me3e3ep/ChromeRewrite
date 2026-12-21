@@ -62,14 +62,27 @@
 - (void)detail:(NSString *)title {
     self.view.identifier=[NSUUID UUID].UUIDString;
     [self header:title];
-    [self button:@"‹ Back" frame:NSMakeRect(12,50,76,30) action:@selector(summary:)];
+    for (NSView *v in self.view.subviews)
+        if ([v isKindOfClass:NSTextField.class]) { v.frame=NSMakeRect(48,18,218,24); break; }
+    NSButton *back=[self button:@"‹" frame:NSMakeRect(12,12,30,34) action:@selector(summary:)];
+    back.accessibilityLabel=@"Back to site information"; back.font=[NSFont systemFontOfSize:24];
+    NSBox *line=[NSBox new]; line.boxType=NSBoxSeparator;
+    line.frame=NSMakeRect(20,52,280,1); [self.view addSubview:line];
 }
 - (NSScrollView *)body {
-    NSScrollView *scroll=[[NSScrollView alloc] initWithFrame:NSMakeRect(20,92,280,332)];
+    NSScrollView *scroll=[[NSScrollView alloc] initWithFrame:NSMakeRect(20,66,280,358)];
     scroll.drawsBackground=NO; scroll.hasVerticalScroller=YES; scroll.autohidesScrollers=YES;
     scroll.documentView=[[SiteCard alloc] initWithFrame:NSMakeRect(0,0,264,332)];
     scroll.documentView.wantsLayer=NO;
     [self.view addSubview:scroll];
+    NSView *doc=scroll.documentView;
+    NSImageView *icon=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:@"globe" accessibilityDescription:nil]];
+    icon.contentTintColor=[NSColor colorWithWhite:0.35 alpha:1]; icon.frame=NSMakeRect(0,4,18,18); [doc addSubview:icon];
+    NSTextField *host=[NSTextField labelWithString:self.web.URL.host ?: self.heading ?: @"Website"];
+    host.font=[NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+    host.lineBreakMode=NSLineBreakByTruncatingMiddle; host.toolTip=host.stringValue;
+    host.frame=NSMakeRect(26,2,232,22); [doc addSubview:host];
+    NSBox *line=[NSBox new]; line.boxType=NSBoxSeparator; line.frame=NSMakeRect(0,34,256,1); [doc addSubview:line];
     return scroll;
 }
 - (void)paragraph:(NSString *)text in:(NSScrollView *)scroll {
@@ -87,11 +100,31 @@
     [document addSubview:label];
     [document setFrameSize:NSMakeSize(width,MAX(332,y+height+12))];
 }
+- (void)labeled:(NSString *)title value:(NSString *)value icon:(NSString *)symbol in:(NSScrollView *)scroll {
+    NSView *doc=scroll.documentView; CGFloat y=0;
+    for (NSView *v in doc.subviews) y=MAX(y,NSMaxY(v.frame)+12);
+    CGFloat width=MAX(150,NSWidth(scroll.contentView.bounds)-36);
+    NSTextField *label=[NSTextField wrappingLabelWithString:@""];
+    NSMutableAttributedString *text=[[NSMutableAttributedString alloc] initWithString:title attributes:@{
+        NSFontAttributeName:[NSFont systemFontOfSize:14 weight:NSFontWeightMedium],
+        NSForegroundColorAttributeName:[NSColor colorWithWhite:0.13 alpha:1]}];
+    [text appendAttributedString:[[NSAttributedString alloc] initWithString:[@"\n" stringByAppendingString:value ?: @"Unavailable"] attributes:@{
+        NSFontAttributeName:[NSFont systemFontOfSize:13],NSForegroundColorAttributeName:[NSColor colorWithWhite:0.34 alpha:1]}]];
+    label.attributedStringValue=text; label.selectable=YES; label.preferredMaxLayoutWidth=width;
+    CGFloat height=MAX(38,[label.cell cellSizeForBounds:NSMakeRect(0,0,width,CGFLOAT_MAX)].height+8);
+    label.frame=NSMakeRect(28,y,width,height); [doc addSubview:label];
+    NSImageView *icon=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil]];
+    icon.contentTintColor=[NSColor colorWithWhite:0.35 alpha:1]; icon.frame=NSMakeRect(0,y,18,18); [doc addSubview:icon];
+    [doc setFrameSize:NSMakeSize(NSWidth(doc.bounds),MAX(332,y+height+12))];
+}
 - (void)bodyButton:(NSString *)title in:(NSScrollView *)scroll action:(SEL)action {
     NSView *doc=scroll.documentView; CGFloat y=0;
     for (NSView *v in doc.subviews) y=MAX(y,NSMaxY(v.frame)+12);
     NSButton *b=[NSButton buttonWithTitle:title target:self action:action];
-    b.bezelStyle=NSBezelStyleRounded; b.frame=NSMakeRect(0,y,240,32); [doc addSubview:b];
+    b.bordered=NO; b.wantsLayer=YES; b.layer.cornerRadius=16; b.layer.borderWidth=1;
+    b.layer.borderColor=[NSColor colorWithSRGBRed:0.20 green:0.65 blue:0.69 alpha:1].CGColor;
+    b.contentTintColor=[NSColor colorWithSRGBRed:0 green:0.36 blue:0.40 alpha:1];
+    b.frame=NSMakeRect(0,y,240,32); [doc addSubview:b];
     [doc setFrameSize:NSMakeSize(NSWidth(doc.bounds),MAX(332,y+44))];
 }
 - (BOOL)secure {
@@ -101,9 +134,9 @@
 - (void)connection:(id)sender {
     [self detail:@"Connection"];
     NSScrollView *body=[self body];
-    [self paragraph:self.web.URL.host ?: @"No website" in:body];
-    [self paragraph:self.secure ? @"WebKit reports an HTTPS connection with secure page content and a server trust object." :
-        @"WebKit has not confirmed secure HTTPS content for this page." in:body];
+    [self labeled:self.secure ? @"Secure HTTPS" : @"Security not confirmed"
+        value:self.secure ? @"WebKit reports secure page content and a server trust object." :
+        @"WebKit has not confirmed secure HTTPS content for this page." icon:self.secure ? @"lock" : @"lock.open" in:body];
 }
 - (BOOL)matchesURL:(NSString *)url panel:(NSString *)panel {
     return self.web && [self.web.URL.absoluteString isEqual:url] &&
@@ -149,22 +182,24 @@
         NSScrollView *result=[owner body];
         if (!matches.count) [owner paragraph:@"No stored website data found." in:result];
         for (WKWebsiteDataRecord *record in matches) {
-            [owner paragraph:record.displayName in:result];
-            [owner paragraph:[[owner categories:record.dataTypes] componentsJoinedByString:@" · "] in:result];
+            [owner labeled:record.displayName value:[[owner categories:record.dataTypes] componentsJoinedByString:@" · "] icon:@"internaldrive" in:result];
         }
         [owner bodyButton:@"Refresh" in:result action:@selector(data:)];
         if (matches.count) [owner bodyButton:@"Remove listed records…" in:result action:@selector(removeData:)];
     }];
 }
-- (void)removeData:(id)sender {
-    NSArray *records=self.matchedRecords;
-    NSString *url=self.matchedURL, *panel=self.matchedPanel;
-    if (!records.count || ![self matchesURL:url panel:panel]) return;
+- (BOOL)confirmRemoval:(NSArray<WKWebsiteDataRecord *> *)records {
     NSAlert *alert=[NSAlert new]; alert.messageText=@"Remove website data?";
     alert.informativeText=[NSString stringWithFormat:@"WebKit will remove all stored data types in these records: %@. A record may include related subdomains and may sign you out.",
         [[records valueForKey:@"displayName"] componentsJoinedByString:@", "]];
     [alert addButtonWithTitle:@"Remove"]; [alert addButtonWithTitle:@"Cancel"];
-    if ([alert runModal]!=NSAlertFirstButtonReturn || ![self matchesURL:url panel:panel]) return;
+    return [alert runModal]==NSAlertFirstButtonReturn;
+}
+- (void)removeData:(id)sender {
+    NSArray *records=self.matchedRecords;
+    NSString *url=self.matchedURL, *panel=self.matchedPanel;
+    if (!records.count || ![self matchesURL:url panel:panel]) return;
+    if (![self confirmRemoval:records] || ![self matchesURL:url panel:panel]) return;
     WKWebsiteDataStore *store=self.web.configuration.websiteDataStore;
     __weak SiteInfo *weakSelf=self;
     [store removeDataOfTypes:WKWebsiteDataStore.allWebsiteDataTypes forDataRecords:records completionHandler:^{
@@ -174,8 +209,9 @@
 - (void)about:(id)sender {
     [self detail:@"About this page"];
     NSScrollView *body=[self body];
-    [self paragraph:self.web.title ?: self.pageTitle in:body];
-    [self paragraph:self.web.URL.absoluteString ?: self.heading in:body];
+    NSString *title=self.web.title.length ? self.web.title : self.pageTitle.length ? self.pageTitle : @"Untitled page";
+    [self labeled:@"Page title" value:title icon:@"doc.text" in:body];
+    [self labeled:@"Address" value:self.web.URL.absoluteString ?: self.heading ?: @"Unavailable" icon:@"link" in:body];
     [self bodyButton:@"Copy address" in:body action:@selector(copyAddress:)];
 }
 - (void)copyAddress:(id)sender {
@@ -197,7 +233,17 @@
     NSScrollView *body=[self body];
     [self paragraph:self.paused ? @"Audio and video playback is suspended for this page." : @"Audio and video playback is automatic for this page." in:body];
     [self bodyButton:self.paused ? @"Allow playback" : @"Suspend playback" in:body action:@selector(togglePlayback:)];
-    [self paragraph:@"Notification permission is managed by WebKit and cannot be changed here." in:body];
+    [self paragraph:@"Notifications · Checking permission…" in:body];
+    NSTextField *status=(NSTextField *)body.documentView.subviews.lastObject;
+    NSString *panel=self.view.identifier;
+    __weak SiteInfo *weakSelf=self;
+    [self.web evaluateJavaScript:@"typeof Notification === 'undefined' ? null : Notification.permission"
+        inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id value, NSError *error) {
+        SiteInfo *owner=weakSelf;
+        if (![owner.view.identifier isEqual:panel]) return;
+        NSString *state=[value isKindOfClass:NSString.class] ? [value capitalizedString] : @"Unavailable";
+        status.stringValue=[NSString stringWithFormat:@"Notifications · %@\nManaged by WebKit.",state];
+    }];
     [self bodyButton:@"Reset playback" in:body action:@selector(reset:)];
 }
 - (void)togglePlayback:(id)sender {
@@ -229,7 +275,7 @@
     sound.state=self.paused ? NSControlStateValueOff : NSControlStateValueOn;
     sound.accessibilityLabel=@"Allow audio and video playback"; sound.toolTip=@"Controls audio and video playback on this page";
     sound.target=self; sound.action=@selector(sound:); [self.view addSubview:sound];
-    NSButton *reset=[self button:@"Reset permissions" frame:NSMakeRect(52,218,152,36) action:@selector(reset:)];
+    NSButton *reset=[self button:@"Reset playback" frame:NSMakeRect(52,218,152,36) action:@selector(reset:)];
     reset.wantsLayer=YES;
     reset.layer.cornerRadius=18; reset.layer.borderWidth=1;
     reset.layer.borderColor=[NSColor colorWithSRGBRed:0.33 green:0.8 blue:0.9 alpha:1].CGColor;
