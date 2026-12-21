@@ -646,6 +646,7 @@ static void bindNavigation(ShellView *shell, BrowserPage *page) {
     [observer refresh];
 }
 
+#import "FindPage.h"
 static void showSiteCard(ShellView *shell, BrowserPage *page) {
     if (!page || page.view.superview!=shell.content) return;
     if (page.sitePopup.shown) { [page.sitePopup close]; return; }
@@ -709,10 +710,13 @@ void present_window(const char *snapshot, uint64_t load) {
     }
     shell.showSiteInfo=^(ShellView *current) { showSiteCard(current,pages[@(load)]); };
     bindNavigation(shell,pages[@(load)]);
+    if (![shell.selected isEqual:parts[2]]) [shell closeFind];
     [shell apply:parts];
     [shell layoutSubtreeIfNeeded];
     BrowserPage *page = pages[@(load)];
     NSView *view = page.view;
+    // Retain the search binding only for the selected view.
+    if (shell.content.subviews.firstObject!=view) bindFind(shell,view);
     for (NSView *old in shell.content.subviews.copy)
         if (old != view) [old removeFromSuperview];
     if (view && view.superview != shell.content) {

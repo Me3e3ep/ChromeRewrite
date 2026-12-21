@@ -786,6 +786,9 @@ static CGFloat chipWidth(NSString *name) {
 @interface ShellView ()
 @property(nonatomic,strong) TabSearchController *tabSearchController;
 @property(nonatomic,strong) NSMutableDictionary *addressDrafts;
+@property(nonatomic,strong) NSView *findBar;
+@property(nonatomic,strong) NSTextField *findField, *findStatus;
+@property(nonatomic) NSUInteger findGeneration;
 @property(nonatomic,strong) StripViewport *viewport;
 @property(nonatomic,strong) NSView *suggestionPanel;
 @property(nonatomic,copy) NSArray *suggestions;
@@ -1132,8 +1135,11 @@ static CGFloat chipWidth(NSString *name) {
         if (f.count==7) [tabs addObject:@[f[0],decode(f[1]),decode(f[2]),decode(f[3]),decode(f[4]),f[5],f[6]]];
         else if (f.count==5) [tabs addObject:@[f[0],decode(f[1]),decode(f[2]),decode(f[3]),decode(f[4]),@"",@"0"]];
     }
-    if (![old isEqual:self.selected]) [self hideSuggestions];
+    if (![old isEqual:self.selected]) { [self closeFind]; [self hideSuggestions]; }
     self.tabs=tabs;
+    if ([old isEqual:self.selected]) {
+        for (NSArray *tab in tabs) if ([tab[0] isEqual:self.selected] && ![tab[2] isEqual:previousURL]) [self closeFind];
+    }
     NSMutableSet *live=[NSMutableSet set];
     for (NSArray *t in tabs) {
         [live addObject:t[0]];
@@ -1522,8 +1528,15 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     self.suggestionIndex=button.tag;
     [self acceptSuggestion];
 }
--(void)controlTextDidChange:(NSNotification *)n { [self updateSuggestions]; }
+-(void)controlTextDidChange:(NSNotification *)n {
+    if (n.object==self.findField) [self runFind:0];
+    else if (n.object==self.address) [self updateSuggestions];
+}
 -(BOOL)control:(NSControl *)control textView:(NSTextView *)view doCommandBySelector:(SEL)selector {
+    if (control==self.findField) {
+        if (selector==@selector(cancelOperation:)) { [self closeFind]; [self.window makeFirstResponder:self.content]; return YES; }
+        if (selector==@selector(insertNewline:)) { [self runFind:(NSApp.currentEvent.modifierFlags & NSEventModifierFlagShift) ? -1 : 1]; return YES; }
+    }
     if (control==self.address && selector==@selector(cancelOperation:)) {
         if (self.suggestions.count) { [self hideSuggestions]; return YES; }
         [self.addressDrafts removeObjectForKey:self.selected ?: @""];
@@ -1612,6 +1625,57 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     });
     [self setNeedsDisplay:YES];
 }
+-(void)closeFind {
+    if (!self.findBar) return;
+    self.findGeneration++;
+    if (self.findHandler) self.findHandler(@"",2,^(BOOL found){});
+    [self.findBar removeFromSuperview]; self.findBar=nil; self.findField=nil; self.findStatus=nil;
+}
+-(void)runFind:(NSInteger)direction {
+    NSString *query=self.findField.stringValue ?: @"";
+    NSUInteger generation=++self.findGeneration;
+    self.findStatus.stringValue=@"";
+    if (!query.length) { if (self.findHandler) self.findHandler(@"",2,^(BOOL f){}); return; }
+    __weak ShellView *weakSelf=self;
+    if (self.findHandler) self.findHandler(query,direction,^(BOOL found) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            ShellView *s=weakSelf;
+            if (s && s.findBar && s.findGeneration==generation) s.findStatus.stringValue=found ? @"" : @"No results";
+        });
+    });
+    else self.findStatus.stringValue=@"No results";
+}
+-(void)showFind {
+    if (!self.findBar) {
+        CGFloat width=MIN(342,MAX(180,NSWidth(self.bounds)-16));
+        NSView *bar=[[NSView alloc] initWithFrame:NSMakeRect(MAX(8,NSWidth(self.bounds)-width-8),NSHeight(self.bounds)-154,width,34)];
+        bar.wantsLayer=YES; bar.layer.backgroundColor=shade(45,45,45).CGColor;
+        bar.layer.cornerRadius=8; bar.autoresizingMask=NSViewMinXMargin|NSViewMinYMargin;
+        self.findBar=bar;
+        CGFloat fieldWidth=MAX(40,width-184);
+        NSTextField *field=[[NSTextField alloc] initWithFrame:NSMakeRect(8,5,fieldWidth,24)];
+        field.placeholderString=@"Find in page"; field.textColor=NSColor.whiteColor;
+        field.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        field.delegate=self; field.target=self; field.action=@selector(findNext:);
+        self.findField=field; [bar addSubview:field];
+        self.findStatus=[NSTextField labelWithString:@""];
+        self.findStatus.font=[NSFont systemFontOfSize:10]; self.findStatus.frame=NSMakeRect(fieldWidth+10,8,60,18);
+        self.findStatus.textColor=NSColor.whiteColor; [bar addSubview:self.findStatus];
+        for (NSInteger i=0;i<3;i++) {
+            NSButton *button=[NSButton buttonWithTitle:(@[@"↑",@"↓",@"×"])[i] target:self action:@selector(findButton:)];
+            button.tag=i; button.bordered=NO; button.contentTintColor=NSColor.whiteColor;
+            button.accessibilityLabel=(@[@"Previous match",@"Next match",@"Close find"])[i];
+            button.frame=NSMakeRect(width-108+36*i,3,34,28); [bar addSubview:button];
+        }
+        [self addSubview:bar positioned:NSWindowAbove relativeTo:nil];
+    }
+    [self.window makeFirstResponder:self.findField]; [self.findField selectText:nil];
+}
+-(void)findButton:(NSButton *)button {
+    if (button.tag==2) { [self closeFind]; [self.window makeFirstResponder:self.content]; }
+    else [self runFind:button.tag==0 ? -1 : 1];
+}
+-(void)findNext:(id)sender { [self runFind:1]; }
 -(BOOL)key:(NSEvent *)e {
     NSEventModifierFlags f=e.modifierFlags & (NSEventModifierFlagCommand|NSEventModifierFlagShift|NSEventModifierFlagOption|NSEventModifierFlagControl);
     NSString *c=e.charactersIgnoringModifiers.lowercaseString;
@@ -1657,6 +1721,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
         }
     }
     if (f==NSEventModifierFlagCommand) {
+        if ([c isEqual:@"f"]) { [self showFind]; return YES; }
         if ([c isEqual:@"t"]) { [self newTab:nil]; return YES; }
         if ([c isEqual:@"w"]) { if (self.selected.length) emit(@[@"close",self.wid,self.selected]); return YES; }
         if ([c isEqual:@"n"]) { emit(@[@"window"]); return YES; }

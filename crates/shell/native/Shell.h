@@ -15,6 +15,8 @@ void ShellSetDownloadsHandler(ShellDownloadsHandler handler);
 @property(nonatomic,copy) NSArray *bookmarkNodes;
 @property(nonatomic,copy) NSArray *recentPages;
 @property(nonatomic,strong) NSView *content;
+@property(nonatomic,copy) void (^findHandler)(NSString *, NSInteger, void (^)(BOOL));
+-(void)closeFind;
 @property(nonatomic,strong) NSTextField *address;
 @property(nonatomic,strong) NSButton *siteButton;
 @property(nonatomic,strong) id navigationObserver;
