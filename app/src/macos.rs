@@ -54,8 +54,9 @@ fn activity(key: &PageKey) -> Activity {
     Activity {
         playing: flags & 1 != 0,
         call: flags & 2 != 0,
-        transferring: flags & 4 != 0,
+        loading: flags & 4 != 0,
         streaming: flags & 8 != 0,
+        transferring: flags & 16 != 0,
         ..Default::default()
     }
 }

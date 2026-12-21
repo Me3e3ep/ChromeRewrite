@@ -1,5 +1,5 @@
 // clang -fobjc-arc -fblocks -framework AppKit crates/shell/tests/native/downloads.m -o /tmp/shell-downloads
-// Pass an output path to also write a preview PNG of the populated list.
+// Pass output paths to also write preview PNGs of the list and the active toolbar button.
 #define SHELL_EMBEDDED
 #import "../../native/Shell.m"
 #include <assert.h>
@@ -120,11 +120,23 @@ int main(int argc, char **argv) {
         ShellSetDownloadsHandler(NULL);
 
         if (argc>1) {
-            list.items=@[items[0],items[2],items[4]];
+            // A plain-text file keeps the preview free of locally installed app icons.
+            NSURL *text=[NSURL fileURLWithPath:[dir stringByAppendingPathComponent:@"reading-list.txt"]];
+            assert([[@"synthetic" dataUsingEncoding:NSUTF8StringEncoding] writeToURL:text atomically:YES]);
+            list.items=@[items[0],item(@"reading-list.txt",DownloadDone,18432,18432,text),items[4]];
             [list.view layoutSubtreeIfNeeded];
             NSBitmapImageRep *image=[list.view bitmapImageRepForCachingDisplayInRect:list.view.bounds];
             [list.view cacheDisplayInRect:list.view.bounds toBitmapImageRep:image];
             assert([[image representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:@(argv[1]) atomically:YES]);
+        }
+        if (argc>2) {
+            // The right end of the toolbar with a download in progress.
+            shell.downloadsActive=YES;
+            [shell displayIfNeeded];
+            NSRect crop=NSMakeRect(NSWidth(shell.bounds)-420,NSHeight(shell.bounds)-120,420,120);
+            NSBitmapImageRep *bar=[shell bitmapImageRepForCachingDisplayInRect:crop];
+            [shell cacheDisplayInRect:crop toBitmapImageRep:bar];
+            assert([[bar representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:@(argv[2]) atomically:YES]);
         }
         [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
         puts("Download list checks passed");
