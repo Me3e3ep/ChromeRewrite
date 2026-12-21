@@ -142,6 +142,37 @@ int main(void) {
             shell.address.stringValue=@"about:blank"; [shell styleAddress];
             assert([shell.address.stringValue isEqual:@"about:blank"]);
         }
+        // Google owns account selection in the shared browsing session. With
+        // no supported identity signal, signed-out, unknown and multiple-
+        // account sessions all use the same chooser and generic icon.
+        for (NSNumber *width in @[@440,@1470]) {
+            NewTabView *page=[[NewTabView alloc] initWithFrame:NSMakeRect(0,0,width.doubleValue,730)];
+            [page layout];
+            NSButton *gmail=(NSButton *)[page viewWithTag:3];
+            NSButton *images=(NSButton *)[page viewWithTag:4];
+            NSButton *apps=(NSButton *)[page viewWithTag:6];
+            NSButton *account=(NSButton *)[page viewWithTag:7];
+            assert(apps.image && account.image && !apps.hidden && !account.hidden);
+            assert(NSContainsRect(page.bounds,account.frame));
+            assert(NSMaxX(gmail.frame)<=NSMinX(images.frame));
+            assert(NSMaxX(images.frame)<=NSMinX(apps.frame));
+            assert(NSMaxX(apps.frame)<=NSMinX(account.frame));
+            assert(account.action==@selector(googleAccount:) && apps.action==@selector(googleApps:));
+            NSMenu *menu=[page googleServicesMenu];
+            assert(menu.numberOfItems>=8);
+            assert([menu.itemArray.firstObject.representedObject isEqual:@"https://accounts.google.com/AccountChooser"]);
+            for (NSMenuItem *item in menu.itemArray) {
+                NSURL *url=[NSURL URLWithString:item.representedObject];
+                assert([url.scheme isEqual:@"https"]);
+            }
+            if (getenv("SHELL_PREVIEW_DIR")) {
+                [page layoutSubtreeIfNeeded];
+                NSBitmapImageRep *bitmap=[page bitmapImageRepForCachingDisplayInRect:page.bounds];
+                [page cacheDisplayInRect:page.bounds toBitmapImageRep:bitmap];
+                NSString *path=[@(getenv("SHELL_PREVIEW_DIR")) stringByAppendingPathComponent:[NSString stringWithFormat:@"google-%@.png",width]];
+                [[bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:path atomically:YES];
+            }
+        }
         TabButton *tab=[[TabButton alloc] initWithFrame:NSMakeRect(0,0,30,34)];
         tab.hovered=YES;
         assert(NSIsEmptyRect(tab.closeRect));
