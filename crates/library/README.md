@@ -20,6 +20,10 @@ position, reusing IDs where free. `delete_bookmark` discards the snapshot.
 `bookmarks_for_url` finds existing bookmarks by normalized URL (lowercase
 scheme and host, no fragment, query kept) for the ⌘D edit flow.
 
+Native windows send JSON requests to `api::Session::handle`, which keeps one
+undo snapshot and one pending import per process. Replies to requests that
+change data carry `"changed": true`; the host then refreshes menus.
+
 History UI reads `history(query, limit)`, which returns `HistoryEntry` rows
 with database IDs and timestamps, and deletes rows with `delete_visit` or
 `delete_visits`.

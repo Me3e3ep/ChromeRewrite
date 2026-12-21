@@ -12,6 +12,8 @@ use std::{
 use tabs::Tabs;
 
 type DraftReply = extern "C" fn(*mut std::ffi::c_void, *const c_char);
+type LibraryReply = extern "C" fn(*mut std::ffi::c_void, *const c_char);
+type LibraryCall = extern "C" fn(*const c_char, *mut std::ffi::c_void, LibraryReply) -> bool;
 type DraftAction = extern "C" fn(
     *const c_char,
     *const c_char,
@@ -32,6 +34,7 @@ unsafe extern "C" {
         passive: *const c_char,
     ) -> i32;
     fn update_menus(json: *const c_char);
+    fn library_set_bridge(call: LibraryCall);
     fn user_notice(message: *const c_char);
     fn page_open(tab: u64, load: u64, url: *const c_char);
     fn page_activity(load: u64) -> u32;
@@ -288,6 +291,36 @@ impl Browser {
         }
         self.render();
     }
+    /// Serve the native library windows. `star-tab` bookmarks the selected
+    /// page of a window, like ⌘D, and returns the editor's data.
+    fn library(&mut self, req: serde_json::Value) -> serde_json::Value {
+        let req = if req["op"] == "star-tab" {
+            let tab = req["window"]
+                .as_u64()
+                .and_then(|id| self.tabs.window(contracts::WindowId(id)))
+                .and_then(|w| {
+                    w.tabs.iter().find(|t| {
+                        Some(t.id) == w.selected && t.state == contracts::PageState::Ready
+                    })
+                })
+                .map(|t| (t.url.clone(), t.title.clone()));
+            match tab {
+                Some((url, title)) => serde_json::json!({"op": "star", "url": url, "title": title}),
+                None => return serde_json::json!({"error": "Open a page first."}),
+            }
+        } else {
+            req
+        };
+        match self.services.library(&req) {
+            Ok(reply) => {
+                if reply["changed"] == true {
+                    self.menus();
+                }
+                reply
+            }
+            Err(error) => serde_json::json!({ "error": error }),
+        }
+    }
     fn menus(&self) {
         let data = CString::new(self.services.menu().to_string()).expect("escaped JSON");
         unsafe { update_menus(data.as_ptr()) };
@@ -406,6 +439,28 @@ extern "C" fn draft(
     }
 }
 
+// Native library windows call this synchronously from user actions. A call
+// that arrives while the browser is busy is refused instead of reentering.
+extern "C" fn library_call(
+    request: *const c_char,
+    context: *mut std::ffi::c_void,
+    reply: LibraryReply,
+) -> bool {
+    let Ok(req) = serde_json::from_str(&unsafe { CStr::from_ptr(request) }.to_string_lossy())
+    else {
+        return false;
+    };
+    let answer = APP.with(|app| match app.try_borrow_mut() {
+        Ok(mut app) => app.library(req),
+        Err(_) => serde_json::json!({"error": "The browser is busy. Try again."}),
+    });
+    let Ok(text) = CString::new(answer.to_string()) else {
+        return false;
+    };
+    reply(context, text.as_ptr());
+    true
+}
+
 extern "C" fn command(input: *const c_char) {
     let line = unsafe { CStr::from_ptr(input) }.to_string_lossy();
     APP.with_borrow_mut(|app| {
@@ -511,6 +566,7 @@ pub fn run() {
     let rules = APP.with_borrow_mut(|app| CString::new(app.services.rules()).unwrap());
     let youtube = CString::new(include_str!("../native/youtube.js")).unwrap();
     let passive = CString::new(include_str!("../native/passive.js")).unwrap();
+    unsafe { library_set_bridge(library_call) };
     let status = unsafe {
         browser_run(
             command,

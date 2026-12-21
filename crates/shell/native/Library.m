@@ -902,7 +902,7 @@ static const NSTimeInterval ClearRanges[]={3600,86400,7*86400,28*86400,0};
     BOOL web=libraryClearer!=nil;
     self.cookiesBox=[NSButton checkboxWithTitle:@"Cookies and other site data" target:self action:@selector(changed:)];
     self.cookiesBox.frame=NSMakeRect(18,160,420,20);
-    NSTextField *cookieNote=libraryLabel(web ? @"Signs you out of most sites." : @"Not available in this build.",NSMakeRect(40,142,400,16));
+    NSTextField *cookieNote=libraryLabel(web ? @"Signs you out of most sites, including Google and ChatGPT." : @"Not available in this build.",NSMakeRect(40,142,400,16));
     self.cacheBox=[NSButton checkboxWithTitle:@"Cached images and files" target:self action:@selector(changed:)];
     self.cacheBox.frame=NSMakeRect(18,112,420,20);
     NSTextField *cacheNote=libraryLabel(web ? @"Some sites may load more slowly next time." : @"Not available in this build.",NSMakeRect(40,94,400,16));
