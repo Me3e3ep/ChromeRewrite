@@ -8,6 +8,9 @@ Our goal is to use less memory than Chrome during study sessions while keeping f
 
 | Owner | Status | Next handoff |
 | --- | --- | --- |
+| Browser shortcuts and suggestions worker | `codex/shortcuts-suggestions` owns shell keyboard handling, omnibox suggestions, related app wiring and tests | Implement Control-Tab, Control-Shift-Tab, Globe-F and local address predictions. Send to independent review. |
+| Claude study research | `claude/study-gaps` owns `research/study-gaps.md` | Investigate CG01–CG05. Documentation only. |
+| Claude desktop research | `claude/desktop-gaps` owns `research/desktop-gaps.md` | Investigate CG06–CG16. Documentation only. |
 | Chrome feature gap research chat | [16 research assignments](research/chrome-feature-gaps.md) complete | Main chat can assign follow-ups by ID. The verification column describes proposed checks. |
 | Google apps and account menu chat | [Account research](research/google-account-profile.md) and navigation tests complete | Live chooser verification requires an authorized test environment. No separate browser sign-in is planned. |
 | ChromeRewrite independent reviews | Reviewed the account controls and both research documents | Review future worker branches on request and report findings to the main chat. |
