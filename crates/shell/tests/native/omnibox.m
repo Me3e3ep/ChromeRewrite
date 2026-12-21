@@ -22,7 +22,8 @@ int main(void) {
     s.address.stringValue=@"private draft";
     ((NSText *)s.address.currentEditor).string=@"private draft";
     [w makeFirstResponder:s];
-    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+    assert(!s.address.currentEditor);
+    [s restoreCommittedAddressIfUnfocused];
     assert([s.address.stringValue isEqual:@"https://example.org"]);
     NSEvent *cmdL=[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:w.windowNumber context:nil characters:@"l" charactersIgnoringModifiers:@"l" isARepeat:NO keyCode:37];
     assert([s key:cmdL]);

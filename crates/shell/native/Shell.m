@@ -1587,6 +1587,13 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     }
     [self setNeedsDisplay:YES];
 }
+-(void)restoreCommittedAddressIfUnfocused {
+    if (self.address.currentEditor) return;
+    NSString *url=@"";
+    for (NSArray *tab in self.tabs) if ([tab[0] isEqual:self.selected]) url=tab[2];
+    self.address.stringValue=[url isEqual:@"about:blank"] ? @"" : url;
+    [self styleAddress];
+}
 -(void)controlTextDidEndEditing:(NSNotification *)n {
     if (n.object!=self.address) return;
     NSString *committed=@"";
@@ -1601,12 +1608,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     __weak ShellView *weakSelf=self;
     dispatch_async(dispatch_get_main_queue(), ^{
         ShellView *shell=weakSelf;
-        if (shell && !shell.address.currentEditor) {
-            NSString *url=@"";
-            for (NSArray *tab in shell.tabs) if ([tab[0] isEqual:shell.selected]) url=tab[2];
-            shell.address.stringValue=[url isEqual:@"about:blank"] ? @"" : url;
-            [shell styleAddress];
-        }
+        [shell restoreCommittedAddressIfUnfocused];
     });
     [self setNeedsDisplay:YES];
 }

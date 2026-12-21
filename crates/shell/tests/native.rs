@@ -1,6 +1,11 @@
+// AppKit tests share the desktop key-window state even in separate processes.
+#[cfg(target_os = "macos")]
+static APPKIT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(target_os = "macos")]
 #[test]
 fn native_drag_indices() {
+    let _appkit_guard = APPKIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("shell-drag-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let exe = dir.join("drag");
@@ -18,6 +23,7 @@ fn native_drag_indices() {
 #[cfg(target_os = "macos")]
 #[test]
 fn native_library_windows() {
+    let _appkit_guard = APPKIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("shell-library-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let exe = dir.join("library");
@@ -43,6 +49,7 @@ fn native_library_windows() {
 #[cfg(target_os = "macos")]
 #[test]
 fn native_tab_search() {
+    let _appkit_guard = APPKIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("shell-tab-search-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let exe = dir.join("tab-search");
@@ -64,6 +71,7 @@ fn native_tab_search() {
 #[cfg(target_os = "macos")]
 #[test]
 fn native_new_tab_shortcuts() {
+    let _appkit_guard = APPKIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("shell-shortcuts-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let exe = dir.join("shortcuts");
@@ -85,6 +93,7 @@ fn native_new_tab_shortcuts() {
 #[cfg(target_os = "macos")]
 #[test]
 fn native_omnibox() {
+    let _appkit_guard = APPKIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("shell-omnibox-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let exe = dir.join("omnibox");
