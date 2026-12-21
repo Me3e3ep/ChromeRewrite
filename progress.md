@@ -1,6 +1,6 @@
 # ChromeRewrite progress
 
-Updated 2026-12-20 · macOS prototype · Latest reviewed browser build [ff5b500](https://github.com/Me3e3ep/ChromeRewrite/commit/ff5b500c25c28a736ba8427e641b35a2f7ba8197)
+Updated 2026-12-20 · macOS prototype · Latest reviewed browser build [9e32749](https://github.com/Me3e3ep/ChromeRewrite/commit/9e327499fc29fa5198c94d41428b9f6a5b23443c)
 
 Our goal is to use less memory than Chrome during study sessions while keeping familiar tab controls and protecting work in progress.
 
@@ -16,20 +16,22 @@ Our goal is to use less memory than Chrome during study sessions while keeping f
 | Claude library · CG09, CG10 | `claude/library-ui` · `a3d5b29` → `3cd2eb4` | Bookmark import and management, searchable history and data clearing. Check drag ordering, popover placement, shortcuts and clearing suggestions. Undo covers one deletion. |
 | Chrome feature gap research chat | [16 research assignments](research/chrome-feature-gaps.md) complete | Main chat can assign follow-ups by ID. The verification column describes proposed checks. |
 | Google apps and account menu chat | [Account research](research/google-account-profile.md) and navigation tests complete | Live chooser verification requires an authorized test environment. No separate browser sign-in is planned. |
-| ChromeRewrite independent reviews | Trial merge complete on local `codex/desktop-integration` at `f35941a`. All three implementation branches still await integration into main. | Resolve the findings below and request a fresh review. |
+| ChromeRewrite independent reviews | Reviewed the combined transfers, address history and library UI changes and regression fixes. | See the integration checks below. |
 | Main chat | Coordinates workers and integration | Track review findings, resolve blockers and handle approved merges and pushes to main. |
 
 Keep the generic avatar. The research found no supported way to reliably identify the active Google website account from WebKit. A separately authorized browser profile could show a different account. Keep personal data out of previews and logs.
 
 ## Desktop integration review
 
-All three implementation branches start at `46f9521`. The reviewer merged transfers, address history and library UI in that order on the trial branch, keeping both sets of imports in the shell and browser.
+All three desktop branches merged into main in `9e32749` after independent approval of `b530a49`. The two research reports remain separate.
 
-- **Hold library UI.** Clearing visits and local searches in `Library.m` leaves WebKit navigation history and encrypted checkpoints independent. Decide what the dialog promises. Test Back, Forward and restoration after clearing, including previously saved checkpoints. Make any retained history explicit.
-- **Fix before merging transfers and address history.** In `Browser.m`, call `TransferInterrupted(self, error)` before `ignoredFailure(error)` so WebKit error 102 clears the download conversion marker. Test a download followed by a failed navigation.
-- **Combined checks.** Rust workspace tests, native layout, downloads, groups and library tests passed. Isolated loopback smoke passed for transfers, navigation and session restoration. The standalone group-drag test failed in the sandbox and needs a window activation check. Live sites and manual interactions remain unverified.
+- **History clearing** removes saved WebKit navigation checkpoints for all time even with a partial visit range. WebKit bundles the entries together. Unloaded tabs cannot restore the cleared Back/Forward list. Open tabs keep live navigation and are protected from unloading with stale history. PDF positions, drafts and explicit session snapshots remain intact. This is logical deletion, with no guarantee of secure disk erasure.
+- **Transfer cleanup** consumes the WebKit download interruption marker before ignoring error 102. A regression check covers subsequent failed navigation.
+- **Combined checks** passed with 76 Rust tests, formatting, Clippy, native layout, downloads, library, groups and eight drag cases with window activation. Isolated loopback smoke checks covered transfers, navigation restoration and history clearing. Live sites and manual interactions remain unverified.
 
 ## What works on main
+
+- The browser can pick files for upload, list and cancel downloads, and protect tabs during transfers. Typed web addresses preserve Back and Forward history. The library supports bookmark import and management, searchable history and clearing browsing data.
 
 - Control-Tab and Control-Shift-Tab cycle forward and backward with wraparound. Globe-F requests fullscreen. [Address suggestions](previews/address-suggestions.png) use local history, bookmarks and recent session searches. Partial queries stay local.
 
@@ -46,7 +48,7 @@ The independent reviewer cleared the account research and tests (`9e4da55`) and 
 1. Prioritize [CG01–CG05](research/chrome-feature-gaps.md) for study sessions. These cover idle unloading, PDF recovery, ChatGPT drafts, YouTube playback and session recovery. Treat live Google sign-in, account switching and session persistence as separate integration checks.
 2. Repeat the [study benchmark](crates/benchmarks/web-idle-study.md) after integration. The last signed-out comparison used five PDFs, three ChatGPT tabs and one YouTube page. Memory was 20.1% lower at the settled median across three trials and 2.9% lower in the single ten-minute idle trial. Signed-in sessions and continuous playback remain unverified.
 3. Before expanding unloading, verify protection for unsaved edits, active responses, media, screen sharing and transfers. Keep tabs loaded when activity or recovery is uncertain.
-4. Bookmark import and deletion are assigned to the library worker. Keychain-backed autofill, automatic crash recovery and broader ad and tracker filtering remain unassigned.
+4. Check the new bookmark, history and transfer controls on macOS with disposable test data. Keychain-backed autofill, automatic crash recovery and broader ad and tracker filtering remain unassigned.
 
 ## Handoff for other chats
 
