@@ -1,6 +1,6 @@
 # ChromeRewrite progress
 
-Updated 2026-12-21 · macOS prototype · Latest reviewed browser build [2f3d851](https://github.com/Me3e3ep/ChromeRewrite/commit/2f3d85125793eb3cf8e8f7b8d3979445e87fbb2b)
+Updated 2026-12-21 · macOS prototype · Latest reviewed browser build [2faea57](https://github.com/Me3e3ep/ChromeRewrite/commit/2faea575f8d870600d603dd3f747543da6f7e3ce)
 
 Our goal is to use less memory than Chrome during study sessions while keeping familiar tab controls and protecting work in progress.
 
@@ -11,7 +11,8 @@ Our goal is to use less memory than Chrome during study sessions while keeping f
 | UI worker · CG12 | Site information panels merged in `6a28728` after independent review. Native fixtures and browser smoke passed. | Test the four detail panels on live sites. Notifications remain read-only. |
 | UI worker · CG07 | Navigation controls merged in `0275ae5`. All 76 Rust tests, formatting, Clippy, native layout, WebKit navigation and browser smoke passed. | Live hover and remote network timing remain unverified. |
 | UI worker · CG06 | Tab hover cards merged in `2f3d851`. All 76 Rust tests, formatting, Clippy, hover, layout, group, drag and browser smoke checks passed. | Physical pointer timing and multi-monitor placement remain unverified. |
-| UI worker · Tab Search | [Tab Search](https://github.com/Me3e3ep/ChromeRewrite/tree/codex/tab-search) approved at `f80e965`, pending merge. The chevron and Shift-Command-A open a searchable list of current-window tabs, including grouped tabs. | Native shortcut, focus, filtering, dismissal and reopening tests passed. Physical keyboard behavior still needs a manual check. |
+| UI worker · Tab Search | Merged in `2faea57`. All 77 workspace tests, native search, hover, layout, group and drag checks, formatting, Clippy and browser smoke passed. | Physical keyboard behavior still needs a manual check. |
+| UI worker · CG08 | `codex/new-tab-shortcuts` owns new-tab shortcut tiles, editing, removal and related native tests. | Preserve existing shortcuts, verify narrow layouts and submit sanitized previews for independent review. |
 | Browser shortcuts and suggestions worker | Independently reviewed and merged in `ff5b500`. All 53 Rust tests, formatting, Clippy, native layout and offline smoke checks passed. | Verify physical Globe-F delivery on macOS. The synthetic Fn-F test passed. |
 | Claude study research | [CG01–CG05 report](https://github.com/Me3e3ep/ChromeRewrite/blob/e966a24/research/study-gaps.md) pushed on `claude/study-gaps` | Separate documentation review pending. |
 | Claude desktop research | [CG06–CG16 report](https://github.com/Me3e3ep/ChromeRewrite/blob/8f973d5/research/desktop-gaps.md) pushed on `claude/desktop-gaps` | Separate documentation review pending. |
@@ -34,6 +35,8 @@ All three desktop branches merged into main in `9e32749` after independent appro
 - **Combined checks** passed with 76 Rust tests, formatting, Clippy, native layout, downloads, library, groups and eight drag cases with window activation. Isolated loopback smoke checks covered transfers, navigation restoration and history clearing. Live sites and manual interactions remain unverified.
 
 ## What works on main
+
+- Open Tab Search with Shift-Command-A or the tab strip chevron. Filter the current window’s tabs by title or site, including tabs in collapsed groups. Use the arrow keys and Return to select a result or Escape to dismiss.
 
 - Hover over a tab to see its title and site without loading the page. Local files show their filename, and the cards filter sensitive paths and URLs.
 
