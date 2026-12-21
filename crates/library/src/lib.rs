@@ -9,6 +9,15 @@ use std::{
 };
 use url::Url;
 
+pub mod api;
+mod html;
+mod manage;
+pub use html::parse_bookmarks_html;
+pub use manage::{
+    normalize_url, BookmarkMatch, DeletedBookmarks, HistoryEntry, ImportOptions, ImportReport,
+    ImportTarget,
+};
+
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub struct Library {
     db: Connection,
@@ -63,6 +72,8 @@ impl Library {
         CREATE TABLE IF NOT EXISTS bookmarks (
           id INTEGER PRIMARY KEY, parent INTEGER REFERENCES bookmarks(id) ON DELETE CASCADE,
           position INTEGER NOT NULL, title TEXT NOT NULL, url TEXT, source TEXT UNIQUE);
+        CREATE TABLE IF NOT EXISTS bookmark_tombstones (
+          source TEXT PRIMARY KEY, deleted_us INTEGER NOT NULL);
         ",
         )?;
         Ok(Self { db })
@@ -159,8 +170,9 @@ impl Library {
         tx.commit()?;
         Ok(())
     }
+    /// Delete a subtree. Use `remove_bookmark` to keep an undo snapshot.
     pub fn delete_bookmark(&mut self, id: i64) -> Result<usize> {
-        Ok(self.db.execute("DELETE FROM bookmarks WHERE id=?", [id])?)
+        Ok(self.remove_bookmark(id)?.map_or(0, |_| 1))
     }
     pub fn bookmarks(&self) -> Result<Vec<Bookmark>> {
         self.children(None)
@@ -193,38 +205,10 @@ impl Library {
         }
         Ok(out)
     }
-    /// Import a preview atomically. Source namespace must remain stable across retries.
+    /// Import a preview atomically at the top level, keeping duplicates and
+    /// skipping deleted imports. Source namespace must remain stable across retries.
     pub fn import(&mut self, source: &str, preview: &Preview) -> Result<()> {
-        let tx = self.db.transaction()?;
-        fn nodes(
-            db: &Connection,
-            source: &str,
-            parent: Option<i64>,
-            list: &[ImportNode],
-        ) -> Result<()> {
-            for n in list {
-                let key = serde_json::to_string(&(source, &n.source_id))?;
-                let pos: i64 = db.query_row(
-                    "SELECT coalesce(max(position)+1,0) FROM bookmarks WHERE parent IS ?",
-                    [parent],
-                    |r| r.get(0),
-                )?;
-                db.execute("INSERT OR IGNORE INTO bookmarks(parent,position,title,url,source) VALUES(?,?,?,?,?)", params![parent,pos,n.title,n.url,key])?;
-                let id: i64 =
-                    db.query_row("SELECT id FROM bookmarks WHERE source=?", [key], |r| {
-                        r.get(0)
-                    })?;
-                nodes(db, source, Some(id), &n.children)?;
-            }
-            Ok(())
-        }
-        nodes(&tx, source, None, &preview.bookmarks)?;
-        for v in &preview.visits {
-            let key = serde_json::to_string(&("import", source, &v.source_id))?;
-            tx.execute("INSERT OR IGNORE INTO visits(event,tab,load,url,title,host,time_us) VALUES(?,'0','0',?,?,?,?)",
-                params![key,v.url,v.title,host(&v.url),v.time_us])?;
-        }
-        tx.commit()?;
+        self.import_with(source, preview, &ImportOptions::default())?;
         Ok(())
     }
 }
@@ -269,9 +253,37 @@ impl History for Library {
     }
 }
 
+const MAX_BOOKMARK_FILE: u64 = 64 << 20;
+
+/// Read a Chrome Bookmarks JSON file or Netscape bookmark HTML export without
+/// modifying it. The format is detected from the content.
+pub fn preview_bookmark_file(path: impl AsRef<Path>) -> Result<Preview> {
+    let path = path.as_ref();
+    if std::fs::metadata(path)?.len() > MAX_BOOKMARK_FILE {
+        return Err("Bookmark file is too large".into());
+    }
+    let bytes = std::fs::read(path)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let body = text.trim_start_matches('\u{feff}').trim_start();
+    if body.starts_with('{') {
+        return parse_bookmarks_json(&serde_json::from_str(body)?);
+    }
+    let head = body
+        .get(..body.len().min(4096))
+        .unwrap_or(body)
+        .to_ascii_lowercase();
+    if head.contains("netscape-bookmark-file") || head.contains("<dl") {
+        return Ok(parse_bookmarks_html(body));
+    }
+    Err("Unrecognized bookmark file".into())
+}
+
 /// Read a Chrome Bookmarks JSON file without modifying it.
 pub fn preview_bookmarks(path: impl AsRef<Path>) -> Result<Preview> {
-    let data: Value = serde_json::from_reader(std::fs::File::open(path)?)?;
+    parse_bookmarks_json(&serde_json::from_reader(std::fs::File::open(path)?)?)
+}
+
+fn parse_bookmarks_json(data: &Value) -> Result<Preview> {
     let mut preview = Preview::default();
     fn parse(
         node: &Value,

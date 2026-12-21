@@ -13,7 +13,20 @@ and URL. Search with `History::search(&library, query, limit)`. Receipt time is
 Unix microseconds. `delete_range(start,end)` uses a half-open interval.
 `delete_site` accepts a hostname and includes its subdomains. Bookmark UI can
 read `bookmarks()`, append with `add_bookmark`, reorder siblings with
-`reorder`, and remove a subtree with `delete_bookmark`.
+`reorder`, move across folders with `move_bookmark(id, parent, index)` and
+edit with `update_bookmark`. `remove_bookmark` deletes a subtree and returns
+a `DeletedBookmarks` snapshot; `restore_bookmarks` puts it back at the same
+position, reusing IDs where free. `delete_bookmark` discards the snapshot.
+`bookmarks_for_url` finds existing bookmarks by normalized URL (lowercase
+scheme and host, no fragment, query kept) for the ⌘D edit flow.
+
+Native windows send JSON requests to `api::Session::handle`, which keeps one
+undo snapshot and one pending import per process. Replies to requests that
+change data carry `"changed": true`; the host then refreshes menus.
+
+History UI reads `history(query, limit)`, which returns `HistoryEntry` rows
+with database IDs and timestamps, and deletes rows with `delete_visit` or
+`delete_visits`.
 
 For precise durable replay, the host should persist a unique navigation ID
 and commit timestamp with each visit envelope before delivery. Call
@@ -28,13 +41,22 @@ Restores should emit no visit unless navigation actually commits.
 
 ## Migration
 
-The shell supplies explicitly selected files to `preview_bookmarks` and
-`preview_history`. Show the returned trees, visits and warnings before calling
-`import`. Combine the two preview fields as appropriate and use the same
+The shell supplies explicitly selected files to `preview_bookmark_file`
+(Chrome JSON or Netscape HTML from Chrome, Safari, Firefox and Edge, detected
+by content), `preview_bookmarks` and `preview_history`. Show the returned
+trees, visits and warnings with the counts from `plan_import` before calling
+`import_with`. `ImportOptions` choose the destination (top level, a new folder
+created only if something is added, or an existing folder), whether to skip
+URLs that are already bookmarked or repeat in the file, and whether to restore
+items deleted after an earlier import. Combine the two preview fields as appropriate and use the same
 stable source namespace for retries. Imports are atomic and retain existing
 records. Imported bookmark IDs and visit IDs are scoped to that namespace.
 Repeated imports skip existing IDs and do not overwrite local edits. Deleting
-an imported item allows a later import to recreate it.
+an imported item records a tombstone for its source key, so a later import
+skips it unless `restore_deleted` is set. `import` keeps its original meaning:
+top level, duplicates kept, tombstones respected. HTML exports carry no IDs, so
+their source IDs derive from folder titles and URLs. Renaming a folder in the
+source browser makes its contents look new.
 
 History requires a checkpointed offline SQLite snapshot with Chrome's urls and
 visits tables. A nonempty WAL is rejected. The caller must ensure the source

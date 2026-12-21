@@ -38,6 +38,7 @@ pub struct Services {
     metrics: Recorder,
     filter_bytes: u64,
     live: Option<RecoveryStore<SessionKey>>,
+    library_ui: library::api::Session,
 }
 
 fn folder(b: &Bookmark) -> Value {
@@ -134,6 +135,7 @@ impl Services {
             metrics: Recorder::default(),
             filter_bytes: 0,
             live: None,
+            library_ui: Default::default(),
         }
     }
     pub fn rules(&mut self) -> String {
@@ -184,14 +186,33 @@ impl Services {
             eprintln!("Could not store visit");
         }
     }
+    /// Bookmark a page unless its normalized URL is already bookmarked.
     pub fn bookmark(&mut self, url: &str, title: &str) -> Result<(), &'static str> {
         let url = safe_url(url).ok_or("Open a website or PDF first.")?;
-        self.db
-            .as_mut()
-            .ok_or("Library unavailable.")?
-            .add_bookmark(None, title, Some(url.as_str()))
-            .map_err(|_| "Bookmark could not be saved.")?;
+        let db = self.db.as_mut().ok_or("Library unavailable.")?;
+        if db
+            .bookmarks_for_url(url.as_str())
+            .map_err(|_| "Bookmark could not be saved.")?
+            .is_empty()
+        {
+            db.add_bookmark(None, title, Some(url.as_str()))
+                .map_err(|_| "Bookmark could not be saved.")?;
+        }
         Ok(())
+    }
+    /// Handle a request from the native library windows. Pages are starred
+    /// only with addresses that pass the same check as ⌘D.
+    pub fn library(&mut self, req: &Value) -> Result<Value, String> {
+        let mut req = req.clone();
+        if req["op"] == "star" {
+            let url = req["url"]
+                .as_str()
+                .and_then(safe_url)
+                .ok_or("Open a website or PDF first.")?;
+            req["url"] = Value::String(url.into());
+        }
+        let db = self.db.as_mut().ok_or("Library unavailable.")?;
+        self.library_ui.handle(db, &req)
     }
     pub fn menu(&self) -> Value {
         let Some(db) = &self.db else {
@@ -625,6 +646,31 @@ mod tests {
         state.interaction = None;
         std::fs::write(s.dir.as_ref().unwrap().join("live.enc"), b"corrupt").unwrap();
         assert!(!s.save_web(&key, rev, &state));
+    }
+    #[test]
+    fn library_requests_validate_pages_and_never_duplicate() {
+        let mut s = Services::new(true);
+        assert!(s
+            .library(&json!({"op":"star","url":"javascript:alert(1)","title":"x"}))
+            .is_err());
+        assert!(s
+            .library(&json!({"op":"star","url":"https://user@example.org/","title":"x"}))
+            .is_err());
+        let star = s
+            .library(&json!({"op":"star","url":"https://example.org/a#frag","title":"A"}))
+            .unwrap();
+        assert_eq!(star["created"], true);
+        s.bookmark("https://EXAMPLE.org/a", "A again").unwrap();
+        assert_eq!(s.menu()["bookmarks"].as_array().unwrap().len(), 1);
+        let id = star["bookmark"]["id"].clone();
+        assert_eq!(
+            s.library(&json!({"op":"remove","id":id})).unwrap()["changed"],
+            true
+        );
+        assert!(s.menu()["bookmarks"].as_array().unwrap().is_empty());
+        s.library(&json!({"op":"undo"})).unwrap();
+        assert_eq!(s.menu()["bookmarks"][0]["title"], "A");
+        assert!(s.library(&json!({"op":"unknown"})).is_err());
     }
     #[test]
     fn private_library_and_encrypted_window_round_trip() {

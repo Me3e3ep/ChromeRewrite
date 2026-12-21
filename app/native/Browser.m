@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 #import "SiteInfo.h"
 #import "ErrorPage.h"
+#import "Library.h"
 
 // Mirror recovery::ReadingPosition.
 typedef struct {
@@ -705,6 +706,38 @@ void update_menus(const char *json) {
     recentPages = menus[@"recent"] ?: @[];
     for (NSWindow *w in windows.allValues)
         { ((ShellView *)w.contentView).bookmarkNodes = bookmarkTree; ((ShellView *)w.contentView).recentPages = recentPages; }
+    LibraryRefresh();
+}
+
+// Clear Browsing Data → cookies and site data or caches modified since a date.
+// Isolated so the engine owner can take it over. Calls done after WebKit finishes.
+static void ClearSiteData(WKWebsiteDataStore *store, NSSet<NSString *> *types, NSDate *since, void (^done)(void)) {
+    if (!types.count) { done(); return; }
+    [store removeDataOfTypes:types modifiedSince:since completionHandler:^{
+        dispatch_async(dispatch_get_main_queue(), done);
+    }];
+}
+static NSSet<NSString *> *siteDataTypes(BOOL cookies, BOOL cache) {
+    NSMutableSet *types = [NSMutableSet set];
+    if (cookies) [types addObjectsFromArray:@[WKWebsiteDataTypeCookies, WKWebsiteDataTypeLocalStorage,
+        WKWebsiteDataTypeSessionStorage, WKWebsiteDataTypeIndexedDBDatabases, WKWebsiteDataTypeWebSQLDatabases,
+        WKWebsiteDataTypeServiceWorkerRegistrations]];
+    if (cache) [types addObjectsFromArray:@[WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache,
+        WKWebsiteDataTypeOfflineWebApplicationCache, WKWebsiteDataTypeFetchCache]];
+    return types;
+}
+
+// Open a library entry in a new tab of the frontmost browser window.
+static void openFromLibrary(NSString *url) {
+    ShellView *shell = nil;
+    for (NSWindow *w in NSApp.orderedWindows)
+        if ([w.contentView isKindOfClass:ShellView.class]) { shell = (ShellView *)w.contentView; break; }
+    if (shell) {
+        [shell.window makeKeyAndOrderFront:nil];
+        command([@"new\t" stringByAppendingString:shell.wid]);
+    } else command(@"window");
+    shell = (ShellView *)NSApp.keyWindow.contentView;
+    if ([shell isKindOfClass:ShellView.class]) navigate(shell, url);
 }
 
 // Prompt access requires explicit opt-in for this document. The local account label is
@@ -845,6 +878,35 @@ static void reviewPrompt(NSString *account, NSString *chat) {
 
 static void finishSmoke(int code);
 static void checkPDF(ShellView *, NSView *);
+
+// Drive the library bridge with the real Rust library in the isolated profile,
+// then clear a synthetic cookie from a throwaway non-persistent store.
+static void checkLibrary(ShellView *shell, void (^next)(void)) {
+    NSDictionary *star = LibraryRequest(@{@"op":@"star-tab",@"window":@(shell.wid.longLongValue)});
+    NSNumber *bookmark = star[@"bookmark"][@"id"];
+    if (![star[@"created"] boolValue] || !bookmark || bookmarkTree.count != 1) { finishSmoke(30); return; }
+    if (![LibraryRequest(@{@"op":@"star-tab",@"window":@(shell.wid.longLongValue)})[@"bookmark"][@"id"] isEqual:bookmark] ||
+        ![LibraryRequest(@{@"op":@"remove",@"id":bookmark})[@"changed"] boolValue] || bookmarkTree.count) { finishSmoke(31); return; }
+    if (![LibraryRequest(@{@"op":@"undo"})[@"changed"] boolValue] || bookmarkTree.count != 1) { finishSmoke(32); return; }
+    NSArray *entries = LibraryRequest(@{@"op":@"history",@"query":@""})[@"entries"];
+    if (![entries isKindOfClass:NSArray.class] || !entries.count ||
+        [LibraryRequest(@{@"op":@"history-delete",@"ids":@[@(-1)]})[@"deleted"] integerValue] != 0) { finishSmoke(33); return; }
+    WKWebsiteDataStore *store = WKWebsiteDataStore.nonPersistentDataStore;
+    NSHTTPCookie *cookie = [NSHTTPCookie cookieWithProperties:@{NSHTTPCookieDomain:@"library.invalid",
+        NSHTTPCookiePath:@"/", NSHTTPCookieName:@"synthetic", NSHTTPCookieValue:@"1"}];
+    if (!cookie) { finishSmoke(34); return; }
+    [store.httpCookieStore setCookie:cookie completionHandler:^{
+        [store.httpCookieStore getAllCookies:^(NSArray<NSHTTPCookie *> *before) {
+            if (before.count != 1) { finishSmoke(34); return; }
+            ClearSiteData(store, siteDataTypes(YES, NO), NSDate.distantPast, ^{
+                [store.httpCookieStore getAllCookies:^(NSArray<NSHTTPCookie *> *after) {
+                    if (after.count) { finishSmoke(35); return; }
+                    next();
+                }];
+            });
+        }];
+    }];
+}
 static void checkProtectedField(BrowserPage *page, NSString *chat, ShellView *shell,
                                 NSView *original, NSString *updated) {
     [(WKWebView *)original evaluateJavaScript:
@@ -858,7 +920,7 @@ static void checkProtectedField(BrowserPage *page, NSString *chat, ShellView *sh
                     finishSmoke(13); return;
                 }
                 sampleActivity(page, nil);
-                checkPDF(shell, original);
+                checkLibrary(shell, ^{ checkPDF(shell, original); });
             });
         }];
 }
@@ -1052,7 +1114,7 @@ static void checkPDF(ShellView *shell, NSView *original) {
             if (windows.count != 2 || pages.count != 2 || original.superview != shell.content) {
                 finishSmoke(9); return;
             }
-            puts("WebKit rules, thumbnail deferral, automatic prompt backup, activity detection, history, bookmark, idle PDF unloading and restoration, tab return and session restore passed");
+            puts("WebKit rules, thumbnail deferral, automatic prompt backup, activity detection, history, bookmark, library bridge, site-data clearing, idle PDF unloading and restoration, tab return and session restore passed");
         }
         if (!opened || !resumed) { finishSmoke(4); return; }
         webTest = 1;
@@ -1093,7 +1155,7 @@ static void checkPDF(ShellView *shell, NSView *original) {
     [edit.submenu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
     [edit.submenu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
     [edit.submenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
-    [file.submenu addItemWithTitle:@"Bookmark This Tab" action:@selector(bookmark:) keyEquivalent:@"d"].target = self;
+    [file.submenu addItemWithTitle:@"Import Bookmarks…" action:@selector(importBookmarks:) keyEquivalent:@""].target = self;
     [file.submenu addItem:[NSMenuItem separatorItem]];
     NSArray *actions = @[@"Save ChatGPT Draft…", @"Review ChatGPT Draft…", @"Delete ChatGPT Draft…",
                          @"Start Automatic ChatGPT Backup…", @"Stop Automatic ChatGPT Backup"];
@@ -1110,6 +1172,24 @@ static void checkPDF(ShellView *shell, NSView *original) {
     historyMenu = [[NSMenu alloc] initWithTitle:@"History"];
     history.submenu = historyMenu;
     historyMenu.delegate = self;
+    [historyMenu addItemWithTitle:@"Show All History" action:@selector(showHistory:) keyEquivalent:@"y"].target = self;
+    NSMenuItem *clear = [historyMenu addItemWithTitle:@"Clear Browsing Data…" action:@selector(clearBrowsingData:)
+        keyEquivalent:[NSString stringWithFormat:@"%C", (unichar)NSBackspaceCharacter]];
+    clear.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+    clear.target = self;
+    [historyMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *bookmarks = [menu addItemWithTitle:@"Bookmarks" action:nil keyEquivalent:@""];
+    bookmarks.submenu = [[NSMenu alloc] initWithTitle:@"Bookmarks"];
+    [bookmarks.submenu addItemWithTitle:@"Bookmark This Tab…" action:@selector(bookmark:) keyEquivalent:@"d"].target = self;
+    NSMenuItem *manager = [bookmarks.submenu addItemWithTitle:@"Bookmark Manager" action:@selector(bookmarkManager:) keyEquivalent:@"b"];
+    manager.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
+    manager.target = self;
+    LibrarySetOpener(^(NSString *url) { openFromLibrary(url); });
+    LibrarySetWebsiteDataClearer(^(BOOL cookies, BOOL cache, NSDate *since, void (^done)(void)) {
+        // Tests never touch the persistent store.
+        ClearSiteData(smoke ? WKWebsiteDataStore.nonPersistentDataStore : WKWebsiteDataStore.defaultDataStore,
+                      siteDataTypes(cookies, cache), since, done);
+    });
     NSApp.mainMenu = menu;
     command(@"menus");
     command(@"window");
@@ -1140,9 +1220,12 @@ static void checkPDF(ShellView *shell, NSView *original) {
 }
 - (void)bookmark:(id)sender {
     ShellView *shell = (ShellView *)NSApp.keyWindow.contentView;
-    if ([shell isKindOfClass:ShellView.class])
-        command([@"bookmark\t" stringByAppendingString:shell.wid]);
+    if ([shell isKindOfClass:ShellView.class]) LibraryShowEditor(shell);
 }
+- (void)bookmarkManager:(id)sender { LibraryShowManager(); }
+- (void)importBookmarks:(id)sender { LibraryImport(); }
+- (void)showHistory:(id)sender { LibraryShowHistory(); }
+- (void)clearBrowsingData:(id)sender { LibraryShowClearData(); }
 - (void)prompt:(NSMenuItem *)item {
     BrowserPage *page = nil;
     for (BrowserPage *candidate in pages.allValues)
@@ -1206,7 +1289,8 @@ static void checkPDF(ShellView *shell, NSView *original) {
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     if (menu != historyMenu) return;
     command(@"menus");
-    [menu removeAllItems];
+    // Keep Show All History, Clear Browsing Data and the separator.
+    while (menu.numberOfItems > 3) [menu removeItemAtIndex:3];
     if (!recentPages.count) [menu addItemWithTitle:@"No Recent Visits" action:nil keyEquivalent:@""];
     for (NSDictionary *entry in recentPages) {
         NSString *title = [entry[@"title"] length] ? entry[@"title"] : entry[@"url"];
