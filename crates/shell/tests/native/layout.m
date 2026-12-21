@@ -129,6 +129,7 @@ static void checkGoogleActions(void) {
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
+        [NSUserDefaults.standardUserDefaults setVolatileDomain:@{@"ShellNewTabShortcuts":@[]} forName:NSArgumentDomain];
         assert(siteIcon([NSURL URLWithString:@"https://github.com"]) != nil);
         assert(siteIcon([NSURL URLWithString:@"https://www.google.com/"]) != nil);
         assert(siteIcon([NSURL URLWithString:@"https:/missing-host"]) == nil);
@@ -341,10 +342,9 @@ int main(void) {
             for (NSView *v in page.subviews) {
                 if (!v.hidden) assert(NSContainsRect(page.bounds,v.frame));
             }
-            NSView *add=[page viewWithTag:2], *shortcut=[page viewWithTag:10];
-            assert(add && shortcut && add.hidden == (height.doubleValue<480));
-            assert(shortcut.hidden == add.hidden);
-            assert(!NSIsEmptyRect(shortcut.frame) && !NSIntersectsRect(add.frame,shortcut.frame));
+            NSArray *tiles=page.shortcutDocument.subviews;
+            assert(tiles.count>=2 && page.shortcutScroll.hidden == (page.logoTop<379));
+            assert(!NSIsEmptyRect([tiles[0] frame]) && !NSIntersectsRect([tiles[0] frame],[tiles[1] frame]));
         }
     }
     return 0;
