@@ -21,4 +21,6 @@ NSView *ShellCreateNewTabView(void);
 @property(nonatomic,strong) id keyMonitor;
 -(void)apply:(NSArray *)parts;
 -(BOOL)key:(NSEvent *)e;
+// Drop this window's typed-search suggestions after history is cleared.
+-(void)forgetSearches;
 @end
