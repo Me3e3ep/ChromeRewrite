@@ -8,6 +8,7 @@
 static int navTest;
 static uint64_t navTab, navLoad;
 static WKWebView *navWeb;
+static NSString *unloadedSelection;
 static NSString *fixtureBase, *deadBase;
 static uint16_t deadPort;
 
@@ -116,7 +117,7 @@ static void killWebProcess(BrowserPage *page, WKWebView *web) {
 }
 
 static void checkNavigation(BrowserPage *page) {
-    if (page.tab != navTab && navTest != 1) return;
+    if (page.tab != navTab && navTest != 1 && navTest != 14 && navTest != 18) return;
     WKWebView *web = (WKWebView *)page.view;
     ShellView *shell = (ShellView *)web.window.contentView;
     if (![shell isKindOfClass:ShellView.class]) return;
@@ -208,26 +209,63 @@ static void checkNavigation(BrowserPage *page) {
         if (@available(macOS 12.0, *))
             printf("Session history checkpoint: %lu bytes for %lu entries\n",
                    (unsigned long)[web.interactionState length], (unsigned long)web.backForwardList.backList.count + 1);
-        NSString *select = control(@"select");
-        navLoad = page.load; navTest = 14;
+        if (!getenv("CHROME_HISTORY_CLEAR_SMOKE")) {
+            NSString *select = control(@"select");
+            navLoad = page.load; navTest = 20;
+            command([@"new\t" stringByAppendingString:shell.wid]);
+            command(@"simulate-idle");
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                REQUIRE(!pages[@(navLoad)], 48);
+                command(select);
+            });
+            break;
+        }
+        unloadedSelection = control(@"select");
+        navLoad = page.load; navTest = 19;
         command([@"new\t" stringByAppendingString:shell.wid]);
         command(@"simulate-idle");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
             REQUIRE(!pages[@(navLoad)], 48);
-            command(select);
+            navTest = 14;
+            navigate(shell, [fixtureBase stringByAppendingString:@"/a"]);
         });
         break;
     }
-    case 14: // The new view has the old list. Offline, the current entry cannot load.
+    case 20:
         REQUIRE(page.load != navLoad && web != navWeb && !page.committed && error.beforeCommit &&
                 listIs(web, @"/a,/b,/new,/x", @"https://reader.invalid/read", @""), 49);
-        navWeb = web; navTest = 15; command(control(@"back"));
+        navWeb = web; navTest = 21; command(control(@"back"));
+        break;
+    case 21:
+        REQUIRE(!error && web == navWeb && listIs(web, @"/a,/b,/new", @"/x", @"https://reader.invalid/read"), 50);
+        puts("Original navigation and unload restoration checks passed");
+        navTest = 0; finishSmoke(0);
+        break;
+    case 14:
+        REQUIRE([path isEqual:@"/a"], 49);
+        navTab = page.tab; navWeb = web; navTest = 15;
+        navigate(shell, [fixtureBase stringByAppendingString:@"/b"]);
         break;
     case 15:
-        REQUIRE(!error && web == navWeb && listIs(web, @"/a,/b,/new", @"/x", @"https://reader.invalid/read"), 50);
-        puts("Address history checks passed including typed entry, back and forward, redirect, error page, Back, Retry, web process restart and history after unloading");
-        navTest = 0;
-        finishSmoke(0);
+        REQUIRE(web == navWeb && listIs(web, @"/a", @"/b", @""), 50);
+        command(@"smoke-clear-history");
+        REQUIRE(page.historyCleared && !canProbe(page, page.generation), 51);
+        navTest = 16; command(control(@"back"));
+        break;
+    case 16:
+        REQUIRE(web == navWeb && listIs(web, @"", @"/a", @"/b"), 52);
+        navTest = 17; command(control(@"forward"));
+        break;
+    case 17:
+        REQUIRE(web == navWeb && listIs(web, @"/a", @"/b", @""), 53);
+        navTest = 18; command(unloadedSelection);
+        break;
+    case 18:
+        REQUIRE(page.load != navLoad && [web.URL.absoluteString isEqual:@"https://reader.invalid/read"] &&
+                !web.canGoBack && !web.canGoForward &&
+                !web.backForwardList.backList.count && !web.backForwardList.forwardList.count, 54);
+        puts("History clear passed: live Back/Forward retained and unloaded tab has no old history");
+        navTest = 0; finishSmoke(0);
         break;
     }
     #undef REQUIRE

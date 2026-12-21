@@ -351,6 +351,22 @@ impl Services {
                 .map_err(|_| "Unable to read the draft.")
         }
     }
+    pub fn clear_navigation(&mut self) -> Result<(), &'static str> {
+        let path = self
+            .dir
+            .as_ref()
+            .ok_or("Private profile unavailable.")?
+            .join("live.enc");
+        if !path
+            .try_exists()
+            .map_err(|_| "Unable to check navigation recovery.")?
+        {
+            return Ok(());
+        }
+        self.live(false)?
+            .clear_navigation()
+            .map_err(|_| "Could not clear navigation recovery. Check Keychain and profile access.")
+    }
     pub fn save_web(
         &mut self,
         key: &PageKey,

@@ -404,3 +404,67 @@ fn navigation_records_without_session_history_still_load() {
     assert!(back == with);
     assert!(serde_json::from_str::<NavigationState>(&text.replace("000fff", "0g")).is_err());
 }
+#[test]
+fn clearing_navigation_preserves_other_recovery_data() {
+    let tmp = Temp::new();
+    let mut store = RecoveryStore::new(tmp.file(), Keys(Some(7)));
+    let windows = vec![WindowSnapshot {
+        id: WindowId(1),
+        selected: Some(TabId(1)),
+        groups: vec![],
+        tabs: vec![TabSnapshot {
+            id: TabId(1),
+            load: LoadId(2),
+            url: "https://example.test".into(),
+            title: "Example".into(),
+            group: None,
+            state: PageState::Ready,
+            revision: Revision(3),
+        }],
+    }];
+    store.save_windows(&windows).unwrap();
+    store.save(&page(), Revision(3), draft("synthetic draft"));
+    let pos = ReadingPosition {
+        size: 123,
+        zoom: 1.,
+        ..Default::default()
+    };
+    store
+        .save_reading("file:///tmp/synthetic.pdf", pos)
+        .unwrap();
+    store
+        .save_navigation(
+            &page(),
+            Revision(3),
+            NavigationState {
+                back: vec!["https://example.test/old".into()],
+                current: "https://example.test".into(),
+                forward: vec!["https://example.test/next".into()],
+                interaction: Some(vec![1, 2, 3]),
+                scroll_x: 0.,
+                scroll_y: 0.,
+                zoom: 1.,
+                pdf_page: None,
+            },
+        )
+        .unwrap();
+    store.clear_navigation().unwrap();
+    drop(store);
+    let store = RecoveryStore::new(tmp.file(), Keys(Some(7)));
+    assert!(store
+        .restore_navigation(&page(), Revision(3))
+        .unwrap()
+        .is_none());
+    assert_eq!(store.restore_windows().unwrap(), windows);
+    assert_eq!(
+        store.reading("file:///tmp/synthetic.pdf").unwrap(),
+        Some(pos)
+    );
+    assert_eq!(
+        store
+            .offer_draft(&page(), Revision(3), &identity(), "")
+            .unwrap()
+            .as_deref(),
+        Some("synthetic draft")
+    );
+}

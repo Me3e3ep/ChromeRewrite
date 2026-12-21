@@ -79,8 +79,10 @@ backups remain. Reopening or navigating can create new visits.
 The host removes cached Back/Forward data and opaque WebKit interaction state
 from its unloaded-tab checkpoints. Existing WebKit views are excluded from
 automatic unloading after a clear, since their opaque state may still contain
-cleared URLs. Closing those tabs releases their live lists. The current host
-does not restore navigation directly from the encrypted live recovery file.
-Any future recovery reader must sanitize or invalidate old navigation records
-on history clear before using them. This is not a secure erasure guarantee
+cleared URLs. Closing those tabs releases their live lists. The host first atomically rewrites the encrypted live recovery file with its
+navigation records removed. This applies to all checkpoints even for a
+selected history interval because opaque WebKit data cannot be selectively
+redacted. PDF positions, draft backups and saved window snapshots remain.
+If authentication or rewriting fails, the history deletion is refused.
+This is not a secure erasure guarantee
 for previously written database or recovery-file bytes.
