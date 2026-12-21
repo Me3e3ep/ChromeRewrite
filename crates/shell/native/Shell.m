@@ -624,6 +624,10 @@ static CGFloat chipWidth(NSString *name) {
 }
 @interface ShellView ()
 @property(nonatomic,strong) StripViewport *viewport;
+@property(nonatomic,strong) NSView *suggestionPanel;
+@property(nonatomic,copy) NSArray *suggestions;
+@property(nonatomic,strong) NSMutableArray<NSString *> *sessionSearches;
+@property(nonatomic) NSInteger suggestionIndex;
 @property(nonatomic,strong) NSButton *plus, *tabSearch;
 @property(nonatomic,copy) NSString *lastVisibleSelection;
 @property(nonatomic) NSRect previousSelection;
@@ -832,6 +836,7 @@ static CGFloat chipWidth(NSString *name) {
     [self layoutBookmarks];
     self.content.frame=NSMakeRect(0,0,w,MAX(0,h-120));
     [self rebuild];
+    if (self.suggestionPanel) [self addSubview:self.suggestionPanel positioned:NSWindowAbove relativeTo:nil];
 }
 -(void)rebuild {
     for (NSView *v in self.strip.subviews.copy) [v removeFromSuperview];
@@ -897,6 +902,7 @@ static CGFloat chipWidth(NSString *name) {
         if (f.count==7) [tabs addObject:@[f[0],decode(f[1]),decode(f[2]),decode(f[3]),decode(f[4]),f[5],f[6]]];
         else if (f.count==5) [tabs addObject:@[f[0],decode(f[1]),decode(f[2]),decode(f[3]),decode(f[4]),@"",@"0"]];
     }
+    if (![old isEqual:self.selected]) [self hideSuggestions];
     self.tabs=tabs;
     NSString *url=@"";
     for (NSArray *t in tabs) if ([t[0] isEqual:self.selected]) url=t[2];
@@ -1034,6 +1040,7 @@ static CGFloat chipWidth(NSString *name) {
             button.image=bookmarkFolderIcon();
             button.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
             button.imagePosition=NSImageLeft;
+        button.contentTintColor=shade(215,218,224);
         }
         button.frame=NSMakeRect(x,y,width,24); [self addSubview:button];
         x+=width+8;
@@ -1118,7 +1125,117 @@ static CGFloat chipWidth(NSString *name) {
     else emit(@[@"reopen"]);
 }
 -(void)newTab:(id)sender { emit(@[@"new",self.wid]); }
+// Suggestions live only while editing. The first row always submits the typed value.
+-(void)hideSuggestions {
+    [self.suggestionPanel removeFromSuperview];
+    self.suggestionPanel=nil;
+    self.suggestions=@[];
+    self.suggestionIndex=0;
+}
+-(void)collectBookmarks:(NSArray *)nodes into:(NSMutableArray *)rows {
+    for (NSDictionary *node in nodes) {
+        if ([node[@"children"] isKindOfClass:NSArray.class]) [self collectBookmarks:node[@"children"] into:rows];
+        else if ([node[@"url"] isKindOfClass:NSString.class]) [rows addObject:@{@"url":node[@"url"],@"title":node[@"title"] ?: @"",@"kind":@"bookmark"}];
+    }
+}
+-(void)drawSuggestions {
+    [self.suggestionPanel removeFromSuperview];
+    if (!self.suggestions.count) return;
+    CGFloat width=NSWidth(self.addressPill);
+    CGFloat height=12+32*self.suggestions.count;
+    CGFloat top=NSMinY(self.addressPill)-4;
+    if (top-height<0) height=MIN(height,top);
+    NSView *panel=[[NSView alloc] initWithFrame:NSMakeRect(NSMinX(self.addressPill),top-height,width,height)];
+    panel.wantsLayer=YES;
+    panel.layer.backgroundColor=shade(45,46,49).CGColor;
+    panel.layer.cornerRadius=12;
+    panel.layer.masksToBounds=YES;
+    self.suggestionPanel=panel;
+    for (NSUInteger i=0;i<self.suggestions.count;i++) {
+        NSDictionary *row=self.suggestions[i];
+        NSButton *button=[NSButton buttonWithTitle:@"" target:self action:@selector(suggestionClicked:)];
+        button.bordered=NO;
+        button.tag=i;
+        button.refusesFirstResponder=YES;
+        button.wantsLayer=YES;
+        button.layer.cornerRadius=7;
+        if ((NSInteger)i==self.suggestionIndex) button.layer.backgroundColor=shade(66,75,91).CGColor;
+        NSString *kind=row[@"kind"];
+        NSString *symbol=[kind isEqual:@"search"] ? @"magnifyingglass" : [kind isEqual:@"bookmark"] ? @"star" : @"clock";
+        button.image=[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:kind];
+        button.imagePosition=NSImageLeft;
+        button.contentTintColor=shade(215,218,224);
+        button.alignment=NSTextAlignmentLeft;
+        NSString *label=[@"  " stringByAppendingString:row[@"label"]];
+        NSMutableAttributedString *title=[[NSMutableAttributedString alloc] initWithString:label attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:14],NSForegroundColorAttributeName:NSColor.whiteColor}];
+        NSRange match=[label rangeOfString:self.address.stringValue options:NSCaseInsensitiveSearch];
+        if (match.location!=NSNotFound && match.length) [title addAttribute:NSFontAttributeName value:[NSFont boldSystemFontOfSize:14] range:match];
+        button.attributedTitle=title;
+        button.frame=NSMakeRect(6,height-6-32*(i+1),MAX(1,width-12),32);
+        [panel addSubview:button];
+    }
+    [self addSubview:panel];
+}
+-(void)updateSuggestions {
+    NSString *query=[self.address.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!query.length || !self.address.currentEditor) { [self hideSuggestions]; return; }
+    BOOL url=![query containsString:@" "] && ([query containsString:@"."] || [query containsString:@"://"] || [query hasPrefix:@"localhost"]);
+    NSMutableArray *rows=[NSMutableArray arrayWithObject:@{@"url":query,@"kind":url ? @"history" : @"search",@"label":url ? query : [query stringByAppendingString:@" – Google Search"]}];
+    for (NSString *search in self.sessionSearches) {
+        if (rows.count>=6) break;
+        if (![search isEqual:query] && [search rangeOfString:query options:NSCaseInsensitiveSearch].location!=NSNotFound)
+            [rows addObject:@{@"url":search,@"kind":@"search",@"label":[search stringByAppendingString:@" – Google Search"]}];
+    }
+    NSMutableArray *local=[NSMutableArray array];
+    for (NSDictionary *entry in self.recentPages) [local addObject:@{@"url":entry[@"url"] ?: @"",@"title":entry[@"title"] ?: @"",@"kind":@"history"}];
+    [self collectBookmarks:self.bookmarkNodes into:local];
+    NSMutableSet *seen=[NSMutableSet set];
+    for (NSDictionary *entry in local) {
+        if (rows.count>=6) break;
+        NSString *address=entry[@"url"], *title=entry[@"title"];
+        if (!address.length || [seen containsObject:address]) continue;
+        if ([address rangeOfString:query options:NSCaseInsensitiveSearch].location==NSNotFound &&
+            [title rangeOfString:query options:NSCaseInsensitiveSearch].location==NSNotFound) continue;
+        [seen addObject:address];
+        [rows addObject:@{@"url":address,@"kind":entry[@"kind"],@"label":title.length ? [NSString stringWithFormat:@"%@ — %@",title,address] : address}];
+        if (rows.count>=6) break;
+    }
+    self.suggestions=rows;
+    self.suggestionIndex=0;
+    [self drawSuggestions];
+}
+-(void)acceptSuggestion {
+    if (self.suggestionIndex<0 || self.suggestionIndex>=(NSInteger)self.suggestions.count) return;
+    NSString *value=self.suggestions[self.suggestionIndex][@"url"];
+    [self hideSuggestions];
+    [self.window makeFirstResponder:nil];
+    self.address.stringValue=value;
+    [self navigate:nil];
+}
+-(void)suggestionClicked:(NSButton *)button {
+    self.suggestionIndex=button.tag;
+    [self acceptSuggestion];
+}
+-(void)controlTextDidChange:(NSNotification *)n { [self updateSuggestions]; }
+-(BOOL)control:(NSControl *)control textView:(NSTextView *)view doCommandBySelector:(SEL)selector {
+    if (!self.suggestions.count) return NO;
+    if (selector==@selector(moveDown:) || selector==@selector(moveUp:)) {
+        NSInteger count=self.suggestions.count;
+        self.suggestionIndex=(self.suggestionIndex+(selector==@selector(moveDown:) ? 1 : count-1))%count;
+        [self drawSuggestions]; return YES;
+    }
+    if (selector==@selector(insertNewline:)) { [self acceptSuggestion]; return YES; }
+    if (selector==@selector(cancelOperation:)) { [self hideSuggestions]; return YES; }
+    return NO;
+}
 -(void)navigate:(id)sender {
+    NSString *query=[self.address.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (query.length && ![query containsString:@"://"] && ![query containsString:@"."] && ![query hasPrefix:@"localhost"]) {
+        if (!self.sessionSearches) self.sessionSearches=[NSMutableArray array];
+        [self.sessionSearches removeObject:query];
+        [self.sessionSearches insertObject:query atIndex:0];
+        if (self.sessionSearches.count>20) [self.sessionSearches removeLastObject];
+    }
     if (self.selected.length) emit(@[@"nav",self.wid,self.selected,encode(self.address.stringValue)]);
 }
 -(void)styleAddress {
@@ -1150,6 +1267,7 @@ static CGFloat chipWidth(NSString *name) {
     [self setNeedsDisplay:YES];
 }
 -(void)controlTextDidEndEditing:(NSNotification *)n {
+    [self hideSuggestions];
     __weak ShellView *weakSelf=self;
     dispatch_async(dispatch_get_main_queue(), ^{
         ShellView *shell=weakSelf;
@@ -1160,6 +1278,22 @@ static CGFloat chipWidth(NSString *name) {
 -(BOOL)key:(NSEvent *)e {
     NSEventModifierFlags f=e.modifierFlags & (NSEventModifierFlagCommand|NSEventModifierFlagShift|NSEventModifierFlagOption|NSEventModifierFlagControl);
     NSString *c=e.charactersIgnoringModifiers.lowercaseString;
+    if ((f==NSEventModifierFlagControl || f==(NSEventModifierFlagControl|NSEventModifierFlagShift)) && e.keyCode==48) {
+        NSInteger index=0, count=self.tabs.count;
+        for (NSArray *tab in self.tabs) { if ([tab[0] isEqual:self.selected]) break; index++; }
+        if (count>1 && index<count) {
+            NSInteger next=(index+(f & NSEventModifierFlagShift ? count-1 : 1))%count;
+            [self hideSuggestions];
+            [self.window makeFirstResponder:nil];
+            emit(@[@"select",self.wid,self.tabs[next][0]]);
+        }
+        return YES;
+    }
+    // Function/Globe may be reported as the function modifier on external keyboards.
+    if (!f && (e.modifierFlags & NSEventModifierFlagFunction) && [c isEqual:@"f"] && !e.isARepeat) {
+        [self.window toggleFullScreen:nil]; return YES;
+    }
+
     if (!f && self.stripFocus && self.window.firstResponder==self) {
         NSArray *items=[self.strip.subviews filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSView *v, NSDictionary *bindings) {
             return ([v isKindOfClass:TabButton.class] && !((TabButton *)v).animationGhost) || [v isKindOfClass:GroupButton.class];

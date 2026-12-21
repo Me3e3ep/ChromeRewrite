@@ -7,6 +7,7 @@ NSView *ShellCreateNewTabView(void);
 @interface ShellView : NSView <NSTextFieldDelegate>
 // Bookmark nodes are dictionaries with title, url, and optional children arrays.
 @property(nonatomic,copy) NSArray *bookmarkNodes;
+@property(nonatomic,copy) NSArray *recentPages;
 @property(nonatomic,strong) NSView *content;
 @property(nonatomic,strong) NSTextField *address;
 @property(nonatomic,strong) NSButton *siteButton;

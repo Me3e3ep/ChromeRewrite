@@ -227,6 +227,49 @@ int main(void) {
         [NSUserDefaults.standardUserDefaults setVolatileDomain:@{
             @"ShellNewTabShortcuts":@[@{@"name":@"Sample",@"url":@"https://example.org"}]
         } forName:NSArgumentDomain];
+        {
+            NSWindow *window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,1000,700) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+            ShellView *shell=[[ShellView alloc] initWithFrame:window.contentView.bounds];
+            window.contentView=shell;
+            ShellSetCommandSink(recordCommand);
+            [shell apply:@[@"S",@"1",@"1",@"1|41|61||",@"2|42|62||"]];
+            NSEvent *(^keyEvent)(NSEventModifierFlags)=^NSEvent *(NSEventModifierFlags flags) {
+                return [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:flags timestamp:0 windowNumber:window.windowNumber context:nil characters:@"\t" charactersIgnoringModifiers:@"\t" isARepeat:NO keyCode:48];
+            };
+            assert([shell key:keyEvent(NSEventModifierFlagControl)]);
+            assert([lastCommand isEqual:@"select\t1\t2"]);
+            assert([shell key:keyEvent(NSEventModifierFlagControl|NSEventModifierFlagShift)]);
+            assert([lastCommand isEqual:@"select\t1\t2"]);
+            [shell apply:@[@"S",@"1",@"2",@"1|41|61||",@"2|42|62||"]];
+            assert([shell key:keyEvent(NSEventModifierFlagControl)]);
+            assert([lastCommand isEqual:@"select\t1\t1"]);
+            shell.recentPages=@[@{@"title":@"Example research",@"url":@"https://example.org/research"}];
+            shell.bookmarkNodes=@[@{@"title":@"Research notes",@"url":@"https://example.org/notes"}];
+            [window makeFirstResponder:shell.address];
+            shell.address.stringValue=@"research";
+            [shell updateSuggestions];
+            assert(shell.suggestions.count==3);
+            assert(NSContainsRect(shell.bounds,shell.suggestionPanel.frame));
+            assert(NSMaxY(shell.suggestionPanel.frame)<NSMinY(shell.addressPill));
+            assert([shell control:shell.address textView:(NSTextView *)shell.address.currentEditor doCommandBySelector:@selector(moveDown:)]);
+            assert(shell.suggestionIndex==1);
+            assert([shell control:shell.address textView:(NSTextView *)shell.address.currentEditor doCommandBySelector:@selector(insertNewline:)]);
+            assert([lastCommand hasPrefix:@"nav\t1\t2\t"]);
+            [window makeFirstResponder:shell.address];
+            shell.address.stringValue=@"research";
+            [shell updateSuggestions];
+            assert([shell control:shell.address textView:(NSTextView *)shell.address.currentEditor doCommandBySelector:@selector(cancelOperation:)]);
+            assert(!shell.suggestionPanel);
+            [shell updateSuggestions];
+            if (getenv("SHELL_PREVIEW_DIR")) {
+                [shell layoutSubtreeIfNeeded];
+                NSBitmapImageRep *bitmap=[shell bitmapImageRepForCachingDisplayInRect:shell.bounds];
+                [shell cacheDisplayInRect:shell.bounds toBitmapImageRep:bitmap];
+                NSString *path=[@(getenv("SHELL_PREVIEW_DIR")) stringByAppendingPathComponent:@"address-suggestions.png"];
+                [[bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:path atomically:YES];
+            }
+            ShellSetCommandSink(NULL);
+        }
         checkToolbar();
         checkGoogleActions();
         NewTabView *page=[[NewTabView alloc] initWithFrame:NSMakeRect(0,0,640,300)];
