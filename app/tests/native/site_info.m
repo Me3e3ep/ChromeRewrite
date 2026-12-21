@@ -93,6 +93,19 @@ int main(void) {
         waitFor(^BOOL{ return card.matchedRecords.count>0; });
         assert(card.matchedRecords.count==1);
         capture(card,directory,@"site-data.png");
+        if (directory) {
+            [card detail:@"Cookies and site data"];
+            NSScrollView *body=[card body];
+            NSSet *types=[NSSet setWithObjects:WKWebsiteDataTypeCookies,WKWebsiteDataTypeDiskCache,
+                WKWebsiteDataTypeFetchCache,WKWebsiteDataTypeIndexedDBDatabases,WKWebsiteDataTypeLocalStorage,
+                WKWebsiteDataTypeMemoryCache,WKWebsiteDataTypeServiceWorkerRegistrations,WKWebsiteDataTypeSessionStorage,nil];
+            [card labeled:@"example.test" value:[[card categories:types] componentsJoinedByString:@" · "] icon:@"internaldrive" in:body];
+            [card bodyButton:@"Refresh" in:body action:@selector(data:)];
+            [card bodyButton:@"Remove listed records…" in:body action:@selector(removeData:)];
+            capture(card,directory,@"site-data-categories.png");
+        }
+        [card data:nil];
+        waitFor(^BOOL{ return [card.matchedPanel isEqual:card.view.identifier]; });
         [card removeData:nil]; // Cancel
         assert(card.confirmations==1);
         assert([[records(store) valueForKey:@"displayName"] containsObject:@"example.test"]);
@@ -111,7 +124,9 @@ int main(void) {
         [card removeData:nil]; assert(card.confirmations==2);
         waitFor(^BOOL{ return ![[records(store) valueForKey:@"displayName"] containsObject:@"example.test"]; });
         assert([[records(store) valueForKey:@"displayName"] containsObject:@"unrelated.test"]);
-        [card settings:nil]; capture(card,directory,@"site-settings.png");
+        [card settings:nil];
+        waitFor(^BOOL{ return card.notificationState!=nil; });
+        capture(card,directory,@"site-settings.png");
         [card about:nil]; capture(card,directory,@"about-page.png");
         [web stopLoading];
     }

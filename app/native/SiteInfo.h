@@ -15,6 +15,7 @@
 @property(nonatomic,copy) NSString *heading, *pageTitle;
 @property(nonatomic,copy) void (^setPlayback)(BOOL);
 @property BOOL paused;
+@property(nonatomic,copy) NSString *notificationState;
 @property(nonatomic,copy) NSArray<WKWebsiteDataRecord *> *matchedRecords;
 @property(nonatomic,copy) NSString *matchedURL, *matchedPanel;
 @end
@@ -124,7 +125,8 @@
     b.bordered=NO; b.wantsLayer=YES; b.layer.cornerRadius=16; b.layer.borderWidth=1;
     b.layer.borderColor=[NSColor colorWithSRGBRed:0.20 green:0.65 blue:0.69 alpha:1].CGColor;
     b.contentTintColor=[NSColor colorWithSRGBRed:0 green:0.36 blue:0.40 alpha:1];
-    b.frame=NSMakeRect(0,y,240,32); [doc addSubview:b];
+    CGFloat width=MIN(240,MAX(120,NSWidth(doc.bounds)-24));
+    b.frame=NSMakeRect((NSWidth(doc.bounds)-width)/2,y,width,32); [doc addSubview:b];
     [doc setFrameSize:NSMakeSize(NSWidth(doc.bounds),MAX(332,y+44))];
 }
 - (BOOL)secure {
@@ -235,6 +237,10 @@
     [self bodyButton:self.paused ? @"Allow playback" : @"Suspend playback" in:body action:@selector(togglePlayback:)];
     [self paragraph:@"Notifications · Checking permission…" in:body];
     NSTextField *status=(NSTextField *)body.documentView.subviews.lastObject;
+    // Reserve space before the asynchronous result arrives. Subsequent controls
+    // are laid out below this frame for every permission state.
+    NSRect statusFrame=status.frame; statusFrame.size.height=58; status.frame=statusFrame;
+    self.notificationState=nil;
     NSString *panel=self.view.identifier;
     __weak SiteInfo *weakSelf=self;
     [self.web evaluateJavaScript:@"typeof Notification === 'undefined' ? null : Notification.permission"
@@ -242,6 +248,7 @@
         SiteInfo *owner=weakSelf;
         if (![owner.view.identifier isEqual:panel]) return;
         NSString *state=[value isKindOfClass:NSString.class] ? [value capitalizedString] : @"Unavailable";
+        owner.notificationState=state;
         status.stringValue=[NSString stringWithFormat:@"Notifications · %@\nManaged by WebKit.",state];
     }];
     [self bodyButton:@"Reset playback" in:body action:@selector(reset:)];
