@@ -786,6 +786,7 @@ static CGFloat chipWidth(NSString *name) {
         // A page can receive a dirty rect extending into the toolbar on macOS 14+.
         if (@available(macOS 14.0, *)) self.content.clipsToBounds=YES;
         [self addSubview:self.content];
+        [self setNavigationBack:NO forward:NO loading:NO reload:NO];
     } return self;
 }
 -(NSRect)downloadsFrame {
@@ -1010,7 +1011,24 @@ static CGFloat chipWidth(NSString *name) {
     self.stripFocus=YES; self.focusedGroup=nil; [self.window makeFirstResponder:self];
     emit(@[@"select",self.wid,item.representedObject]);
 }
+-(void)setNavigationBack:(BOOL)back forward:(BOOL)forward loading:(BOOL)loading reload:(BOOL)reload {
+    NSButton *backButton=(NSButton *)[self viewWithTag:21];
+    NSButton *forwardButton=(NSButton *)[self viewWithTag:22];
+    NSButton *reloadButton=(NSButton *)[self viewWithTag:23];
+    backButton.enabled=back; forwardButton.enabled=forward;
+    backButton.contentTintColor=back ? NSColor.whiteColor : [NSColor colorWithWhite:0.55 alpha:1];
+    forwardButton.contentTintColor=forward ? NSColor.whiteColor : [NSColor colorWithWhite:0.55 alpha:1];
+    self.navigationLoading=loading; reloadButton.enabled=loading || reload;
+    reloadButton.contentTintColor=reloadButton.enabled ? NSColor.whiteColor : [NSColor colorWithWhite:0.55 alpha:1];
+    NSString *symbol=loading ? @"xmark" : @"arrow.clockwise";
+    reloadButton.image=[[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil]
+        imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:17 weight:NSFontWeightMedium]];
+    reloadButton.toolTip=loading ? @"Stop loading" : @"Reload";
+    reloadButton.accessibilityLabel=reloadButton.toolTip;
+}
 -(void)pageControl:(NSButton *)sender {
+    if (!sender.enabled) return;
+    if (sender.tag==23 && self.navigationLoading) { if (self.stopNavigation) self.stopNavigation(); return; }
     if (self.selected.length) emit(@[(@[@"back",@"forward",@"reload"])[sender.tag-21],self.wid,self.selected]);
 }
 -(void)layoutBookmarks {
