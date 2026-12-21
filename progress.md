@@ -34,6 +34,6 @@ The account branch at `6f0e558` passed formatting, Clippy, 53 Rust tests, native
 
 ## Handoff for other chats
 
-Read the [project plan](PLAN.md) and [module ownership table](README.md#starting-a-parallel-session). Check the current remote branches and coordinate overlapping changes with the owner above. Use a separate worktree and a `codex/` branch.
+Read the [shared worker rules](AGENTS.md), [project plan](PLAN.md) and [module ownership table](README.md#starting-a-parallel-session). Check the current remote branches and coordinate overlapping changes with the owner above. Use a separate worktree from the latest `origin/main` with a `codex/<task>` branch for Codex or a `claude/<task>` branch for Claude.
 
 Report the branch, commit, tests run, remaining risks and next action to the main chat. Include sanitized previews for visual changes. The main chat updates this file at assignment, review and merge so parallel workers can avoid conflicting edits. This is a manual snapshot.
