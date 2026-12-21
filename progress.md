@@ -1,6 +1,6 @@
 # ChromeRewrite progress
 
-Updated 2026-12-21 · macOS prototype · Latest reviewed browser build [0275ae5](https://github.com/Me3e3ep/ChromeRewrite/commit/0275ae5b980b8f172dd619352d8a8aa0fb7a0054)
+Updated 2026-12-21 · macOS prototype · Latest reviewed browser build [2f3d851](https://github.com/Me3e3ep/ChromeRewrite/commit/2f3d85125793eb3cf8e8f7b8d3979445e87fbb2b)
 
 Our goal is to use less memory than Chrome during study sessions while keeping familiar tab controls and protecting work in progress.
 
@@ -10,7 +10,8 @@ Our goal is to use less memory than Chrome during study sessions while keeping f
 | --- | --- | --- |
 | UI worker · CG12 | Site information panels merged in `6a28728` after independent review. Native fixtures and browser smoke passed. | Test the four detail panels on live sites. Notifications remain read-only. |
 | UI worker · CG07 | Navigation controls merged in `0275ae5`. All 76 Rust tests, formatting, Clippy, native layout, WebKit navigation and browser smoke passed. | Live hover and remote network timing remain unverified. |
-| UI worker · CG06 | [Tab hover cards](https://github.com/Me3e3ep/ChromeRewrite/tree/codex/tab-hover-cards) approved at `173eb56`, pending merge. Cards use existing tab data and hide embedded paths and sensitive URLs. | Native hover, layout, privacy, group and drag checks passed. Physical pointer timing and multi-monitor placement remain unverified. |
+| UI worker · CG06 | Tab hover cards merged in `2f3d851`. All 76 Rust tests, formatting, Clippy, hover, layout, group, drag and browser smoke checks passed. | Physical pointer timing and multi-monitor placement remain unverified. |
+| UI worker · Tab Search | `codex/tab-search` owns the tab search popover, keyboard handling and related tests. | Filter current-window tabs by title or site, including grouped tabs. Verify keyboard navigation and narrow layouts before independent review. |
 | Browser shortcuts and suggestions worker | Independently reviewed and merged in `ff5b500`. All 53 Rust tests, formatting, Clippy, native layout and offline smoke checks passed. | Verify physical Globe-F delivery on macOS. The synthetic Fn-F test passed. |
 | Claude study research | [CG01–CG05 report](https://github.com/Me3e3ep/ChromeRewrite/blob/e966a24/research/study-gaps.md) pushed on `claude/study-gaps` | Separate documentation review pending. |
 | Claude desktop research | [CG06–CG16 report](https://github.com/Me3e3ep/ChromeRewrite/blob/8f973d5/research/desktop-gaps.md) pushed on `claude/desktop-gaps` | Separate documentation review pending. |
@@ -33,6 +34,8 @@ All three desktop branches merged into main in `9e32749` after independent appro
 - **Combined checks** passed with 76 Rust tests, formatting, Clippy, native layout, downloads, library, groups and eight drag cases with window activation. Isolated loopback smoke checks covered transfers, navigation restoration and history clearing. Live sites and manual interactions remain unverified.
 
 ## What works on main
+
+- Hover over a tab to see its title and site without loading the page. Local files show their filename, and the cards filter sensitive paths and URLs.
 
 - Back and Forward reflect the selected tab’s history. Reload switches to Stop while loading. The WebKit regression test covers switching tabs mid-load and verifies that background completions leave the active toolbar alone.
 
