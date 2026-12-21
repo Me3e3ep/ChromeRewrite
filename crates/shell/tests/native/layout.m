@@ -76,6 +76,51 @@ static void checkToolbar(void) {
     ShellSetCommandSink(NULL);
 }
 
+// Website identity is deliberately unknown to the shell in every case.
+// These synthetic scenarios exercise identical fallback behavior without
+// opening Google or accessing a WebKit data store.
+static void checkGoogleActions(void) {
+    NSArray *urls=@[@"https://accounts.google.com/AccountChooser",@"https://www.google.com",
+        @"https://maps.google.com",@"https://www.youtube.com",@"https://mail.google.com",
+        @"https://drive.google.com",@"https://calendar.google.com",
+        @"https://photos.google.com",@"https://docs.google.com"];
+    for (NSNumber *width in @[@440,@1470]) {
+        NSWindow *window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,width.doubleValue,730)
+            styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+        ShellView *shell=[[ShellView alloc] initWithFrame:window.contentView.bounds];
+        window.contentView=shell;
+        [shell apply:@[@"S",@"1",@"1",@"1|41|61626f75743a626c616e6b||",@"2|42|61626f75743a626c616e6b||"]];
+        NewTabView *page=[[NewTabView alloc] initWithFrame:shell.content.bounds];
+        [shell.content addSubview:page];
+        [page layout];
+        ShellSetCommandSink(recordCommand);
+        // These labels describe fixture scenarios only. No identity is passed
+        // to production code because it has no supported website identity API.
+        for (NSString *scenario in @[@"signed out",@"unknown",@"multiple accounts"]) {
+            assert(scenario.length);
+            for (NSString *tab in @[@"1",@"2"]) {
+                [shell apply:@[@"S",@"1",tab,@"1|41|61626f75743a626c616e6b||",@"2|42|61626f75743a626c616e6b||"]];
+                NSButton *account=(NSButton *)[page viewWithTag:7];
+                assert(account.image && [account.accessibilityLabel isEqual:@"Google Account"]);
+                lastCommand=nil;
+                [account performClick:nil];
+                NSString *(^expected)(NSString *)=^NSString *(NSString *url) {
+                    return [NSString stringWithFormat:@"nav\t1\t%@\t%@",tab,encode(url)];
+                };
+                assert([lastCommand isEqual:expected(urls[0])]);
+                NSMenu *menu=[page googleServicesMenu];
+                assert(menu.numberOfItems==urls.count);
+                for (NSUInteger index=0;index<urls.count;index++) {
+                    lastCommand=nil;
+                    [menu performActionForItemAtIndex:index];
+                    assert([lastCommand isEqual:expected(urls[index])]);
+                }
+            }
+        }
+        ShellSetCommandSink(NULL);
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -186,6 +231,7 @@ int main(void) {
             @"ShellNewTabShortcuts":@[@{@"name":@"Sample",@"url":@"https://example.org"}]
         } forName:NSArgumentDomain];
         checkToolbar();
+        checkGoogleActions();
         NewTabView *page=[[NewTabView alloc] initWithFrame:NSMakeRect(0,0,640,300)];
         for (NSNumber *height in @[@160,@300,@359,@360,@480,@730]) {
             [page setFrameSize:NSMakeSize(640,height.doubleValue)];
