@@ -1,0 +1,126 @@
+// Native error page shown over a kept WebKit view. It never runs page script,
+// so a failed address cannot inject content or count as a passive document.
+@interface ErrorPage : NSView
+@property(nonatomic,copy) NSURL *failedURL;
+// YES when WebKit never committed the failed address. The view still shows
+// the previous document underneath, and Back returns to it.
+@property BOOL beforeCommit, crashed;
+@property(nonatomic,copy) NSString *code;
+@property(nonatomic,copy) void (^retry)(void);
+@property(nonatomic,strong) NSButton *reloadButton;
+@end
+
+static NSString *errorCode(NSError *error) {
+    if ([error.domain isEqual:NSURLErrorDomain]) switch (error.code) {
+        case NSURLErrorCannotConnectToHost: return @"ERR_CONNECTION_REFUSED";
+        case NSURLErrorCannotFindHost:
+        case NSURLErrorDNSLookupFailed: return @"ERR_NAME_NOT_RESOLVED";
+        case NSURLErrorTimedOut: return @"ERR_TIMED_OUT";
+        case NSURLErrorNotConnectedToInternet: return @"ERR_INTERNET_DISCONNECTED";
+        case NSURLErrorNetworkConnectionLost: return @"ERR_CONNECTION_RESET";
+        case NSURLErrorBadServerResponse:
+        case NSURLErrorCannotParseResponse: return @"ERR_INVALID_RESPONSE";
+        case NSURLErrorHTTPTooManyRedirects:
+        case NSURLErrorRedirectToNonExistentLocation: return @"ERR_TOO_MANY_REDIRECTS";
+        case NSURLErrorSecureConnectionFailed:
+        case NSURLErrorServerCertificateHasBadDate:
+        case NSURLErrorServerCertificateUntrusted:
+        case NSURLErrorServerCertificateHasUnknownRoot:
+        case NSURLErrorServerCertificateNotYetValid:
+        case NSURLErrorClientCertificateRejected: return @"ERR_SSL_PROTOCOL_ERROR";
+        case NSURLErrorAppTransportSecurityRequiresSecureConnection: return @"ERR_BLOCKED_BY_CLIENT";
+    }
+    return @"ERR_FAILED";
+}
+
+static NSString *errorDetail(NSString *code, NSString *host, NSError *error) {
+    if (!host.length) return error.localizedDescription ?: @"The address could not be loaded.";
+    if ([code isEqual:@"ERR_CONNECTION_REFUSED"]) return [host stringByAppendingString:@" refused to connect."];
+    if ([code isEqual:@"ERR_NAME_NOT_RESOLVED"]) return [host stringByAppendingString:@"’s server IP address could not be found."];
+    if ([code isEqual:@"ERR_TIMED_OUT"]) return [host stringByAppendingString:@" took too long to respond."];
+    if ([code isEqual:@"ERR_CONNECTION_RESET"]) return @"The connection was reset.";
+    return error.localizedDescription ?: @"The address could not be loaded.";
+}
+
+@implementation ErrorPage
+- (BOOL)isFlipped { return YES; }
+- (void)drawRect:(NSRect)dirty {
+    [NSColor.whiteColor setFill];
+    NSRectFill(dirty);
+}
+- (NSTextField *)text:(NSString *)value size:(CGFloat)size color:(CGFloat)white weight:(NSFontWeight)weight {
+    NSTextField *label=[NSTextField wrappingLabelWithString:value ?: @""];
+    label.font=[NSFont systemFontOfSize:size weight:weight];
+    label.textColor=[NSColor colorWithWhite:white alpha:1];
+    label.selectable=YES;
+    [self addSubview:label];
+    return label;
+}
+- (instancetype)initWithTitle:(NSString *)title detail:(NSString *)detail code:(NSString *)code symbol:(NSString *)symbol {
+    self=[super initWithFrame:NSMakeRect(0,0,800,600)];
+    self.appearance=[NSAppearance appearanceNamed:NSAppearanceNameAqua];
+    self.autoresizingMask=NSViewWidthSizable|NSViewHeightSizable;
+    self.code=code;
+    NSImageView *icon=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil]];
+    icon.symbolConfiguration=[NSImageSymbolConfiguration configurationWithPointSize:52 weight:NSFontWeightLight];
+    icon.contentTintColor=[NSColor colorWithWhite:0.45 alpha:1];
+    icon.identifier=@"icon";
+    [self addSubview:icon];
+    [self text:title size:24 color:0.13 weight:NSFontWeightRegular].identifier=@"title";
+    [self text:detail size:14 color:0.37 weight:NSFontWeightRegular].identifier=@"detail";
+    [self text:code size:12 color:0.45 weight:NSFontWeightRegular].identifier=@"code";
+    // A filled pill keeps its colour in inactive and offscreen windows.
+    self.reloadButton=[NSButton buttonWithTitle:@"Reload" target:self action:@selector(reload:)];
+    self.reloadButton.bordered=NO;
+    self.reloadButton.wantsLayer=YES;
+    self.reloadButton.layer.backgroundColor=[NSColor colorWithSRGBRed:0.04 green:0.34 blue:0.82 alpha:1].CGColor;
+    self.reloadButton.layer.cornerRadius=16;
+    self.reloadButton.attributedTitle=[[NSAttributedString alloc] initWithString:@"Reload" attributes:@{
+        NSForegroundColorAttributeName:NSColor.whiteColor,
+        NSFontAttributeName:[NSFont systemFontOfSize:13 weight:NSFontWeightMedium]}];
+    self.reloadButton.accessibilityLabel=@"Reload this page";
+    [self addSubview:self.reloadButton];
+    self.accessibilityElement=YES;
+    self.accessibilityRole=NSAccessibilityGroupRole;
+    self.accessibilityLabel=title;
+    return self;
+}
+// A centered, left-aligned column like Chrome's interstitials.
+- (void)layout {
+    [super layout];
+    CGFloat width=MIN(600, NSWidth(self.bounds)-48), x=round((NSWidth(self.bounds)-width)/2);
+    CGFloat y=MAX(24, round(NSHeight(self.bounds)*0.14));
+    for (NSView *v in self.subviews) {
+        if ([v.identifier isEqual:@"icon"]) { v.frame=NSMakeRect(x,y,64,64); y+=84; }
+    }
+    for (NSString *name in @[@"title",@"detail",@"code"]) {
+        for (NSView *v in self.subviews) if ([v.identifier isEqual:name]) {
+            NSTextField *t=(NSTextField *)v;
+            t.preferredMaxLayoutWidth=width;
+            NSSize size=[t sizeThatFits:NSMakeSize(width, CGFLOAT_MAX)];
+            t.frame=NSMakeRect(x,y,width,ceil(size.height));
+            y+=ceil(size.height)+([name isEqual:@"title"] ? 16 : 10);
+        }
+    }
+    self.reloadButton.frame=NSMakeRect(x+width-88,y+24,88,32);
+}
+- (void)reload:(id)sender { if (self.retry) self.retry(); }
+@end
+
+static ErrorPage *ErrorPageForFailure(NSError *error, NSURL *url) {
+    NSString *code=errorCode(error);
+    NSString *title=[code isEqual:@"ERR_INTERNET_DISCONNECTED"] ? @"No internet" : @"This site can’t be reached";
+    ErrorPage *page=[[ErrorPage alloc] initWithTitle:title detail:errorDetail(code,url.host,error)
+        code:code symbol:@"exclamationmark.triangle"];
+    page.failedURL=url;
+    return page;
+}
+
+static ErrorPage *ErrorPageForCrash(NSURL *url) {
+    ErrorPage *page=[[ErrorPage alloc] initWithTitle:@"Something went wrong while displaying this webpage."
+        detail:@"Reload to try again. Back and forward history is kept." code:@"WEB_PROCESS_TERMINATED"
+        symbol:@"exclamationmark.bubble"];
+    page.failedURL=url;
+    page.crashed=YES;
+    return page;
+}

@@ -89,6 +89,17 @@ pub fn web_candidate(raw: &str) -> bool {
         .any(|site| host == *site || host.strip_suffix(site).is_some_and(|s| s.ends_with('.')))
 }
 
+// History entries reload from the network on Back, so they may use HTTP or
+// carry queries. Embedded credentials and other schemes keep the tab loaded.
+fn history_entry(raw: &str) -> bool {
+    Url::parse(raw).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
+}
+
 impl Services {
     pub fn new(smoke: bool) -> Self {
         // Tests must never open the user's profile or Keychain.
@@ -318,7 +329,18 @@ impl Services {
         rev: contracts::Revision,
         state: &NavigationState,
     ) -> bool {
-        if !web_candidate(&state.current) || !state.back.is_empty() || !state.forward.is_empty() {
+        // Back and forward entries are kept only as part of a complete WebKit
+        // session history. Without one, the page stays loaded.
+        let history = !state.back.is_empty() || !state.forward.is_empty();
+        if !web_candidate(&state.current)
+            || !state.valid()
+            || history != state.interaction.is_some()
+            || !state
+                .back
+                .iter()
+                .chain(&state.forward)
+                .all(|u| history_entry(u))
+        {
             return false;
         }
         let Ok(store) = self.live(true) else {
@@ -566,6 +588,7 @@ mod tests {
             scroll_x: 0.,
             scroll_y: 412.25,
             zoom: 1.25,
+            interaction: None,
         };
         let rev = contracts::Revision(0);
         assert!(s.save_web(&key, rev, &state));
@@ -579,9 +602,27 @@ mod tests {
         state.scroll_y = f64::NAN;
         assert!(!s.save_web(&key, rev, &state));
         state.scroll_y = 0.;
-        state.back.push("other".into());
+        // History needs the opaque WebKit session history, and every entry
+        // must reload over HTTP(S) without embedded credentials.
+        state.back.push("https://example.org/previous?q=1".into());
         assert!(!s.save_web(&key, rev, &state));
+        state.interaction = Some(vec![1, 2, 3]);
+        assert!(s.save_web(&key, rev, &state));
+        state.forward.push("http://127.0.0.1:8080/next".into());
+        assert!(s.save_web(&key, rev, &state));
+        for entry in [
+            "other",
+            "https://user:pw@example.org/",
+            "javascript:alert(1)",
+            "file:///a.pdf",
+        ] {
+            state.forward = vec![entry.into()];
+            assert!(!s.save_web(&key, rev, &state), "{entry}");
+        }
+        state.forward.clear();
         state.back.clear();
+        assert!(!s.save_web(&key, rev, &state));
+        state.interaction = None;
         std::fs::write(s.dir.as_ref().unwrap().join("live.enc"), b"corrupt").unwrap();
         assert!(!s.save_web(&key, rev, &state));
     }

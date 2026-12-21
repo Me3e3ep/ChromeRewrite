@@ -19,7 +19,19 @@ type DraftAction = extern "C" fn(
     *mut std::ffi::c_void,
     DraftReply,
 ) -> bool;
-type WebReady = extern "C" fn(u64, u64, *const c_char, f64, f64, f64, bool);
+type WebReady = extern "C" fn(
+    u64,
+    u64,
+    *const c_char,
+    f64,
+    f64,
+    f64,
+    bool,
+    *const u8,
+    usize,
+    *const c_char,
+    *const c_char,
+);
 type Report = extern "C" fn(u64, u64, *const c_char, *const c_char, bool, bool);
 unsafe extern "C" {
     fn browser_run(
@@ -34,6 +46,8 @@ unsafe extern "C" {
     fn update_menus(json: *const c_char);
     fn user_notice(message: *const c_char);
     fn page_open(tab: u64, load: u64, url: *const c_char);
+    fn page_navigate(tab: u64, from: u64, to: u64, url: *const c_char);
+    fn web_stage_history(tab: u64, url: *const c_char, bytes: *const u8, length: usize);
     fn page_activity(load: u64) -> u32;
     fn web_probe(load: u64, simulate: bool, ready: WebReady);
     fn web_certified(load: u64) -> bool;
@@ -66,6 +80,11 @@ impl Backend for Native {
     fn open(&mut self, key: &PageKey, url: &str) -> Result<(), String> {
         let url = CString::new(url).map_err(|_| "Invalid URL")?;
         unsafe { page_open(key.tab.0, key.load.0, url.as_ptr()) };
+        Ok(())
+    }
+    fn navigate(&mut self, from: &PageKey, to: &PageKey, url: &str) -> Result<(), String> {
+        let url = CString::new(url).map_err(|_| "Invalid URL")?;
+        unsafe { page_navigate(to.tab.0, from.load.0, to.load.0, url.as_ptr()) };
         Ok(())
     }
     fn capture(&self, key: &PageKey, _revision: contracts::Revision) -> Option<Vec<u8>> {
@@ -221,6 +240,18 @@ impl Browser {
             self.process(effects);
         }
     }
+    // Reopening an unloaded tab restores its back/forward list with the page.
+    fn stage_history(&self, key: &PageKey, url: &str) {
+        let Some((_, state)) = self.web.get(&key.tab) else {
+            return;
+        };
+        let (Some(data), Ok(current)) = (&state.interaction, CString::new(url)) else {
+            return;
+        };
+        if state.current == url {
+            unsafe { web_stage_history(key.tab.0, current.as_ptr(), data.as_ptr(), data.len()) };
+        }
+    }
     fn forget_web(&mut self, id: TabId) {
         if let Some((key, _)) = self.web.remove(&id) {
             self.services.forget_web(&key);
@@ -282,6 +313,9 @@ impl Browser {
     fn process(&mut self, effects: Vec<Effect>) {
         for effect in effects {
             if let Effect::Page(request) = effect {
+                if let PageRequest::Open(key, url) = &request {
+                    self.stage_history(key, url);
+                }
                 if let Some(event) = self.engine.request(request) {
                     self.tabs.event(event);
                 }
@@ -431,6 +465,19 @@ extern "C" fn command(input: *const c_char) {
     });
 }
 
+fn history_list(raw: *const c_char) -> Vec<String> {
+    if raw.is_null() {
+        return vec![];
+    }
+    unsafe { CStr::from_ptr(raw) }
+        .to_string_lossy()
+        .split('\n')
+        .filter(|url| !url.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 extern "C" fn web_ready(
     tab: u64,
     load: u64,
@@ -439,6 +486,10 @@ extern "C" fn web_ready(
     y: f64,
     zoom: f64,
     simulate: bool,
+    history: *const u8,
+    length: usize,
+    back: *const c_char,
+    forward: *const c_char,
 ) {
     let key = PageKey {
         tab: TabId(tab),
@@ -452,9 +503,12 @@ extern "C" fn web_ready(
         scroll_x: x,
         scroll_y: y,
         zoom,
-        back: vec![],
-        forward: vec![],
+        back: history_list(back),
+        forward: history_list(forward),
         pdf_page: None,
+        // WebKit's opaque session history, copied before the callback returns.
+        interaction: (!history.is_null() && length > 0)
+            .then(|| unsafe { std::slice::from_raw_parts(history, length) }.to_vec()),
     };
     APP.with_borrow_mut(|app| app.release_web(key, state, simulate));
 }

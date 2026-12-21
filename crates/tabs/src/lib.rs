@@ -303,19 +303,21 @@ impl Tabs {
                     let old = self.key(t).unwrap();
                     self.invalidate(t);
                     self.activity.remove(&t);
-                    if self.windows[&w].tabs[i].state != PageState::Unloaded {
-                        e.push(Effect::Page(PageRequest::Close(old)));
-                    }
+                    let live = self.windows[&w].tabs[i].state != PageState::Unloaded;
+                    // A fresh load ID still retires callbacks and checkpoints
+                    // for the previous address, even when the view is reused.
                     let load = LoadId(self.id());
                     let tab = &mut self.windows.get_mut(&w).unwrap().tabs[i];
                     tab.load = load;
                     tab.url = url.clone();
                     tab.state = PageState::Loading;
                     tab.revision = Revision(0);
-                    e.push(Effect::Page(PageRequest::Open(
-                        PageKey { tab: t, load },
-                        url,
-                    )));
+                    let new = PageKey { tab: t, load };
+                    e.push(Effect::Page(if live {
+                        PageRequest::Navigate(old, new, url)
+                    } else {
+                        PageRequest::Open(new, url)
+                    }));
                 }
             }
             Command::SetGroup(w, ids, name, color) => {

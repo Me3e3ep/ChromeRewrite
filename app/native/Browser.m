@@ -5,6 +5,7 @@
 
 #include <sys/stat.h>
 #import "SiteInfo.h"
+#import "ErrorPage.h"
 
 // Mirror recovery::ReadingPosition.
 typedef struct {
@@ -60,7 +61,8 @@ void user_notice(const char *message) {
 @property BOOL parkedAutoScales;
 @property(nonatomic, strong) NSNumber *passiveDocument;
 @property(nonatomic, copy) NSString *backupChat, *backupAccount, *lastBackup;
-@property BOOL saving, finished, unsafeNavigation, approved;
+@property BOOL saving, finished, unsafeNavigation, pendingUnsafe, committed, approved;
+@property(nonatomic, strong) ErrorPage *errorPage;
 @property uint64_t probe, approvedGeneration;
 - (void)stopBackup;
 @property(nonatomic,strong) NSPopover *sitePopup;
@@ -91,6 +93,7 @@ static void checkSmoke(BrowserPage *page, NSString *title);
     [self stopBackup];
     if (![self.view isKindOfClass:WKWebView.class]) return;
     WKWebView *web = (WKWebView *)self.view;
+    [self hideError];
     [web removeObserver:self forKeyPath:@"title"];
     [web removeObserver:self forKeyPath:@"URL"];
     web.navigationDelegate = nil;
@@ -116,9 +119,11 @@ static void checkSmoke(BrowserPage *page, NSString *title);
 }
 - (void)publish:(NSString *)title failed:(BOOL)failed visit:(BOOL)visit {
     NSString *address = self.address;
+    // A typed navigation re-keys the page. Drop reports queued for the old key.
+    uint64_t load = self.load;
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (pages[@(self.load)] != self) return;
-        report(self.tab, self.load, address.UTF8String, title.UTF8String, failed, visit);
+        if (pages[@(load)] != self) return;
+        report(self.tab, load, address.UTF8String, title.UTF8String, failed, visit);
         if (smoke && visit) checkSmoke(self, title);
     });
 }
@@ -130,6 +135,12 @@ static void checkSmoke(BrowserPage *page, NSString *title);
     }
     self.generation++;
     self.finished = NO;
+    // Safety is per main-frame document, so history no longer blocks unloading.
+    // Until a navigation commits, the current document stays marked unsafe.
+    self.unsafeNavigation = self.pendingUnsafe;
+    self.pendingUnsafe = NO;
+    self.committed = YES;
+    [self hideError];
     [self stopBackup];
     self.playing = self.streaming = NO;
     self.address = web.URL.absoluteString ?: self.address;
@@ -140,14 +151,69 @@ static void checkSmoke(BrowserPage *page, NSString *title);
     self.address = web.URL.absoluteString ?: self.address;
     [self publish:web.title.length ? web.title : (web.URL.host ?: @"New Tab") failed:NO visit:YES];
 }
+// Cancellation, a policy decision and a plug-in taking over are not load errors.
+static BOOL ignoredFailure(NSError *error) {
+    if ([error.domain isEqual:NSURLErrorDomain]) return error.code == NSURLErrorCancelled;
+    return [error.domain isEqual:@"WebKitErrorDomain"] && (error.code == 102 || error.code == 204);
+}
 - (void)webView:(WKWebView *)web didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
-    if (error.code != NSURLErrorCancelled && !TransferInterrupted(self, error)) [self fail:error.localizedDescription];
+    if (ignoredFailure(error) || TransferInterrupted(self, error)) return;
+    NSURL *url = error.userInfo[NSURLErrorFailingURLErrorKey];
+    if (![url isKindOfClass:NSURL.class]) url = [NSURL URLWithString:error.userInfo[NSURLErrorFailingURLStringErrorKey] ?: self.address];
+    ErrorPage *overlay = ErrorPageForFailure(error, url ?: web.URL);
+    overlay.beforeCommit = YES;
+    [self showError:overlay];
 }
 - (void)webView:(WKWebView *)web didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
-    [self webView:web didFailProvisionalNavigation:navigation withError:error];
+    if (ignoredFailure(error)) return;
+    [self showError:ErrorPageForFailure(error, web.URL)];
 }
+// Keep the view. WebKit keeps the back/forward list and relaunches on reload.
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)web {
-    [self fail:@"The web process stopped. Enter the address again to retry."];
+    self.playing = self.streaming = NO;
+    [self showError:ErrorPageForCrash(web.URL ?: [NSURL URLWithString:self.address])];
+}
+- (void)showError:(ErrorPage *)overlay {
+    if (![self.view isKindOfClass:WKWebView.class]) return;
+    WKWebView *web = (WKWebView *)self.view;
+    [self hideError];
+    [self.sitePopup close];
+    [self stopBackup];
+    self.generation++;
+    self.errorPage = overlay;
+    __weak BrowserPage *weak = self;
+    overlay.retry = ^{ [weak retryError]; };
+    overlay.frame = web.bounds;
+    [web addSubview:overlay positioned:NSWindowAbove relativeTo:nil];
+    if (overlay.failedURL.absoluteString.length) self.address = overlay.failedURL.absoluteString;
+    [self publish:overlay.failedURL.host ?: @"Page error" failed:YES];
+    if (smoke) dispatch_async(dispatch_get_main_queue(), ^{ checkSmoke(self, nil); });
+}
+- (void)hideError {
+    [self.errorPage removeFromSuperview];
+    self.errorPage = nil;
+}
+// Reload retries the address that failed. A provisional failure was never
+// committed, so loading it again adds the entry Chrome's error page held.
+- (void)retryError {
+    ErrorPage *overlay = self.errorPage;
+    if (!overlay || ![self.view isKindOfClass:WKWebView.class]) return;
+    WKWebView *web = (WKWebView *)self.view;
+    if (overlay.beforeCommit && overlay.failedURL) [web loadRequest:[NSURLRequest requestWithURL:overlay.failedURL]];
+    else [web reload];
+}
+// Back from a provisional failure returns to the document still committed below.
+- (BOOL)backFromError {
+    ErrorPage *overlay = self.errorPage;
+    if (!overlay.beforeCommit || !self.committed || ![self.view isKindOfClass:WKWebView.class]) return NO;
+    WKWebView *web = (WKWebView *)self.view;
+    if (!web.URL) return NO;
+    [web stopLoading];
+    [self hideError];
+    self.generation++;
+    self.address = web.URL.absoluteString;
+    [self publish:web.title.length ? web.title : (web.URL.host ?: @"New Tab") failed:NO];
+    return YES;
 }
 - (void)fail:(NSString *)message {
     [self detachWebView];
@@ -156,6 +222,10 @@ static void checkSmoke(BrowserPage *page, NSString *title);
 }
 - (void)webView:(WKWebView *)web decidePolicyForNavigationAction:(WKNavigationAction *)action
   decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
+    // The document this navigation commits starts with its own safety. See didCommit.
+    if (action.targetFrame.mainFrame) self.pendingUnsafe = ![action.request.HTTPMethod isEqual:@"GET"] ||
+        action.request.HTTPBody || action.request.HTTPBodyStream || action.shouldPerformDownload;
+
     self.generation++;
     if (!action.targetFrame.mainFrame || ![action.request.HTTPMethod isEqual:@"GET"] ||
         action.request.HTTPBody || action.request.HTTPBodyStream || action.shouldPerformDownload ||
@@ -183,6 +253,31 @@ static NSURL *webURL(NSString *input) {
     NSURLComponents *search = [NSURLComponents componentsWithString:@"https://www.google.com/search"];
     search.queryItems = @[[NSURLQueryItem queryItemWithName:@"q" value:input]];
     return search.URL;
+}
+
+// The smoke test may load its own loopback server. Nothing else leaves the process.
+static BOOL loopbackFixture(NSString *text) {
+    return smoke && [text hasPrefix:@"http://127.0.0.1:"];
+}
+
+// Session history staged by the coordinator for the next open of a tab.
+static NSMutableDictionary<NSNumber *, NSArray *> *stagedHistory;
+void web_stage_history(uint64_t tab, const char *url, const uint8_t *bytes, size_t length) {
+    if (!stagedHistory) stagedHistory = [NSMutableDictionary dictionary];
+    stagedHistory[@(tab)] = @[@(url), [NSData dataWithBytes:bytes length:length]];
+}
+// Restore WebKit's back/forward list instead of a plain load. WebKit then
+// loads the current entry. Only an exact match for the reopened address applies.
+static BOOL restoreHistory(BrowserPage *page, WKWebView *web, NSString *address) {
+    NSArray *staged = stagedHistory[@(page.tab)];
+    [stagedHistory removeObjectForKey:@(page.tab)];
+    if (![staged.firstObject isEqual:address]) return NO;
+    if (@available(macOS 12.0, *)) {
+        web.interactionState = staged.lastObject;
+        if ([web.backForwardList.currentItem.URL.absoluteString isEqual:address]) return YES;
+        [web stopLoading];
+    }
+    return NO;
 }
 
 void page_open(uint64_t tab, uint64_t load, const char *raw) {
@@ -226,13 +321,14 @@ void page_open(uint64_t tab, uint64_t load, const char *raw) {
     page.view = web;
     [web addObserver:page forKeyPath:@"URL" options:0 context:nil];
     [web addObserver:page forKeyPath:@"title" options:0 context:nil];
+    if (restoreHistory(page, web, text)) return;
     if (smoke && [text hasPrefix:@"https://reader.invalid/"]) {
         NSString *body = [text hasSuffix:@"edit"] ? @"<textarea>unfinished</textarea>" : @"<article style='height:5000px'>Study</article>";
         [web loadHTMLString:[@"<!doctype html><title>Reading</title>" stringByAppendingString:body]
             baseURL:[NSURL URLWithString:text]];
         return;
     }
-    if (smoke) {
+    if (smoke && !loopbackFixture(text)) {
         [web loadHTMLString:@"<title>Offline test</title><div contenteditable=true id=prompt-textarea>Offline draft</div>" baseURL:[NSURL URLWithString:@"https://chatgpt.com/c/offline-test"]];
         return;
     }
@@ -324,16 +420,31 @@ uint32_t page_activity(uint64_t load) {
     return flags;
 }
 
-typedef void (*WebReady)(uint64_t, uint64_t, const char *, double, double, double, bool);
+typedef void (*WebReady)(uint64_t, uint64_t, const char *, double, double, double, bool,
+                         const uint8_t *, size_t, const char *, const char *);
+
+static NSString *historyList(NSArray<WKBackForwardListItem *> *items) {
+    NSMutableArray *urls = [NSMutableArray array];
+    for (WKBackForwardListItem *item in items) [urls addObject:item.URL.absoluteString ?: @""];
+    return [urls componentsJoinedByString:@"\n"];
+}
+
+// Session history must be captured whole or the page stays loaded.
+static NSData *sessionHistory(WKWebView *web) API_AVAILABLE(macos(12.0)) {
+    WKBackForwardList *list = web.backForwardList;
+    if (!list.backList.count && !list.forwardList.count) return NSData.data;
+    if (list.backList.count + list.forwardList.count >= 100 || ![list.currentItem.URL isEqual:web.URL]) return nil;
+    id state = web.interactionState;
+    return [state isKindOfClass:NSData.class] && [state length] ? state : nil;
+}
 
 static BOOL canProbe(BrowserPage *page, uint64_t generation) {
     if (!page || pages[@(page.load)] != page || page.generation != generation ||
-        ![page.view isKindOfClass:WKWebView.class] || page.view.superview ||
+        ![page.view isKindOfClass:WKWebView.class] || page.view.superview || page.errorPage ||
         page.unsafeNavigation || !page.finished || page.saving || page.backupChat ||
         page_activity(page.load)) return NO;
     WKWebView *web = (WKWebView *)page.view;
-    return !web.canGoBack && !web.canGoForward && [web.URL.absoluteString isEqual:page.address] &&
-        [web.URL.scheme isEqual:@"https"];
+    return [web.URL.absoluteString isEqual:page.address] && [web.URL.scheme isEqual:@"https"];
 }
 
 // Certification exists only on the synchronous callback stack. Loading a new
@@ -359,10 +470,14 @@ void web_probe(uint64_t load, bool simulate, WebReady ready) {
                     if (error || !canProbe(page, generation) || ![value isKindOfClass:NSArray.class] ||
                         [value count] != 3 || ![value[0] isEqual:page.address] ||
                         ![value[1] isKindOfClass:NSNumber.class] || ![value[2] isKindOfClass:NSNumber.class]) return;
+                    NSData *history = sessionHistory(web);
+                    if (!history) return;
                     page.approvedGeneration = generation;
                     page.approved = YES;
                     ready(page.tab, load, page.address.UTF8String, [value[1] doubleValue],
-                          [value[2] doubleValue], web.pageZoom, simulate);
+                          [value[2] doubleValue], web.pageZoom, simulate, history.length ? history.bytes : NULL,
+                          history.length, historyList(web.backForwardList.backList).UTF8String,
+                          historyList(web.backForwardList.forwardList).UTF8String);
                     page.approved = NO;
                 }];
         }];
@@ -422,10 +537,48 @@ void page_close(uint64_t load) {
     [pages removeObjectForKey:@(load)];
 }
 
+// A typed address keeps the live WebKit view and its back/forward list. The
+// coordinator's fresh load ID retires callbacks for the previous address.
+void page_navigate(uint64_t tab, uint64_t from, uint64_t to, const char *raw) {
+    BrowserPage *page = pages[@(from)];
+    NSString *text = [@(raw) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    BOOL local = [text hasPrefix:@"/"] || [text hasPrefix:@"file:"] || [text isEqual:@"about:blank"] || !text.length;
+    NSURL *url = local ? nil : webURL(text);
+    BOOL offline = smoke && !loopbackFixture(text) && ![text hasPrefix:@"https://reader.invalid/"];
+    if (!url || offline || page.tab != tab || ![page.view isKindOfClass:WKWebView.class]) {
+        page_close(from);
+        page_open(tab, to, raw);
+        return;
+    }
+    WKWebView *web = (WKWebView *)page.view;
+    [pages removeObjectForKey:@(from)];
+    page.load = to;
+    pages[@(to)] = page;
+    page.generation++;
+    page.finished = page.approved = NO;
+    [page.sitePopup close];
+    [page stopBackup];
+    [page hideError];
+    page.address = url.absoluteString;
+    if (smoke && [text hasPrefix:@"https://reader.invalid/"]) {
+        // Simulated responses create real history entries without a network.
+        if (@available(macOS 12.0, *))
+            [web loadSimulatedRequest:[NSURLRequest requestWithURL:url]
+                responseHTMLString:@"<!doctype html><title>Reading</title><article style='height:5000px'>Study</article>"];
+        return;
+    }
+    [web loadRequest:[NSURLRequest requestWithURL:url]];
+}
+
 void page_control(uint64_t load, int action) {
-    NSView *view = pages[@(load)].view;
+    BrowserPage *page = pages[@(load)];
+    NSView *view = page.view;
     if (![view isKindOfClass:WKWebView.class]) return;
     WKWebView *web = (WKWebView *)view;
+    if (page.errorPage) {
+        if (action == 0) { [page retryError]; return; }
+        if (action < 0 && [page backFromError]) return;
+    }
     if (action == 0) [web reload];
     else if (action < 0 && web.canGoBack) [web goBack];
     else if (action > 0 && web.canGoForward) [web goForward];
@@ -709,13 +862,18 @@ static void checkProtectedField(BrowserPage *page, NSString *chat, ShellView *sh
             });
         }];
 }
+static BOOL startNavigationOnce(void);
 static void finishSmoke(int code) {
+    // The address navigation stage runs after every earlier stage has passed.
+    if (!code && startNavigationOnce()) return;
     result = code;
     [NSApp stop:nil];
     [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
         location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil
         subtype:0 data1:0 data2:0] atStart:NO];
 }
+
+#import "NavigationSmoke.h"
 
 static void checkWebIdle(BrowserPage *page) {
     if (![page.address hasPrefix:@"https://reader.invalid/"]) return;
@@ -770,9 +928,11 @@ static void checkWebIdle(BrowserPage *page) {
 }
 
 // Exercise a real WebKit process, a PDFKit view and the Rust coordinator
-// without network access, credentials or a visible window.
+// without external network access, credentials or a visible window. Address
+// navigation uses only a loopback server owned by this process.
 static void checkSmoke(BrowserPage *page, NSString *title) {
     if (![page.view isKindOfClass:WKWebView.class]) return;
+    if (navTest) { checkNavigation(page); return; }
     if (webTest) { checkWebIdle(page); return; }
     if (!activeRules) { finishSmoke(5); return; }
     if (![title isEqual:@"Offline test"]) {
@@ -954,7 +1114,7 @@ static void checkPDF(ShellView *shell, NSView *original) {
     command(@"menus");
     command(@"window");
     if (smoke) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20*NSEC_PER_SEC),dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45*NSEC_PER_SEC),dispatch_get_main_queue(), ^{
             fprintf(stderr,"Timed out waiting for WebKit\n"); finishSmoke(1);
         });
         WKWebViewConfiguration *config = [WKWebViewConfiguration new];

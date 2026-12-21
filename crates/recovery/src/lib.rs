@@ -119,7 +119,15 @@ impl ReadingPosition {
     }
 }
 
-/// Engine-owned navigation information. The adapter must exclude credentials and form data.
+/// Session history kept per checkpoint. Chrome keeps 50 entries per tab.
+pub const MAX_HISTORY_ENTRIES: usize = 100;
+/// WebKit reported about 1 KB for four short local entries.
+pub const MAX_INTERACTION_BYTES: usize = 1024 * 1024;
+
+/// Engine-owned navigation information. The adapter must exclude credentials.
+/// `back` and `forward` list addresses oldest first. `interaction` is the
+/// engine's opaque session history (WebKit `interactionState`). It can hold
+/// per-entry form state, so it lives only in the encrypted, session-scoped store.
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct NavigationState {
     pub back: Vec<String>,
@@ -129,6 +137,54 @@ pub struct NavigationState {
     pub scroll_y: f64,
     pub zoom: f64,
     pub pdf_page: Option<u32>,
+    #[serde(default, with = "hex_bytes", skip_serializing_if = "Option::is_none")]
+    pub interaction: Option<Vec<u8>>,
+}
+
+impl NavigationState {
+    pub fn valid(&self) -> bool {
+        let address = |url: &String| !url.is_empty() && !url.chars().any(char::is_control);
+        self.scroll_x.is_finite()
+            && self.scroll_y.is_finite()
+            && self.zoom.is_finite()
+            && self.zoom > 0.0
+            && address(&self.current)
+            && self.back.len() + self.forward.len() < MAX_HISTORY_ENTRIES
+            && self.back.iter().chain(&self.forward).all(address)
+            && self
+                .interaction
+                .as_ref()
+                .is_none_or(|data| !data.is_empty() && data.len() <= MAX_INTERACTION_BYTES)
+    }
+}
+
+// Hex keeps the opaque blob compact inside the JSON payload.
+mod hex_bytes {
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(data: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
+        match data {
+            Some(bytes) => {
+                let text: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                s.serialize_some(&text)
+            }
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
+        let Some(text) = Option::<String>::deserialize(d)? else {
+            return Ok(None);
+        };
+        if text.len() % 2 != 0 || !text.is_ascii() {
+            return Err(D::Error::custom("invalid hex"));
+        }
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).map_err(D::Error::custom))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -443,11 +499,7 @@ impl<K: KeyProvider> RecoveryStore<K> {
         sequence: Option<u64>,
         state: NavigationState,
     ) -> Result<(), Error> {
-        if !state.scroll_x.is_finite()
-            || !state.scroll_y.is_finite()
-            || !state.zoom.is_finite()
-            || state.zoom <= 0.0
-        {
+        if !state.valid() {
             return Err(Error::Invalid);
         }
         let mut session = self.read()?;
@@ -484,7 +536,7 @@ impl<K: KeyProvider> RecoveryStore<K> {
             .read()?
             .navigation
             .remove(&page_index(page))
-            .filter(|r| r.revision == revision.0)
+            .filter(|r| r.revision == revision.0 && r.state.valid())
             .map(|r| r.state))
     }
 
