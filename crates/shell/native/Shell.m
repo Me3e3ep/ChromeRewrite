@@ -324,12 +324,14 @@ static NSArray<NSImage *> *serviceIcons(void) {
 }
 
 #import "ShortcutTile.h"
+static NSString *const ShortcutsChanged=@"ShellShortcutsChanged";
 @interface NewTabView : NSView
 @property(nonatomic,weak) ShellView *shell;
 @property(nonatomic,strong) NSUserDefaults *shortcutDefaults;
 @property(nonatomic,strong) NSScrollView *shortcutScroll;
 @property(nonatomic,strong) ShortcutDocument *shortcutDocument;
 @property(nonatomic,copy) NSDictionary *removedShortcut;
+@property(nonatomic,copy) NSArray *renderedShortcuts, *undoSnapshot;
 @property(nonatomic) NSUInteger removedIndex;
 @end
 @implementation NewTabView
@@ -437,12 +439,28 @@ static NSString *shortcutURL(NSString *input) {
         !parts.host.length || parts.user.length || parts.password.length) return nil;
     return parts.URL.absoluteString;
 }
+-(void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self]; }
+-(void)shortcutsChanged:(NSNotification *)note {
+    if (!NSThread.isMainThread) {
+        __weak NewTabView *weakSelf=self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf syncShortcuts]; });
+    } else [self syncShortcuts];
+}
+-(void)syncShortcuts {
+    NSArray *items=[self shortcutItems];
+    BOOL expiredUndo=self.removedShortcut && ![items isEqual:self.undoSnapshot];
+    if (expiredUndo) { self.removedShortcut=nil; self.undoSnapshot=nil; }
+    if (expiredUndo || ![items isEqual:self.renderedShortcuts]) {
+        [self rebuildShortcuts]; [self setNeedsLayout:YES]; [self setNeedsDisplay:YES];
+    }
+}
 -(NSMutableArray *)shortcutItems {
     return [[self.shortcutDefaults arrayForKey:@"ShellNewTabShortcuts"] mutableCopy] ?: [NSMutableArray array];
 }
 -(void)saveShortcuts:(NSArray *)items {
     [self.shortcutDefaults setObject:items forKey:@"ShellNewTabShortcuts"];
-    [self rebuildShortcuts]; [self setNeedsLayout:YES]; [self setNeedsDisplay:YES];
+    [NSNotificationCenter.defaultCenter postNotificationName:ShortcutsChanged object:self.shortcutDefaults];
+    [self syncShortcuts];
 }
 -(NSModalResponse)runShortcutAlert:(NSAlert *)alert { return [alert runModal]; }
 -(void)shortcutFormAtIndex:(NSInteger)index {
@@ -467,11 +485,10 @@ static NSString *shortcutURL(NSString *input) {
         // Re-read after the modal loop so another new-tab window cannot lose changes.
         NSMutableArray *current=[self shortcutItems];
         if (item) {
-            NSUInteger position=(index<(NSInteger)current.count && [current[index] isEqual:item]) ? (NSUInteger)index : [current indexOfObject:item];
-            if (position==NSNotFound) return;
+            if (index>=(NSInteger)current.count || ![current[index] isEqual:item]) return;
+            NSUInteger position=(NSUInteger)index;
             current[position]=replacement;
         } else [current addObject:replacement];
-        self.removedShortcut=nil;
         [self saveShortcuts:current]; return;
     }
 }
@@ -491,13 +508,14 @@ static NSString *shortcutURL(NSString *input) {
     NSUInteger index=[self indexForShortcutMenuItem:item];
     if (index==NSNotFound) return;
     self.removedShortcut=items[index]; self.removedIndex=index;
-    [items removeObjectAtIndex:index]; [self saveShortcuts:items];
+    [items removeObjectAtIndex:index]; self.undoSnapshot=items; [self saveShortcuts:items];
 }
 -(void)undoShortcutRemoval:(id)sender {
     if (!self.removedShortcut) return;
     NSMutableArray *items=[self shortcutItems];
+    if (![items isEqual:self.undoSnapshot]) { [self syncShortcuts]; return; }
     [items insertObject:self.removedShortcut atIndex:MIN(self.removedIndex,items.count)];
-    self.removedShortcut=nil; [self saveShortcuts:items];
+    self.removedShortcut=nil; self.undoSnapshot=nil; [self saveShortcuts:items];
 }
 -(NSMenu *)shortcutMenuForIndex:(NSInteger)index {
     NSArray *items=[self shortcutItems];
@@ -509,7 +527,14 @@ static NSString *shortcutURL(NSString *input) {
     }
     return menu;
 }
+-(BOOL)currentTile:(ShortcutTile *)tile {
+    NSArray *items=[self shortcutItems];
+    NSInteger index=tile.tag;
+    return index>=0 && index<(NSInteger)items.count && [items[index] isEqual:tile.shortcutItem];
+}
 -(void)shortcutMenu:(NSButton *)sender {
+    ShortcutTile *tile=(ShortcutTile *)sender.superview;
+    if (![tile isKindOfClass:ShortcutTile.class] || ![self currentTile:tile]) { [self syncShortcuts]; return; }
     NSMenu *menu=[self shortcutMenuForIndex:sender.tag];
     [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0,NSMinY(sender.bounds)) inView:sender];
 }
@@ -518,20 +543,22 @@ static NSString *shortcutURL(NSString *input) {
     [self.shell performSelector:@selector(navigate:) withObject:sender];
 }
 -(void)openShortcut:(NSButton *)sender {
-    NSArray *items=[self shortcutItems];
-    NSInteger index=sender.tag;
-    if (index<0 || index>=(NSInteger)items.count) return;
-    self.shell.address.stringValue=items[index][@"url"];
+    if (![sender isKindOfClass:ShortcutTile.class] || ![self currentTile:(ShortcutTile *)sender]) {
+        [self syncShortcuts]; return;
+    }
+    self.shell.address.stringValue=((ShortcutTile *)sender).shortcutItem[@"url"];
     [self.shell performSelector:@selector(navigate:) withObject:sender];
 }
 -(void)rebuildShortcuts {
     for (NSView *v in self.shortcutDocument.subviews.copy) [v removeFromSuperview];
     NSArray *items=[self shortcutItems];
+    self.renderedShortcuts=items;
     for (NSUInteger i=0;i<=items.count;i++) {
         BOOL add=i==items.count;
         ShortcutTile *tile=[[ShortcutTile alloc] initWithFrame:NSZeroRect];
         tile.bordered=NO; tile.title=@""; tile.tag=add ? -1 : (NSInteger)i;
         tile.addTile=add;
+        if (!add) tile.shortcutItem=items[i];
         NSString *name=add ? @"Add shortcut" : items[i][@"name"];
         tile.shortcutName=name; tile.accessibilityLabel=name;
         tile.target=self; tile.action=add ? @selector(addShortcut:) : @selector(openShortcut:);
@@ -645,6 +672,8 @@ static NSString *shortcutURL(NSString *input) {
             [self addSubview:b];
         }
         [self rebuildShortcuts];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(shortcutsChanged:) name:ShortcutsChanged object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(shortcutsChanged:) name:NSUserDefaultsDidChangeNotification object:nil];
     } return self;
 }
 -(void)openLinks:(NSButton *)sender {

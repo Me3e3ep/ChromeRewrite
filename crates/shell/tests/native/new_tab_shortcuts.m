@@ -65,6 +65,36 @@ int main(void) {
     ShellSetCommandSink(recordNavigation);
     [(ShortcutTile *)page.shortcutDocument.subviews[1] performClick:nil];
     assert([lastNavigation hasPrefix:@"nav\t1\t1\t"] && [lastNavigation hasSuffix:encode(@"https://example.net")]);
+    NSWindow *otherWindow=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,800,700)
+        styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    ShellView *otherShell=[[ShellView alloc] initWithFrame:otherWindow.contentView.bounds];
+    otherWindow.contentView=otherShell;
+    [otherShell apply:@[@"S",@"2",@"2",@"2|4e657720546162|61626f75743a626c616e6b||"]];
+    TestNewTab *other=[[TestNewTab alloc] initWithFrame:otherShell.content.bounds shortcutDefaults:defaults];
+    [otherShell.content addSubview:other];
+    [other layout];
+    ShortcutTile *staleTile=(ShortcutTile *)other.shortcutDocument.subviews[0];
+    NSMenu *staleMenu=[other shortcutMenuForIndex:0];
+    menu=[page shortcutMenuForIndex:0];
+    [menu performActionForItemAtIndex:1];
+    assert([other shortcutItems].count==1);
+    assert(![other currentTile:staleTile]);
+    lastNavigation=nil;
+    [other openShortcut:staleTile];
+    [other removeShortcut:staleMenu.itemArray[1]];
+    [other editShortcut:staleMenu.itemArray[0]];
+    assert(!lastNavigation && [other shortcutItems].count==1);
+    [page undoShortcutRemoval:nil];
+    assert([other shortcutItems].count==2);
+    menu=[page shortcutMenuForIndex:0];
+    [menu performActionForItemAtIndex:1];
+    assert(page.removedShortcut);
+    NSMutableArray *changed=[other shortcutItems];
+    [changed addObject:@{@"name":@"Elsewhere",@"url":@"https://example.edu"}];
+    [other saveShortcuts:changed];
+    assert(!page.removedShortcut);
+    [page undoShortcutRemoval:nil];
+    assert([page shortcutItems].count==2);
     ShellSetCommandSink(NULL);
 
     if (getenv("SHELL_PREVIEW_DIR")) {

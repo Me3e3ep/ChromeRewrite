@@ -1,6 +1,7 @@
 // Shortcut tiles draw locally and keep their menu separate from the open action.
 @interface ShortcutTile : NSButton
 @property(nonatomic,copy) NSString *shortcutName;
+@property(nonatomic,copy) NSDictionary *shortcutItem;
 @property(nonatomic) BOOL addTile, hovered;
 @property(nonatomic,strong) NSButton *menuButton;
 @end
@@ -29,7 +30,7 @@
     NSMutableParagraphStyle *style=[NSMutableParagraphStyle new];
     style.alignment=NSTextAlignmentCenter; style.lineBreakMode=NSLineBreakByTruncatingTail;
     NSDictionary *attrs=@{NSFontAttributeName:[NSFont systemFontOfSize:13],NSForegroundColorAttributeName:NSColor.whiteColor,NSParagraphStyleAttributeName:style};
-    [(self.addTile ? @"Add shortcut" : self.shortcutName ?: @"") drawWithRect:NSMakeRect(4,60,w-8,20)
+    [(self.addTile ? @"Add shortcut" : self.shortcutName ?: @"") drawWithRect:NSMakeRect(4,63,w-8,20)
         options:NSStringDrawingTruncatesLastVisibleLine attributes:attrs];
 }
 @end
