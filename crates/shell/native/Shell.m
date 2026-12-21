@@ -114,11 +114,16 @@ static NSImage *bookmarkFolderIcon(void) {
 @implementation TabStripView
 -(void)mouseDown:(NSEvent *)event { [self.window performWindowDragWithEvent:event]; }
 @end
-static NSString *hoverTitle(NSString *title, NSString *site) {
+static NSString *hoverTitle(NSString *title, NSString *site, NSString *localName) {
+    if (localName.length) {
+        NSString *name=localName.lastPathComponent;
+        return [name rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"\\/?#@="]].location==NSNotFound ? name : @"Local document";
+    }
     if (!title.length) return @"New Tab";
-    // Titles sometimes fall back to a URL or a local path.
-    if ([title containsString:@"://"] || [title hasPrefix:@"/"] || [title hasPrefix:@"file:"])
-        return site.length ? site : @"Local document";
+    // A page title can embed a URL or path anywhere, including after a label.
+    NSCharacterSet *sensitive=[NSCharacterSet characterSetWithCharactersInString:@"\\/?#@="];
+    if ([title rangeOfCharacterFromSet:sensitive].location!=NSNotFound)
+        return site.length ? site : @"New Tab";
     return title;
 }
 @interface ShellView (HoverCards)
@@ -127,7 +132,7 @@ static NSString *hoverTitle(NSString *title, NSString *site) {
 @end
 @interface TabButton : NSButton
 @property(nonatomic,weak) ShellView *shell;
-@property(nonatomic,copy) NSString *tid, *gid, *siteLabel;
+@property(nonatomic,copy) NSString *tid, *gid, *siteLabel, *localName;
 @property(nonatomic,strong) NSImage *siteImage;
 @property(nonatomic,strong) NSColor *groupColor;
 @property(nonatomic) BOOL hovered;
@@ -883,7 +888,7 @@ static CGFloat chipWidth(NSString *name) {
     if (self.hoverTab!=tab || !tab.hovered || tab.animationGhost || !self.window.isKeyWindow ||
         ![self.strip.subviews containsObject:tab] || NSIsEmptyRect([tab convertRect:tab.bounds toView:self.viewport]) ||
         !NSIntersectsRect([tab convertRect:tab.bounds toView:self.viewport],self.viewport.bounds)) return;
-    NSString *title=hoverTitle(tab.title,tab.siteLabel);
+    NSString *title=hoverTitle(tab.title,tab.siteLabel,tab.localName);
     CGFloat width=260, height=70;
     NSView *content=[[NSView alloc] initWithFrame:NSMakeRect(0,0,width,height)];
     content.wantsLayer=YES;
@@ -946,6 +951,7 @@ static CGFloat chipWidth(NSString *name) {
         TabButton *b=[[TabButton alloc] initWithFrame:NSMakeRect(x,0,width,34)];
         b.shell=self; b.tid=t[0]; b.gid=t[5]; NSURL *url=[NSURL URLWithString:t[2]];
         b.siteImage=siteIcon(url);
+        if (url.isFileURL) b.localName=url.lastPathComponent.length ? url.lastPathComponent : @"Local document";
         b.siteLabel=([url.scheme.lowercaseString isEqual:@"https"] || [url.scheme.lowercaseString isEqual:@"http"]) && url.host.length ? url.host :
             [url.scheme.lowercaseString isEqual:@"file"] ? @"Local document" : @"New tab";
         b.separator=(i+1<self.tabs.count && ![self.tabs[i+1][0] isEqual:self.selected]); b.title=[t[1] length] ? t[1] : @"New Tab";

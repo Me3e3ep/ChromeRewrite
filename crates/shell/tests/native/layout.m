@@ -240,9 +240,14 @@ int main(void) {
             [shell setNavigationBack:NO forward:NO loading:NO reload:NO];
             assert(!back.enabled && !forward.enabled && !reload.enabled);
         }
-        assert([hoverTitle(@"/Users/test/private.pdf",@"Local document") isEqual:@"Local document"]);
-        assert([hoverTitle(@"https://example.test/private?q=secret",@"example.test") isEqual:@"example.test"]);
-        assert([hoverTitle(@"Research notes",@"example.test") isEqual:@"Research notes"]);
+        assert([hoverTitle(@"/Users/test/private.pdf",@"Local document",nil) isEqual:@"Local document"]);
+        assert([hoverTitle(@"https://example.test/private?q=secret",@"example.test",nil) isEqual:@"example.test"]);
+        assert([hoverTitle(@"Research notes",@"example.test",nil) isEqual:@"Research notes"]);
+        assert([hoverTitle(@"Report — /Users/name/private.pdf",@"Local document",@"private.pdf") isEqual:@"private.pdf"]);
+        assert([hoverTitle(@"Report — /Users/name/private.pdf",@"example.test",nil) isEqual:@"example.test"]);
+        assert([hoverTitle(@"Report https://user:password@example.test/path?q=secret",@"example.test",nil) isEqual:@"example.test"]);
+        assert([hoverTitle(@"Report — example.test?token=secret",@"example.test",nil) isEqual:@"example.test"]);
+        assert([hoverTitle(@"Report C:\\Users\\name\\file.pdf",@"example.test",nil) isEqual:@"example.test"]);
         ShellView *hoverShell=[[ShellView alloc] initWithFrame:NSMakeRect(0,0,440,300)];
         [hoverShell dismissHover];
         assert(!hoverShell.hoverPanel);
