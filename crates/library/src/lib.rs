@@ -9,6 +9,7 @@ use std::{
 };
 use url::Url;
 
+pub mod api;
 mod html;
 mod manage;
 pub use html::parse_bookmarks_html;

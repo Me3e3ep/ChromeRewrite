@@ -482,6 +482,16 @@ impl Library {
         Ok(out)
     }
 
+    /// The parent of a bookmark: `None` if it does not exist, `Some(None)` at the top level.
+    pub fn bookmark_parent(&self, id: i64) -> Result<Option<Option<i64>>> {
+        Ok(self
+            .db
+            .query_row("SELECT parent FROM bookmarks WHERE id=?", [id], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
     /// Change a bookmark's title, and its URL unless it is a folder.
     pub fn update_bookmark(&mut self, id: i64, title: &str, url: Option<&str>) -> Result<()> {
         let folder = is_folder(&self.db, id)?;
