@@ -643,7 +643,9 @@ static NSUInteger dropIndex(ShellView *shell, CGFloat x, NSString *skipTab, NSSt
 static CGFloat chipWidth(NSString *name) {
     return MIN(110,MAX(30,ceil([name sizeWithAttributes:@{NSFontAttributeName:[NSFont systemFontOfSize:12]}].width)+20));
 }
+#import "TabSearch.h"
 @interface ShellView ()
+@property(nonatomic,strong) TabSearchController *tabSearchController;
 @property(nonatomic,strong) StripViewport *viewport;
 @property(nonatomic,strong) NSView *suggestionPanel;
 @property(nonatomic,copy) NSArray *suggestions;
@@ -987,6 +989,7 @@ static CGFloat chipWidth(NSString *name) {
     }
     if (![old isEqual:self.selected]) [self hideSuggestions];
     self.tabs=tabs;
+    if (self.tabSearchController.popover.shown) [self.tabSearchController refresh];
     NSString *url=@"";
     for (NSArray *t in tabs) if ([t[0] isEqual:self.selected]) url=t[2];
     BOOL site=url.length && ![url isEqual:@"about:blank"];
@@ -1079,12 +1082,13 @@ static CGFloat chipWidth(NSString *name) {
     [self.tabGroupsMenu popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:sender];
 }
 -(void)searchTabs:(id)sender {
-    NSMenu *menu=[NSMenu new];
-    for (NSArray *t in self.tabs) {
-        NSMenuItem *item=[[NSMenuItem alloc] initWithTitle:[t[1] length] ? t[1] : @"New Tab" action:@selector(chooseTab:) keyEquivalent:@""];
-        item.target=self; item.representedObject=t[0]; [menu addItem:item];
+    [self dismissHover];
+    [self hideSuggestions];
+    if (!self.tabSearchController) {
+        self.tabSearchController=[TabSearchController new];
+        self.tabSearchController.shell=self;
     }
-    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0,0) inView:sender];
+    [self.tabSearchController show:self.tabSearch];
 }
 -(void)chooseTab:(NSMenuItem *)item {
     self.stripFocus=YES; self.focusedGroup=nil; [self.window makeFirstResponder:self];
@@ -1465,6 +1469,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
         if ([c isEqual:@"l"]) { self.stripFocus=NO; [self.window makeFirstResponder:self.address]; [self.address selectText:nil]; return YES; }
     }
     if (f==(NSEventModifierFlagCommand|NSEventModifierFlagShift)) {
+        if ([c isEqual:@"a"]) { [self searchTabs:self.tabSearch]; return YES; }
         if ([c isEqual:@"t"]) { emit(@[@"reopen"]); return YES; }
         if (!self.stripFocus || self.window.firstResponder!=self) return NO;
         int delta=e.keyCode==123 ? -1 : e.keyCode==124 ? 1 : 0;
