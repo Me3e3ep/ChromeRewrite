@@ -39,3 +39,24 @@ fn native_library_windows() {
     assert!(run.status().unwrap().success());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_tab_search() {
+    let dir = std::env::temp_dir().join(format!("shell-tab-search-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("tab-search");
+    let status = std::process::Command::new("xcrun")
+        .args(["clang", "-fobjc-arc", "-fblocks", "-framework", "AppKit"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native/tab_search.m"
+        ))
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(std::process::Command::new(exe).status().unwrap().success());
+    std::fs::remove_dir_all(dir).unwrap();
+}
