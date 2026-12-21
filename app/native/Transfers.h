@@ -506,6 +506,16 @@ static void transferClick(WKWebView *web, NSString *ids, dispatch_block_t then) 
 
 static void TransferSmoke(ShellView *shell) {
     TransferCenter *center = TransferCenter.shared;
+    // Exercise the actual delegate path for a converted download. A subsequent
+    // failure must not consume a marker left behind by the previous navigation.
+    BrowserPage *probe = [BrowserPage new];
+    NSError *interrupted = [NSError errorWithDomain:@"WebKitErrorDomain" code:102 userInfo:nil];
+    [center.converting addObject:probe];
+    [probe webView:nil didFailProvisionalNavigation:nil withError:interrupted];
+    if ([center.converting containsObject:probe] || TransferInterrupted(probe, interrupted) ||
+        ignoredFailure([NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotConnectToHost userInfo:nil])) {
+        transferFail(39); return;
+    }
     // Pure naming rules first.
     if (![TransferSafeName(@"../../.hidden\x01name.pdf") isEqual:@"hidden_name.pdf"] ||
         ![TransferSafeName(@"  ") isEqual:@"download"] ||

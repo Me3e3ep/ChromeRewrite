@@ -78,6 +78,7 @@ void user_notice(const char *message) {
 static NSMutableDictionary<NSNumber *, BrowserPage *> *pages;
 static NSMutableDictionary<NSString *, NSWindow *> *windows;
 static void checkSmoke(BrowserPage *page, NSString *title);
+static BOOL ignoredFailure(NSError *error);
 #import "Transfers.h"
 
 @implementation BrowserPage
@@ -158,7 +159,7 @@ static BOOL ignoredFailure(NSError *error) {
     return [error.domain isEqual:@"WebKitErrorDomain"] && (error.code == 102 || error.code == 204);
 }
 - (void)webView:(WKWebView *)web didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
-    if (ignoredFailure(error) || TransferInterrupted(self, error)) return;
+    if (TransferInterrupted(self, error) || ignoredFailure(error)) return;
     NSURL *url = error.userInfo[NSURLErrorFailingURLErrorKey];
     if (![url isKindOfClass:NSURL.class]) url = [NSURL URLWithString:error.userInfo[NSURLErrorFailingURLStringErrorKey] ?: self.address];
     ErrorPage *overlay = ErrorPageForFailure(error, url ?: web.URL);
