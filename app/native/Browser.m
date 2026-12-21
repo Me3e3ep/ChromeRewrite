@@ -75,6 +75,7 @@ void user_notice(const char *message) {
 static NSMutableDictionary<NSNumber *, BrowserPage *> *pages;
 static NSMutableDictionary<NSString *, NSWindow *> *windows;
 static void checkSmoke(BrowserPage *page, NSString *title);
+#import "Transfers.h"
 
 @implementation BrowserPage
 - (void)popoverDidClose:(NSNotification *)note {
@@ -140,7 +141,7 @@ static void checkSmoke(BrowserPage *page, NSString *title);
     [self publish:web.title.length ? web.title : (web.URL.host ?: @"New Tab") failed:NO visit:YES];
 }
 - (void)webView:(WKWebView *)web didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
-    if (error.code != NSURLErrorCancelled) [self fail:error.localizedDescription];
+    if (error.code != NSURLErrorCancelled && !TransferInterrupted(self, error)) [self fail:error.localizedDescription];
 }
 - (void)webView:(WKWebView *)web didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     [self webView:web didFailProvisionalNavigation:navigation withError:error];
@@ -159,6 +160,7 @@ static void checkSmoke(BrowserPage *page, NSString *title);
     if (!action.targetFrame.mainFrame || ![action.request.HTTPMethod isEqual:@"GET"] ||
         action.request.HTTPBody || action.request.HTTPBodyStream || action.shouldPerformDownload ||
         self.finished) self.unsafeNavigation = YES;
+    if (TransferDecideAction(self, action, decide)) return;
     NSString *scheme = action.request.URL.scheme.lowercaseString;
     BOOL ok = [@[@"http", @"https", @"about"] containsObject:scheme];
     if (ok && !action.targetFrame) {
@@ -220,6 +222,7 @@ void page_open(uint64_t tab, uint64_t load, const char *raw) {
     if (activeRules) [config.userContentController addContentRuleList:activeRules];
     WKWebView *web = [[WKWebView alloc] initWithFrame:NSMakeRect(0,0,800,600) configuration:config];
     web.navigationDelegate = page;
+    TransferAttach(page, web);
     page.view = web;
     [web addObserver:page forKeyPath:@"URL" options:0 context:nil];
     [web addObserver:page forKeyPath:@"title" options:0 context:nil];
@@ -313,6 +316,7 @@ uint32_t page_activity(uint64_t load) {
     if (![page.view isKindOfClass:WKWebView.class]) return 0;
     WKWebView *web = (WKWebView *)page.view;
     uint32_t flags = (page.playing ? 1 : 0) | (web.loading ? 4 : 0) | (page.streaming ? 8 : 0);
+    flags |= TransferActivity(load);
     if (@available(macOS 12.0, *)) {
         if (web.cameraCaptureState != WKMediaCaptureStateNone ||
             web.microphoneCaptureState != WKMediaCaptureStateNone) flags |= 2;
@@ -759,7 +763,7 @@ static void checkWebIdle(BrowserPage *page) {
                 completionHandler:^(id rejected, NSError *err) {
                     if (err || ![rejected boolValue]) { finishSmoke(26); return; }
                     puts("Web idle checks passed including stale probe, editor and media protection, release, scroll and zoom");
-                    finishSmoke(0);
+                    TransferSmoke(shell);
                 }];
         }];
     }

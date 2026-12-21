@@ -19,12 +19,21 @@ pub struct Activity {
     pub playing: bool,
     pub call: bool,
     pub sharing: bool,
+    /// A download this tab started is unfinished, or the user picked files to
+    /// upload in a document that is still open on the same origin.
     pub transferring: bool,
     pub streaming: bool,
+    /// The main frame is still loading.
+    pub loading: bool,
 }
 impl Activity {
     pub fn busy(&self) -> bool {
-        self.playing || self.call || self.sharing || self.transferring || self.streaming
+        self.playing
+            || self.call
+            || self.sharing
+            || self.transferring
+            || self.streaming
+            || self.loading
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -510,11 +510,26 @@ mod tests {
         s.observe_activity(&windows, |_| Activity::default());
         assert!(s.candidates(true).is_empty());
         windows[0].selected = None;
-        s.observe_activity(&windows, |_| Activity {
-            playing: true,
-            ..Default::default()
-        });
-        assert!(s.candidates(true).is_empty());
+        for busy in [
+            Activity {
+                playing: true,
+                ..Default::default()
+            },
+            Activity {
+                transferring: true,
+                ..Default::default()
+            },
+            Activity {
+                loading: true,
+                ..Default::default()
+            },
+        ] {
+            s.observe_activity(&windows, |_| busy.clone());
+            assert!(s.candidates(true).is_empty());
+            assert!(s
+                .diagnostics(&windows)
+                .contains("Idle candidates over 5 minutes: 0"));
+        }
         s.observe_activity(&windows, |_| Activity::default());
         assert!(s.candidates(false).is_empty());
         assert_eq!(s.candidates(true), vec![key]);
