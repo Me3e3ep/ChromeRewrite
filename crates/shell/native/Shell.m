@@ -370,9 +370,11 @@ static NSArray<NSImage *> *serviceIcons(void) {
         if (v.tag==1) v.frame=NSMakeRect(NSMinX(pill)+52,NSMinY(pill)+16,MAX(1,NSWidth(pill)-96),24);
         if (v.tag==5) v.frame=NSMakeRect(NSMaxX(pill)-38,NSMidY(pill)-12,24,24);
         if (v.tag==2) v.frame=NSMakeRect(w/2-24-48*[[NSUserDefaults standardUserDefaults] arrayForKey:@"ShellNewTabShortcuts"].count,top-354,48,48);
-        if (v.tag==3) v.frame=NSMakeRect(w-150,self.bounds.size.height-44,60,28);
+        if (v.tag==3) v.frame=NSMakeRect(w-210,self.bounds.size.height-44,56,28);
         if (v.tag>=100) v.frame=NSMakeRect(w/2-192+96*(v.tag-100),top-473,96,76);
-        if (v.tag==4) v.frame=NSMakeRect(w-88,self.bounds.size.height-44,70,28);
+        if (v.tag==4) v.frame=NSMakeRect(w-153,self.bounds.size.height-44,54,28);
+        if (v.tag==6) v.frame=NSMakeRect(w-94,self.bounds.size.height-46,32,32);
+        if (v.tag==7) v.frame=NSMakeRect(w-56,self.bounds.size.height-48,36,36);
     }
     [self setNeedsDisplay:YES];
 }
@@ -395,6 +397,30 @@ static NSArray<NSImage *> *serviceIcons(void) {
     self.shell.address.stringValue=button.tag==3 ? @"https://mail.google.com" : @"https://images.google.com";
     [self.shell performSelector:@selector(navigate:) withObject:button];
 }
+-(void)openGoogleURL:(NSString *)url {
+    self.shell.address.stringValue=url;
+    [self.shell performSelector:@selector(navigate:) withObject:self];
+}
+-(void)googleAccount:(id)sender {
+    [self openGoogleURL:@"https://accounts.google.com/AccountChooser"];
+}
+-(NSMenu *)googleServicesMenu {
+    NSMenu *menu=[NSMenu new];
+    for (NSArray *service in @[@[@"Account",@"https://accounts.google.com/AccountChooser"],
+        @[@"Search",@"https://www.google.com"],@[@"Maps",@"https://maps.google.com"],
+        @[@"YouTube",@"https://www.youtube.com"],@[@"Gmail",@"https://mail.google.com"],
+        @[@"Drive",@"https://drive.google.com"],@[@"Calendar",@"https://calendar.google.com"],
+        @[@"Photos",@"https://photos.google.com"],@[@"Docs",@"https://docs.google.com"]]) {
+        NSMenuItem *item=[[NSMenuItem alloc] initWithTitle:service[0] action:@selector(googleService:) keyEquivalent:@""];
+        item.target=self; item.representedObject=service[1]; [menu addItem:item];
+    }
+    return menu;
+}
+-(void)googleApps:(NSButton *)sender {
+    NSMenu *menu=[self googleServicesMenu];
+    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0,NSMinY(sender.bounds)) inView:sender];
+}
+-(void)googleService:(NSMenuItem *)item { [self openGoogleURL:item.representedObject]; }
 -(void)addShortcut:(id)sender {
     NSAlert *alert=[NSAlert new]; alert.messageText=@"Add shortcut";
     [alert addButtonWithTitle:@"Save"]; [alert addButtonWithTitle:@"Cancel"];
@@ -451,6 +477,33 @@ static NSArray<NSImage *> *serviceIcons(void) {
             link.tag=[name isEqual:@"Gmail"] ? 3 : 4;
             link.bordered=NO; link.contentTintColor=NSColor.whiteColor;
             link.font=[NSFont systemFontOfSize:13]; [self addSubview:link];
+        }
+        for (NSNumber *kind in @[@6,@7]) {
+            BOOL account=kind.intValue==7;
+            NSButton *button=[NSButton buttonWithTitle:@"" target:self action:account ? @selector(googleAccount:) : @selector(googleApps:)];
+            button.tag=kind.intValue; button.bordered=NO;
+            button.toolTip=account ? @"Google Account" : @"Google apps";
+            button.accessibilityLabel=button.toolTip;
+            button.image=[NSImage imageWithSize:NSMakeSize(32,32) flipped:NO drawingHandler:^BOOL(NSRect rect) {
+                if (account) {
+                    [shade(43,43,43) setFill];
+                    NSBezierPath *circle=[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(1,1,30,30)];
+                    [circle fill]; [shade(85,85,85) setStroke]; circle.lineWidth=1; [circle stroke];
+                    [shade(189,193,198) setFill];
+                    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(12,17,8,8)] fill];
+                    NSBezierPath *body=[NSBezierPath bezierPath];
+                    [body moveToPoint:NSMakePoint(7,9)];
+                    [body curveToPoint:NSMakePoint(25,9) controlPoint1:NSMakePoint(9,19) controlPoint2:NSMakePoint(23,19)];
+                    [body curveToPoint:NSMakePoint(7,9) controlPoint1:NSMakePoint(20,4) controlPoint2:NSMakePoint(12,4)];
+                    [body fill];
+                } else {
+                    [NSColor.whiteColor setFill];
+                    for (int x=0;x<3;x++) for (int y=0;y<3;y++)
+                        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(6+8*x,6+8*y,4,4)] fill];
+                }
+                return YES;
+            }];
+            button.imagePosition=NSImageOnly; [self addSubview:button];
         }
         NSArray *services=@[@[@"Gmail",@"https://mail.google.com"],@[@"YouTube",@"https://www.youtube.com"],@[@"Maps",@"https://maps.google.com"],@[@"Drive",@"https://drive.google.com"]];
         NSArray *icons=serviceIcons();
