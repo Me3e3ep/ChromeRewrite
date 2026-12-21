@@ -105,6 +105,42 @@ int main(void) {
             assert(remaining.numberOfItems==[overflow.payload count] && remaining.itemArray.firstObject.submenu);
             shell.address.stringValue=@"https://example.org/a/very/long/path?query=abcdefghijklmnopqrstuvwxyz0123456789";
             assert(shell.address.stringValue.length > 60);
+            for (NSString *url in @[@"https://example.org@actual.example/path/actual.example",
+                                     @"https://actual.example@actual.example/path",
+                                     @"https://https.example/path/https.example"]) {
+                shell.address.stringValue=url;
+                [shell styleAddress];
+                assert([shell.address.stringValue isEqual:url]);
+                NSURLComponents *parts=[NSURLComponents componentsWithString:url];
+                NSRange host=parts.rangeOfHost;
+                NSColor *color=[shell.address.attributedStringValue attribute:NSForegroundColorAttributeName atIndex:host.location effectiveRange:NULL];
+                assert([color isEqual:NSColor.whiteColor]);
+                NSColor *scheme=[shell.address.attributedStringValue attribute:NSForegroundColorAttributeName atIndex:0 effectiveRange:NULL];
+                assert(![scheme isEqual:NSColor.whiteColor]);
+            }
+            shell.address.stringValue=@"about:blank";
+            [shell styleAddress];
+            NSColor *reset=[shell.address.attributedStringValue attribute:NSForegroundColorAttributeName atIndex:0 effectiveRange:NULL];
+            assert([reset isEqual:NSColor.whiteColor]);
+            assert(shell.address.placeholderAttributedString.length>0);
+            NSColor *hintColor=[shell.address.placeholderAttributedString attribute:NSForegroundColorAttributeName atIndex:0 effectiveRange:NULL];
+            assert(hintColor != nil);
+            if (width.doubleValue==440) assert([shell.address.placeholderAttributedString.string isEqual:@"Search or type"]);
+        }
+        {
+            NSWindow *window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,800,500) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+            ShellView *shell=[[ShellView alloc] initWithFrame:NSMakeRect(0,0,800,500)];
+            window.contentView=shell; [shell layout];
+            [shell apply:@[@"S",@"1",@"1",@"1|41|68747470733a2f2f6578616d706c652e6f7267||"]];
+            [window makeFirstResponder:shell.address];
+            NSTextView *editor=(NSTextView *)shell.address.currentEditor;
+            assert(editor);
+            editor.string=@"unfinished draft";
+            [shell apply:@[@"S",@"1",@"1",@"1|41|68747470733a2f2f6578616d706c652e6f7267||"]];
+            assert([editor.string isEqual:@"unfinished draft"]);
+            [window makeFirstResponder:nil];
+            shell.address.stringValue=@"about:blank"; [shell styleAddress];
+            assert([shell.address.stringValue isEqual:@"about:blank"]);
         }
         TabButton *tab=[[TabButton alloc] initWithFrame:NSMakeRect(0,0,30,34)];
         tab.hovered=YES;
