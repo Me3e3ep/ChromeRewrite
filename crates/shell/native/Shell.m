@@ -785,6 +785,7 @@ static CGFloat chipWidth(NSString *name) {
 #import "TabSearch.h"
 @interface ShellView ()
 @property(nonatomic,strong) TabSearchController *tabSearchController;
+@property(nonatomic,strong) NSMutableDictionary *addressDrafts;
 @property(nonatomic,strong) StripViewport *viewport;
 @property(nonatomic,strong) NSView *suggestionPanel;
 @property(nonatomic,copy) NSArray *suggestions;
@@ -1119,6 +1120,11 @@ static CGFloat chipWidth(NSString *name) {
         [oldViews addObject:(TabButton *)v];
     }
     NSString *old=self.selected;
+    NSString *previousURL=@"";
+    for (NSArray *t in self.tabs) if ([t[0] isEqual:old]) previousURL=t[2];
+    if (!self.addressDrafts) self.addressDrafts=[NSMutableDictionary dictionary];
+    if (old.length && ![old isEqual:p[2]] && self.address.currentEditor)
+        self.addressDrafts[old]=@{@"text":self.address.stringValue,@"url":previousURL};
     self.wid=p[1]; self.selected=p[2];
     NSMutableArray *tabs=[NSMutableArray array];
     for (NSUInteger i=3;i<p.count;i++) {
@@ -1128,6 +1134,13 @@ static CGFloat chipWidth(NSString *name) {
     }
     if (![old isEqual:self.selected]) [self hideSuggestions];
     self.tabs=tabs;
+    NSMutableSet *live=[NSMutableSet set];
+    for (NSArray *t in tabs) {
+        [live addObject:t[0]];
+        if (self.addressDrafts[t[0]] && ![self.addressDrafts[t[0]][@"url"] isEqual:t[2]])
+            [self.addressDrafts removeObjectForKey:t[0]];
+    }
+    for (NSString *key in self.addressDrafts.allKeys) if (![live containsObject:key]) [self.addressDrafts removeObjectForKey:key];
     if (self.tabSearchController.popover.shown) [self.tabSearchController refresh];
     NSString *url=@"";
     for (NSArray *t in tabs) if ([t[0] isEqual:self.selected]) url=t[2];
@@ -1136,9 +1149,17 @@ static CGFloat chipWidth(NSString *name) {
     self.siteButton.image=site ? [NSImage imageWithSystemSymbolName:@"slider.horizontal.3" accessibilityDescription:@"Site information"] : nil;
     self.siteButton.imagePosition=site ? NSImageOnly : NSNoImage;
     [self updateStar];
-    if (![old isEqual:self.selected] || !self.address.currentEditor) {
-        self.address.stringValue=url;
+    if (![old isEqual:self.selected] || !self.address.currentEditor || ![previousURL isEqual:url]) {
+        if (![previousURL isEqual:url] && [old isEqual:self.selected])
+            [self.addressDrafts removeObjectForKey:self.selected];
+        BOOL blank=!url.length || [url isEqual:@"about:blank"];
+        self.address.stringValue=self.addressDrafts[self.selected][@"text"] ?: (blank ? @"" : url);
+        if (self.address.currentEditor) ((NSText *)self.address.currentEditor).string=self.address.stringValue;
         if (!self.address.currentEditor) [self styleAddress];
+        if (blank && ![old isEqual:self.selected] && self.window.isKeyWindow) {
+            [self.window makeFirstResponder:self.address];
+            [self.address selectText:nil];
+        }
     }
     [self rebuild];
     if (oldTabs.count && !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
@@ -1503,6 +1524,17 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
 }
 -(void)controlTextDidChange:(NSNotification *)n { [self updateSuggestions]; }
 -(BOOL)control:(NSControl *)control textView:(NSTextView *)view doCommandBySelector:(SEL)selector {
+    if (control==self.address && selector==@selector(cancelOperation:)) {
+        if (self.suggestions.count) { [self hideSuggestions]; return YES; }
+        [self.addressDrafts removeObjectForKey:self.selected ?: @""];
+        NSString *committed=@"";
+        for (NSArray *tab in self.tabs) if ([tab[0] isEqual:self.selected]) committed=tab[2];
+        if ([committed isEqual:@"about:blank"]) committed=@"";
+        self.address.stringValue=committed;
+        NSText *editor=self.address.currentEditor;
+        if (editor) { editor.string=committed; [editor setSelectedRange:NSMakeRange(committed.length,0)]; }
+        return YES;
+    }
     if (!self.suggestions.count) return NO;
     if (selector==@selector(moveDown:) || selector==@selector(moveUp:)) {
         NSInteger count=self.suggestions.count;
@@ -1514,6 +1546,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     return NO;
 }
 -(void)navigate:(id)sender {
+    [self.addressDrafts removeObjectForKey:self.selected ?: @""];
     NSString *query=[self.address.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (query.length && ![query containsString:@"://"] && ![query containsString:@"."] && ![query hasPrefix:@"localhost"]) {
         if (!self.sessionSearches) self.sessionSearches=[NSMutableArray array];
@@ -1542,9 +1575,12 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     self.address.attributedStringValue=styled;
 }
 -(void)controlTextDidBeginEditing:(NSNotification *)n {
+    if (n.object!=self.address) return;
     self.stripFocus=NO;
     NSTextView *editor=(NSTextView *)self.address.currentEditor;
     if ([editor isKindOfClass:NSTextView.class]) {
+        NSString *draft=self.addressDrafts[self.selected][@"text"];
+        if (draft) { self.address.stringValue=draft; editor.string=draft; }
         [editor.textStorage setAttributes:@{NSFontAttributeName:self.address.font ?: [NSFont systemFontOfSize:15],
                                              NSForegroundColorAttributeName:NSColor.whiteColor}
                                    range:NSMakeRange(0,editor.textStorage.length)];
@@ -1552,11 +1588,25 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     [self setNeedsDisplay:YES];
 }
 -(void)controlTextDidEndEditing:(NSNotification *)n {
+    if (n.object!=self.address) return;
+    NSString *committed=@"";
+    for (NSArray *tab in self.tabs) if ([tab[0] isEqual:self.selected]) committed=tab[2];
+    if (![committed isEqual:@"about:blank"] && self.selected.length) {
+        if (!self.addressDrafts) self.addressDrafts=[NSMutableDictionary dictionary];
+        self.addressDrafts[self.selected]=@{@"text":self.address.stringValue,@"url":committed};
+    } else if (self.selected.length) {
+        self.addressDrafts[self.selected]=@{@"text":self.address.stringValue,@"url":committed};
+    }
     [self hideSuggestions];
     __weak ShellView *weakSelf=self;
     dispatch_async(dispatch_get_main_queue(), ^{
         ShellView *shell=weakSelf;
-        if (shell && !shell.address.currentEditor) [shell styleAddress];
+        if (shell && !shell.address.currentEditor) {
+            NSString *url=@"";
+            for (NSArray *tab in shell.tabs) if ([tab[0] isEqual:shell.selected]) url=tab[2];
+            shell.address.stringValue=[url isEqual:@"about:blank"] ? @"" : url;
+            [shell styleAddress];
+        }
     });
     [self setNeedsDisplay:YES];
 }
@@ -1608,7 +1658,13 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
         if ([c isEqual:@"t"]) { [self newTab:nil]; return YES; }
         if ([c isEqual:@"w"]) { if (self.selected.length) emit(@[@"close",self.wid,self.selected]); return YES; }
         if ([c isEqual:@"n"]) { emit(@[@"window"]); return YES; }
-        if ([c isEqual:@"l"]) { self.stripFocus=NO; [self.window makeFirstResponder:self.address]; [self.address selectText:nil]; return YES; }
+        if ([c isEqual:@"l"]) {
+            self.stripFocus=NO;
+            [self.window makeFirstResponder:self.address];
+            NSString *draft=self.addressDrafts[self.selected][@"text"];
+            if (draft) { self.address.stringValue=draft; ((NSText *)self.address.currentEditor).string=draft; }
+            [self.address selectText:nil]; return YES;
+        }
     }
     if (f==(NSEventModifierFlagCommand|NSEventModifierFlagShift)) {
         if ([c isEqual:@"a"]) { [self searchTabs:self.tabSearch]; return YES; }
