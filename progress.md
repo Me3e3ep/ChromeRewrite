@@ -8,26 +8,26 @@ Our goal is to use less memory than Chrome during study sessions while keeping f
 
 | Owner | Status | Next handoff |
 | --- | --- | --- |
-| Chrome feature gap research chat | Research only on `codex/chrome-feature-gaps` | Review `research/chrome-feature-gaps.md` for missing and partial features, then assign deeper research by feature ID. |
-| Google apps and account menu chat | Controls merged. Research assigned on `codex/google-account-research`. | Document supported ways to show the active Google account and photo in `research/google-account-profile.md`. |
-| ChromeRewrite independent reviews | Read-only review of the account merge and completed worker branches | Report findings by severity, commits checked, test coverage and recommendations to the main chat. |
+| Chrome feature gap research chat | [16 research assignments](research/chrome-feature-gaps.md) complete | Main chat can assign follow-ups by ID. The verification column describes proposed checks. |
+| Google apps and account menu chat | [Account research](research/google-account-profile.md) and navigation tests complete | Live chooser verification requires an authorized test environment. No separate browser sign-in is planned. |
+| ChromeRewrite independent reviews | Reviewed the account controls and both research documents | Review future worker branches on request and report findings to the main chat. |
 | Main chat | Coordinates workers and integration | Track review findings, resolve blockers and handle approved merges and pushes to main. |
 
-The account button should identify the active Google web account. A local browser profile cannot establish that identity. If WebKit cannot reliably provide it, open Google's account chooser in the existing session. Check signed-out, unknown and multiple-account cases. Keep personal data out of previews and logs.
+Keep the generic avatar. The research found no supported way to reliably identify the active Google website account from WebKit. A separately authorized browser profile could show a different account. Keep personal data out of previews and logs.
 
 ## What works on main
 
 - The Rust coordinator runs a native macOS shell with WebKit pages and PDFKit documents. Tabs support adjacent creation, moving, reopening, grouping, collapsing and dragging.
-- New tabs have a nine-dot menu with nine destinations and a generic avatar that opens Google's account chooser. The current account and photo are not displayed inline. See [wide](previews/google-1470.png) and [narrow](previews/google-440.png) previews.
+- New tabs have a nine-dot menu with nine destinations and a generic avatar that requests Google's account chooser URL. Google may redirect or decline embedded sign-in. See [wide](previews/google-1470.png) and [narrow](previews/google-440.png) previews.
 - The address bar emphasizes the parsed host and preserves edits during updates.
 - Local history, bookmarks, starter blocking rules, manually saved encrypted sessions and opt-in ChatGPT draft backups are connected. See [live services and limitations](README.md#live-services-on-macos).
 - Eligible read-only PDFs and passive webpages can unload after more than five minutes in the background. ChatGPT, YouTube, Google and interactive pages stay loaded. PDF recovery checks file identity and restores the reading position and zoom.
 
-The account branch at `6f0e558` passed formatting, Clippy, 53 Rust tests, native layout and the browser smoke test. An isolated check verified navigation commands for the account button and all nine menu items. The merged browser code matches the tested branch. Live Google account states remain unverified.
+The independent reviewer cleared the account research and tests (`9e4da55`) and feature index (`f8dc840`). Formatting, Clippy, 53 Rust tests, native layout and the browser smoke test passed. The [native regression test](crates/shell/tests/native/layout.m) checks that the avatar and all nine menu items send navigation commands to each selected tab at widths of 440 and 1470 points. It runs offline. Live Google account states remain unverified.
 
 ## What needs work next
 
-1. Review the account research before choosing an implementation. Determine whether a separately authorized account can reliably match the active WebKit session after account switches or sign-out.
+1. Prioritize [CG01–CG05](research/chrome-feature-gaps.md) for study sessions. These cover idle unloading, PDF recovery, ChatGPT drafts, YouTube playback and session recovery. Treat live Google sign-in, account switching and session persistence as separate integration checks.
 2. Repeat the [study benchmark](crates/benchmarks/web-idle-study.md) after integration. The last signed-out comparison used five PDFs, three ChatGPT tabs and one YouTube page. Memory was 20.1% lower at the settled median across three trials and 2.9% lower in the single ten-minute idle trial. Signed-in sessions and continuous playback remain unverified.
 3. Before expanding unloading, verify protection for unsaved edits, active responses, media, screen sharing and transfers. Keep tabs loaded when activity or recovery is uncertain.
 4. Remaining integration work includes bookmark import and deletion controls, Keychain-backed autofill, automatic crash recovery and broader ad and tracker filtering. These items are unassigned.
