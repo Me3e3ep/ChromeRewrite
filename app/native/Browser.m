@@ -57,6 +57,7 @@ void user_notice(const char *message) {
 
 @interface BrowserPage : NSObject <WKNavigationDelegate, NSPopoverDelegate>
 @property uint64_t tab, load, generation;
+@property BOOL historyCleared;
 @property ReadingPosition stamp, parkedPosition;
 @property(nonatomic, strong) PDFDocument *parkedDocument;
 @property BOOL parkedAutoScales;
@@ -264,6 +265,15 @@ static BOOL loopbackFixture(NSString *text) {
 
 // Session history staged by the coordinator for the next open of a tab.
 static NSMutableDictionary<NSNumber *, NSArray *> *stagedHistory;
+// Existing WebKit views retain their live Back/Forward lists. Never serialize
+// them again after a history clear, even after a later navigation.
+void web_invalidate_history(void) {
+    [stagedHistory removeAllObjects];
+    for (BrowserPage *page in pages.allValues) {
+        page.historyCleared = YES;
+        page.approved = NO;
+    }
+}
 void web_stage_history(uint64_t tab, const char *url, const uint8_t *bytes, size_t length) {
     if (!stagedHistory) stagedHistory = [NSMutableDictionary dictionary];
     stagedHistory[@(tab)] = @[@(url), [NSData dataWithBytes:bytes length:length]];
@@ -441,7 +451,7 @@ static NSData *sessionHistory(WKWebView *web) API_AVAILABLE(macos(12.0)) {
 }
 
 static BOOL canProbe(BrowserPage *page, uint64_t generation) {
-    if (!page || pages[@(page.load)] != page || page.generation != generation ||
+    if (!page || page.historyCleared || pages[@(page.load)] != page || page.generation != generation ||
         ![page.view isKindOfClass:WKWebView.class] || page.view.superview || page.errorPage ||
         page.unsafeNavigation || !page.finished || page.saving || page.backupChat ||
         page_activity(page.load)) return NO;

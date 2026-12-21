@@ -28,6 +28,13 @@ impl KeyProvider for SessionKey {
     }
 }
 
+/// Drop the opaque WebKit list as a unit. Its contents cannot be selectively redacted.
+pub(crate) fn forget_navigation_history(state: &mut NavigationState) {
+    state.back.clear();
+    state.forward.clear();
+    state.interaction = None;
+}
+
 pub struct Services {
     dir: Option<PathBuf>,
     smoke: bool,
@@ -578,6 +585,40 @@ mod tests {
         assert_eq!(s.candidates(true), vec![key]);
         s.observe_activity(&[], |_| Activity::default());
         assert!(s.candidates(true).is_empty());
+    }
+
+    #[test]
+    fn clear_history_redacts_previously_saved_back_and_forward() {
+        let mut services = Services::new(true);
+        let key = PageKey {
+            tab: contracts::TabId(1),
+            load: contracts::LoadId(2),
+        };
+        let rev = contracts::Revision(0);
+        let state = NavigationState {
+            current: "https://example.org/current".into(),
+            back: vec!["https://example.org/cleared-back".into()],
+            forward: vec!["https://example.org/cleared-forward".into()],
+            interaction: Some(vec![1, 2, 3]),
+            scroll_x: 0.,
+            scroll_y: 42.,
+            zoom: 1.,
+            pdf_page: None,
+        };
+        assert!(services.save_web(&key, rev, &state));
+        let mut restored = services
+            .live(false)
+            .unwrap()
+            .restore_navigation(&key, rev)
+            .unwrap()
+            .unwrap();
+        forget_navigation_history(&mut restored);
+        assert!(restored.back.is_empty() && restored.forward.is_empty());
+        assert!(restored.interaction.is_none());
+        assert_eq!(restored.current, state.current);
+        assert_eq!(restored.scroll_y, 42.);
+        // The unloaded tab opens its current URL without staging WebKit state.
+        assert!(services.save_web(&key, rev, &restored));
     }
 
     #[test]
