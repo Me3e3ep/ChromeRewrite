@@ -78,9 +78,26 @@ int main(void) {
     assert([search control:search.field textView:(NSTextView *)[NSTextView new] doCommandBySelector:@selector(insertNewline:)]);
     pump();
     assert([command hasPrefix:@"select\t1\t"] && !search.popover.shown);
-    [shell searchTabs:shell.tabSearch]; pump();
-    assert([search control:search.field textView:(NSTextView *)[NSTextView new] doCommandBySelector:@selector(cancelOperation:)]);
-    pump(); assert(!search.popover.shown);
+    NSEvent *shortcut=[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:NSEventModifierFlagCommand|NSEventModifierFlagShift timestamp:0
+        windowNumber:window.windowNumber context:nil characters:@"A" charactersIgnoringModifiers:@"a"
+        isARepeat:NO keyCode:0];
+    assert([shell key:shortcut]); pump();
+    search=shell.tabSearchController;
+    assert(search && search.popover.shown && search.field.currentEditor);
+    search.field.stringValue=@"private query";
+    NSPopover *oldPopover=search.popover;
+    [oldPopover close]; pump();
+    // Some AppKit configurations defer the close notification until the next turn.
+    [search popoverDidClose:[NSNotification notificationWithName:NSPopoverDidCloseNotification object:oldPopover]];
+    assert(!shell.tabSearchController && !search.field && !search.rows);
+    assert([shell key:shortcut]); pump();
+    TabSearchController *reopened=shell.tabSearchController;
+    assert(reopened && reopened!=search && !reopened.field.stringValue.length);
+    [search popoverDidClose:[NSNotification notificationWithName:NSPopoverDidCloseNotification object:oldPopover]];
+    assert(shell.tabSearchController==reopened);
+    assert([reopened control:reopened.field textView:(NSTextView *)[NSTextView new] doCommandBySelector:@selector(cancelOperation:)]);
+    pump(); assert(!shell.tabSearchController);
     ShellSetCommandSink(NULL); [window orderOut:nil];
  }
  return 0;

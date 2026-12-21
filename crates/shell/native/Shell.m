@@ -1081,6 +1081,9 @@ static CGFloat chipWidth(NSString *name) {
 -(void)showGroups:(NSButton *)sender {
     [self.tabGroupsMenu popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:sender];
 }
+-(void)releaseTabSearch:(TabSearchController *)controller {
+    if (self.tabSearchController==controller) self.tabSearchController=nil;
+}
 -(void)searchTabs:(id)sender {
     [self dismissHover];
     [self hideSuggestions];

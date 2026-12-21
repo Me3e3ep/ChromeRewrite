@@ -1,4 +1,34 @@
 // Native tab search uses only the shell's current, unloaded-safe snapshot.
+@class TabSearchController;
+@interface ShellView (TabSearchLifecycle)
+-(void)releaseTabSearch:(TabSearchController *)controller;
+@end
+@interface CenteredSearchCell : NSSearchFieldCell
+@end
+@implementation CenteredSearchCell
+-(NSRect)searchTextRectForBounds:(NSRect)bounds {
+    NSRect r=[super searchTextRectForBounds:bounds];
+    CGFloat height=ceil(self.font.ascender-self.font.descender);
+    r.origin.y=NSMidY(bounds)-height/2;
+    r.size.height=height;
+    return r;
+}
+-(NSRect)searchButtonRectForBounds:(NSRect)bounds {
+    NSRect r=[super searchButtonRectForBounds:bounds];
+    r.origin.y=NSMidY(bounds)-NSHeight(r)/2;
+    return r;
+}
+-(NSRect)cancelButtonRectForBounds:(NSRect)bounds {
+    NSRect r=[super cancelButtonRectForBounds:bounds];
+    r.origin.y=NSMidY(bounds)-NSHeight(r)/2;
+    return r;
+}
+@end
+@interface CenteredSearchField : NSSearchField
+@end
+@implementation CenteredSearchField
++(Class)cellClass { return CenteredSearchCell.class; }
+@end
 @interface SearchBody : NSView
 @end
 @implementation SearchBody
@@ -76,10 +106,23 @@ static NSTextField *searchLabel(NSString *value, CGFloat size, NSColor *color, B
     return label;
 }
 @implementation TabSearchController
+-(void)clearContent {
+    self.field.stringValue=@"";
+    self.rows=nil; self.index=-1;
+    self.field=nil; self.scroll=nil; self.document=nil; self.empty=nil;
+    [self.shell releaseTabSearch:self];
+}
 -(void)dismiss {
     NSPopover *popover=self.popover;
     self.popover=nil;
+    popover.delegate=nil;
     [popover close];
+    [self clearContent];
+}
+-(void)popoverDidClose:(NSNotification *)notification {
+    if (notification.object!=self.popover) return;
+    self.popover=nil;
+    [self clearContent];
 }
 -(void)show:(NSView *)anchor {
     if (self.popover.shown) { [self dismiss]; return; }
@@ -91,12 +134,16 @@ static NSTextField *searchLabel(NSString *value, CGFloat size, NSColor *color, B
     vc.view=body;
     NSTextField *heading=searchLabel(@"Search tabs",15,NSColor.labelColor,YES);
     heading.frame=NSMakeRect(16,height-35,width-32,22); [body addSubview:heading];
-    self.field=[[NSSearchField alloc] initWithFrame:NSMakeRect(22,height-72,width-44,28)];
+    self.field=[[CenteredSearchField alloc] initWithFrame:NSMakeRect(22,height-72,width-44,28)];
     self.field.appearance=body.appearance;
     self.field.bezeled=NO;
     self.field.drawsBackground=NO;
     self.field.textColor=NSColor.whiteColor;
-    self.field.placeholderString=@"Search tabs by title or site";
+    self.field.placeholderAttributedString=[[NSAttributedString alloc]
+        initWithString:@"Search tabs by title or site"
+        attributes:@{NSForegroundColorAttributeName:shade(180,185,193),
+                     NSFontAttributeName:[NSFont systemFontOfSize:13]}];
+    self.field.font=[NSFont systemFontOfSize:13];
     self.field.delegate=self;
     self.field.sendsSearchStringImmediately=YES;
     self.field.autoresizingMask=NSViewWidthSizable;
