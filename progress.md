@@ -9,14 +9,25 @@ Our goal is to use less memory than Chrome during study sessions while keeping f
 | Owner | Status | Next handoff |
 | --- | --- | --- |
 | Browser shortcuts and suggestions worker | Independently reviewed and merged in `ff5b500`. All 53 Rust tests, formatting, Clippy, native layout and offline smoke checks passed. | Verify physical Globe-F delivery on macOS. The synthetic Fn-F test passed. |
-| Claude study research | `claude/study-gaps` owns `research/study-gaps.md` | CG01–CG05. Reuse the public research session where possible. See [Claude handoff](CLAUDE_TASKS.md). |
-| Claude desktop research | `claude/desktop-gaps` owns `research/desktop-gaps.md` | CG06–CG16. Awaiting user launch via the [Claude handoff](CLAUDE_TASKS.md). |
+| Claude study research | [CG01–CG05 report](https://github.com/Me3e3ep/ChromeRewrite/blob/e966a24/research/study-gaps.md) pushed on `claude/study-gaps` | Separate documentation review pending. |
+| Claude desktop research | [CG06–CG16 report](https://github.com/Me3e3ep/ChromeRewrite/blob/8f973d5/research/desktop-gaps.md) pushed on `claude/desktop-gaps` | Separate documentation review pending. |
+| Claude transfers · CG10, CG12 | `claude/transfers` · `ca37224` → `36a5fec` | Upload picker, download list, transfer protection and media permissions. Check real sites, dragged files and quitting during downloads. |
+| Claude address history · CG07 | `claude/address-history` · `8d90765` → `fc88897` | Typed navigation, error pages and encrypted history across unloading. Check failed-link address display and web/PDF transitions. CG01 owners should account for linked pages becoming eligible for unloading. |
+| Claude library · CG09, CG10 | `claude/library-ui` · `a3d5b29` → `3cd2eb4` | Bookmark import and management, searchable history and data clearing. Check drag ordering, popover placement, shortcuts and clearing suggestions. Undo covers one deletion. |
 | Chrome feature gap research chat | [16 research assignments](research/chrome-feature-gaps.md) complete | Main chat can assign follow-ups by ID. The verification column describes proposed checks. |
 | Google apps and account menu chat | [Account research](research/google-account-profile.md) and navigation tests complete | Live chooser verification requires an authorized test environment. No separate browser sign-in is planned. |
-| ChromeRewrite independent reviews | Reviewed the account controls and both research documents | Review future worker branches on request and report findings to the main chat. |
+| ChromeRewrite independent reviews | Trial merge complete on local `codex/desktop-integration` at `f35941a`. All three implementation branches still await integration into main. | Resolve the findings below and request a fresh review. |
 | Main chat | Coordinates workers and integration | Track review findings, resolve blockers and handle approved merges and pushes to main. |
 
 Keep the generic avatar. The research found no supported way to reliably identify the active Google website account from WebKit. A separately authorized browser profile could show a different account. Keep personal data out of previews and logs.
+
+## Desktop integration review
+
+All three implementation branches start at `46f9521`. The reviewer merged transfers, address history and library UI in that order on the trial branch, keeping both sets of imports in the shell and browser.
+
+- **Hold library UI.** Clearing visits and local searches in `Library.m` leaves WebKit navigation history and encrypted checkpoints independent. Decide what the dialog promises. Test Back, Forward and restoration after clearing, including previously saved checkpoints. Make any retained history explicit.
+- **Fix before merging transfers and address history.** In `Browser.m`, call `TransferInterrupted(self, error)` before `ignoredFailure(error)` so WebKit error 102 clears the download conversion marker. Test a download followed by a failed navigation.
+- **Combined checks.** Rust workspace tests, native layout, downloads, groups and library tests passed. Isolated loopback smoke passed for transfers, navigation and session restoration. The standalone group-drag test failed in the sandbox and needs a window activation check. Live sites and manual interactions remain unverified.
 
 ## What works on main
 
@@ -35,7 +46,7 @@ The independent reviewer cleared the account research and tests (`9e4da55`) and 
 1. Prioritize [CG01–CG05](research/chrome-feature-gaps.md) for study sessions. These cover idle unloading, PDF recovery, ChatGPT drafts, YouTube playback and session recovery. Treat live Google sign-in, account switching and session persistence as separate integration checks.
 2. Repeat the [study benchmark](crates/benchmarks/web-idle-study.md) after integration. The last signed-out comparison used five PDFs, three ChatGPT tabs and one YouTube page. Memory was 20.1% lower at the settled median across three trials and 2.9% lower in the single ten-minute idle trial. Signed-in sessions and continuous playback remain unverified.
 3. Before expanding unloading, verify protection for unsaved edits, active responses, media, screen sharing and transfers. Keep tabs loaded when activity or recovery is uncertain.
-4. Remaining integration work includes bookmark import and deletion controls, Keychain-backed autofill, automatic crash recovery and broader ad and tracker filtering. These items are unassigned.
+4. Bookmark import and deletion are assigned to the library worker. Keychain-backed autofill, automatic crash recovery and broader ad and tracker filtering remain unassigned.
 
 ## Handoff for other chats
 
