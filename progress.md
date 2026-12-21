@@ -1,6 +1,6 @@
 # ChromeRewrite progress
 
-Updated 2026-12-21 · macOS prototype · Latest reviewed browser build [9e32749](https://github.com/Me3e3ep/ChromeRewrite/commit/9e327499fc29fa5198c94d41428b9f6a5b23443c)
+Updated 2026-12-21 · macOS prototype · Latest reviewed browser build [6a28728](https://github.com/Me3e3ep/ChromeRewrite/commit/6a287282eff37f3249316e9380609de2d0a3923b)
 
 Our goal is to use less memory than Chrome during study sessions while keeping familiar tab controls and protecting work in progress.
 
@@ -8,7 +8,8 @@ Our goal is to use less memory than Chrome during study sessions while keeping f
 
 | Owner | Status | Next handoff |
 | --- | --- | --- |
-| UI worker · CG12 | Independent review approved `codex/site-info-panels` at `a8330fb`. Native fixtures and browser smoke passed. | Pending merge. Test the four detail panels on live sites. Notifications remain read-only. |
+| UI worker · CG12 | Site information panels merged in `6a28728` after independent review. Native fixtures and browser smoke passed. | Test the four detail panels on live sites. Notifications remain read-only. |
+| UI worker · CG07 | `codex/navigation-controls` owns the navigation toolbar, related native hooks and tests. | Match button states to the selected page, verify tab switching and provide previews for independent review. |
 | Browser shortcuts and suggestions worker | Independently reviewed and merged in `ff5b500`. All 53 Rust tests, formatting, Clippy, native layout and offline smoke checks passed. | Verify physical Globe-F delivery on macOS. The synthetic Fn-F test passed. |
 | Claude study research | [CG01–CG05 report](https://github.com/Me3e3ep/ChromeRewrite/blob/e966a24/research/study-gaps.md) pushed on `claude/study-gaps` | Separate documentation review pending. |
 | Claude desktop research | [CG06–CG16 report](https://github.com/Me3e3ep/ChromeRewrite/blob/8f973d5/research/desktop-gaps.md) pushed on `claude/desktop-gaps` | Separate documentation review pending. |
@@ -31,6 +32,8 @@ All three desktop branches merged into main in `9e32749` after independent appro
 - **Combined checks** passed with 76 Rust tests, formatting, Clippy, native layout, downloads, library, groups and eight drag cases with window activation. Isolated loopback smoke checks covered transfers, navigation restoration and history clearing. Live sites and manual interactions remain unverified.
 
 ## What works on main
+
+- The site information button opens connection details, cookies and storage, playback settings and page information. Removing listed records requires confirmation. WebKit may group related subdomains.
 
 - The browser can pick files for upload, list and cancel downloads, and protect tabs during transfers. Typed web addresses preserve Back and Forward history. The library supports bookmark import and management, searchable history and clearing browsing data.
 
