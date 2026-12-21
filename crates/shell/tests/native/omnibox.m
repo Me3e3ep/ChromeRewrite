@@ -8,10 +8,16 @@ int main(void) {
     ShellView *s=[[ShellView alloc] initWithFrame:w.contentView.bounds]; w.contentView=s;
     [s apply:@[@"S",@"1",@"1",@"1|4e657720546162|61626f75743a626c616e6b||",@"2|4578616d706c65|68747470733a2f2f6578616d706c652e6f7267||"]];
     assert(!s.address.stringValue.length);
+    [w makeKeyAndOrderFront:nil];
     [w makeFirstResponder:s.address]; s.address.stringValue=@"draft";
     [s control:s.address textView:(NSTextView *)[NSTextView new] doCommandBySelector:@selector(cancelOperation:)];
     assert(!s.address.stringValue.length);
+    s.address.stringValue=@"draft";
     [s apply:@[@"S",@"1",@"2",@"1|4e657720546162|61626f75743a626c616e6b||",@"2|4578616d706c65|68747470733a2f2f6578616d706c652e6f7267||"]];
+    [s apply:@[@"S",@"1",@"1",@"1|4e657720546162|61626f75743a626c616e6b||",@"2|4578616d706c65|68747470733a2f2f6578616d706c652e6f7267||"]];
+    assert([s.address.stringValue isEqual:@"draft"]);
+    [s apply:@[@"S",@"1",@"1",@"1|4e657720546162|68747470733a2f2f6578616d706c652e6f7267||"]];
+    assert(![s.address.stringValue isEqual:@"draft"]);
     if (getenv("SHELL_PREVIEW_DIR")) {
       [w makeFirstResponder:s.address]; [s layoutSubtreeIfNeeded];
       NSBitmapImageRep *b=[s bitmapImageRepForCachingDisplayInRect:s.bounds];
