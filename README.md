@@ -1,6 +1,6 @@
 # Rust browser workspace
 
-Start with [the project plan](PLAN.md) and the [sample session](examples/session.md).
+Check [current progress and next steps](progress.md) before starting work. See the [project plan](PLAN.md) and [sample session](examples/session.md) for context.
 
 ## Run the macOS prototype
 
