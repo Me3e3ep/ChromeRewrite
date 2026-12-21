@@ -1,8 +1,14 @@
 #import <AppKit/AppKit.h>
+#import "DownloadList.h"
 
 typedef void (*ShellCommandSink)(const char *line);
 void ShellSetCommandSink(ShellCommandSink sink);
 NSView *ShellCreateNewTabView(void);
+@class ShellView;
+// The toolbar Downloads button calls this with itself as the anchor. Without
+// a handler it opens ~/Downloads in Finder.
+typedef void (*ShellDownloadsHandler)(ShellView *shell, NSView *anchor);
+void ShellSetDownloadsHandler(ShellDownloadsHandler handler);
 
 @interface ShellView : NSView <NSTextFieldDelegate>
 // Bookmark nodes are dictionaries with title, url, and optional children arrays.
@@ -19,6 +25,8 @@ NSView *ShellCreateNewTabView(void);
 @property(nonatomic) BOOL stripFocus;
 @property(nonatomic,copy) NSString *focusedGroup;
 @property(nonatomic,strong) id keyMonitor;
+// Highlights the Downloads button while any transfer runs.
+@property(nonatomic) BOOL downloadsActive;
 -(void)apply:(NSArray *)parts;
 -(BOOL)key:(NSEvent *)e;
 @end

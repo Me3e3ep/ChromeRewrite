@@ -25,6 +25,8 @@ static void emit(NSArray *a) {
 }
 #import "Shell.h"
 #import "SiteIcons.h"
+static ShellDownloadsHandler downloadsHandler;
+void ShellSetDownloadsHandler(ShellDownloadsHandler handler) { downloadsHandler=handler; }
 static NSColor *shade(CGFloat r, CGFloat g, CGFloat b) {
     return [NSColor colorWithSRGBRed:r/255 green:g/255 blue:b/255 alpha:1];
 }
@@ -756,9 +758,9 @@ static CGFloat chipWidth(NSString *name) {
         star.toolTip=@"Bookmark this tab"; [self addSubview:star];
         NSButton *downloads=[NSButton buttonWithTitle:@"" target:self action:@selector(openDownloadsFolder:)];
         downloads.tag=33; downloads.bordered=NO;
-        downloads.image=[NSImage imageWithSystemSymbolName:@"arrow.down.to.line" accessibilityDescription:@"Open Downloads folder"];
+        downloads.image=[NSImage imageWithSystemSymbolName:@"arrow.down.to.line" accessibilityDescription:@"Downloads"];
         downloads.imagePosition=NSImageOnly; downloads.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-        downloads.contentTintColor=NSColor.whiteColor; downloads.toolTip=@"Open Downloads folder";
+        downloads.contentTintColor=NSColor.whiteColor; downloads.toolTip=@"Downloads";
         [self addSubview:downloads];
         NSButton *profile=[NSButton buttonWithTitle:@"" target:self action:@selector(localProfile:)];
         profile.tag=32; profile.bordered=NO; profile.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
@@ -1092,7 +1094,16 @@ static CGFloat chipWidth(NSString *name) {
 -(void)openBookmark:(NSMenuItem *)item {
     if (self.selected.length) emit(@[@"nav",self.wid,self.selected,encode(item.representedObject)]);
 }
+-(void)setDownloadsActive:(BOOL)active {
+    _downloadsActive=active;
+    NSButton *button=[self viewWithTag:33];
+    button.image=[NSImage imageWithSystemSymbolName:active ? @"arrow.down.circle.fill" : @"arrow.down.to.line"
+                           accessibilityDescription:active ? @"Downloads in progress" : @"Downloads"];
+    button.contentTintColor=active ? shade(138,180,248) : NSColor.whiteColor;
+    button.toolTip=active ? @"Downloads in progress" : @"Downloads";
+}
 -(void)openDownloadsFolder:(id)sender {
+    if (downloadsHandler) { downloadsHandler(self,sender); return; }
     NSURL *url=[NSFileManager.defaultManager URLForDirectory:NSDownloadsDirectory inDomain:NSUserDomainMask appropriateForURL:nil create:NO error:nil];
     if (url) [NSWorkspace.sharedWorkspace openURL:url];
 }
@@ -1386,6 +1397,7 @@ static CGFloat chipWidth(NSString *name) {
 }
 -(BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { return YES; }
 @end
+#import "DownloadList.m"
 #ifndef SHELL_EMBEDDED
 int main(void) {
     @autoreleasepool {
