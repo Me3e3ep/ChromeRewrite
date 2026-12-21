@@ -527,6 +527,17 @@ impl<K: KeyProvider> RecoveryStore<K> {
         self.write(&session)
     }
 
+    /// Remove only WebKit navigation checkpoints. Drafts, PDF positions and
+    /// window snapshots are independent fields and survive the atomic rewrite.
+    pub fn clear_navigation(&mut self) -> Result<(), Error> {
+        let mut session = self.read()?;
+        if session.navigation.is_empty() {
+            return Ok(());
+        }
+        session.navigation.clear();
+        self.write(&session)
+    }
+
     pub fn restore_navigation(
         &self,
         page: &PageKey,

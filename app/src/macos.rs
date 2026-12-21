@@ -351,6 +351,13 @@ impl Browser {
             req["op"].as_str(),
             Some("history-delete-range" | "history-delete-site" | "history-delete")
         );
+        if clears_history {
+            // Fail closed before deleting visits if the encrypted checkpoint
+            // file cannot be authenticated and rewritten.
+            if let Err(error) = self.services.clear_navigation() {
+                return serde_json::json!({"error": error});
+            }
+        }
         match self.services.library(&req) {
             Ok(reply) => {
                 if clears_history {
@@ -395,6 +402,12 @@ impl Browser {
             }
             "idle" => self.sweep(false),
             "simulate-idle" if smoke_mode() => self.sweep(true),
+            "smoke-clear-history" if smoke_mode() => {
+                let reply = self.library(serde_json::json!({"op":"history-delete-range"}));
+                if reply.get("error").is_some() {
+                    return Err("Smoke history clear failed.");
+                }
+            }
             "save-positions" => self.save_positions(self.tabs.windows(), false),
             "session-save" => {
                 self.save_positions(self.tabs.windows(), false);
