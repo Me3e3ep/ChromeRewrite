@@ -98,6 +98,7 @@ static NSImage *dropdownIcon(NSString *name) {
     [row setNeedsDisplay:YES];
 }
 -(void)show:(NSMenu *)page {
+    NSMenu *previous=self.page;
     self.page=page;
     self.highlight=nil;
     NSMutableArray *items=page.itemArray.mutableCopy;
@@ -139,6 +140,15 @@ static NSImage *dropdownIcon(NSString *name) {
     doc.frame=NSMakeRect(0,0,width,y+11);
     self.documentView=doc;
     [doc scrollPoint:NSZeroPoint];
+    // Return to the exact group, including duplicate names and scrolled lists.
+    if (page==self.root && previous && previous!=page) {
+        for (DropdownRow *row in rows) {
+            if (row.item.submenu!=previous) continue;
+            self.highlight=row;
+            [row scrollRectToVisible:row.bounds];
+            break;
+        }
+    }
 }
 -(void)activate:(DropdownRow *)row {
     if (row.item.submenu) { [self show:row.item.submenu]; return; }

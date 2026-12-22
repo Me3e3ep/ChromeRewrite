@@ -1765,6 +1765,11 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
             if ([self.dropdown handleKey:e]) return YES;
         } else [self.dropdown removeFromSuperview];
     }
+    if (!f && (e.keyCode==36 || e.keyCode==76 || e.keyCode==49) &&
+        [self.window.firstResponder isKindOfClass:DropdownAnchor.class]) {
+        if (!e.isARepeat) [(DropdownAnchor *)self.window.firstResponder performClick:nil];
+        return YES;
+    }
     if (f==(NSEventModifierFlagControl|NSEventModifierFlagCommand) && [c isEqual:@"p"]) {
         if (!e.isARepeat) [self groupCurrentTab:nil];
         return YES;
