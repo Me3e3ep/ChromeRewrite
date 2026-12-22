@@ -1,6 +1,6 @@
 # ChromeRewrite progress
 
-Updated 2026-12-22 · macOS prototype · [Tested build 476530f](https://github.com/Me3e3ep/ChromeRewrite/commit/476530fc7b752b1f491363bcc28b9b3df7825837) · [Apple silicon download](https://github.com/Me3e3ep/ChromeRewrite/releases/tag/macos-preview-476530f)
+Updated 2026-12-22 · macOS prototype · Tested locally at `7ba59e3` · [Published build 476530f](https://github.com/Me3e3ep/ChromeRewrite/commit/476530fc7b752b1f491363bcc28b9b3df7825837) · [Apple silicon download](https://github.com/Me3e3ep/ChromeRewrite/releases/tag/macos-preview-476530f)
 
 Our goal is to use less memory than Chrome during study sessions while keeping familiar tab controls and protecting work in progress.
 
@@ -8,7 +8,8 @@ Our goal is to use less memory than Chrome during study sessions while keeping f
 
 | Owner | Status | Next handoff |
 | --- | --- | --- |
-| Dropdown UI | Merged through `4197241`. Custom tab group and three-dot menus. Group chips at either edge reappear when fully scrolled into view. | Native drag and layout checks passed at 440, 640 and 1100 points. Check physical input and outside-click dismissal. |
+| AppKit interaction QA | Merged desktop build 0.1.2 at `7ba59e3`. Both dropdowns dismissed on outside clicks and focus loss. Fixed Return activation, Back selection and tab movement outside editors. All 81 workspace tests, native layout checks, WebKit key tests, formatting, Clippy and release smoke passed. | Simulated AppKit events covered standard fields and frames. Physical input and closed shadow-root editors remain unverified. |
+| Dropdown UI | Merged through `4197241`. Custom tab group and three-dot menus. Group chips at either edge reappear when fully scrolled into view. | Native drag and layout checks passed at 440, 640 and 1100 points. Outside-click dismissal passed in AppKit. Physical input remains unverified. |
 | Interaction QA | Merged `cb29adf`. The Cargo suite now includes the macOS click fixture. All 139 synthetic clicks passed, including reaching group 31 in a 440 × 340 window. | All 80 workspace tests, formatting, Clippy, native layout, hover, grouping, drag, Find and browser smoke checks passed. |
 | Claude follow-ups | See [Claude UI assignments](CLAUDE_UI.md) for independent keyboard and visual QA tasks. | Use separate worktrees and report findings. |
 | UI worker · CG12 | Site information panels merged in `6a28728` after independent review. Native fixtures and browser smoke passed. | Test the four detail panels on live sites. Notifications remain read-only. |
