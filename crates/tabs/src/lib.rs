@@ -781,6 +781,13 @@ impl Tabs {
                 tab.revision = Revision(0);
                 tab.load = LoadId(self.id());
             }
+            // Filtering unsupported addresses can leave the selected survivor
+            // inside a collapsed group. Its tab must remain visible on restore.
+            for group in &mut window.groups {
+                if Some(group.id) == window.tabs[selected].group {
+                    group.collapsed = false;
+                }
+            }
             window.selected = Some(window.tabs[selected].id);
             self.open_saved(&mut window.tabs[selected], &mut effects);
             self.windows.insert(window.id, window);

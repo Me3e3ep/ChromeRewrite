@@ -319,6 +319,24 @@ fn append_session_keeps_current_work_and_loads_only_selected_tabs() {
 }
 
 #[test]
+fn restored_fallback_selection_is_visible() {
+    let (mut tabs, w, first) = setup();
+    tabs.command(Command::SetGroup(
+        w,
+        vec![first],
+        "Study".into(),
+        "blue".into(),
+    ));
+    let mut saved = tabs.windows();
+    saved[0].groups[0].collapsed = true;
+    saved[0].selected = None;
+    tabs.append_session(saved);
+    let restored = &tabs.windows()[1];
+    assert_eq!(restored.selected, Some(restored.tabs[0].id));
+    assert!(!restored.groups[0].collapsed);
+}
+
+#[test]
 fn group_lifecycle_uses_ids_and_restores_as_a_batch() {
     let (mut tabs, w, first) = setup();
     tabs.command(Command::NewTab(w));
