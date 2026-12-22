@@ -4,7 +4,7 @@ use crate::services::{web_candidate, Services};
 use contracts::{Activity, Command, Effect, LoadId, PageKey, PageRequest, SaveResult, TabId};
 use engine::{Backend, Engine};
 use recovery::{DraftIdentity, NavigationState, ReadingPosition};
-use shell::{parse_command, parse_page_control, render_line, PageControl};
+use shell::{parse_command, parse_page_control, render_line_with, PageControl};
 use std::{
     cell::RefCell,
     ffi::{c_char, CStr, CString},
@@ -39,6 +39,7 @@ unsafe extern "C" {
     fn browser_run(
         command: extern "C" fn(*const c_char),
         report: Report,
+        refresh: extern "C" fn(),
         draft: DraftAction,
         smoke: bool,
         rules: *const c_char,
@@ -278,7 +279,15 @@ impl Browser {
         for w in windows {
             let selected = w.tabs.iter().find(|t| Some(t.id) == w.selected);
             if let Some(t) = selected {
-                let line = CString::new(render_line(&w)).expect("hex-encoded snapshot");
+                // Live activity adds the loading throbber for the whole
+                // main-frame load and the speaker for playing tabs.
+                let line = CString::new(render_line_with(&w, |t| {
+                    activity(&PageKey {
+                        tab: t.id,
+                        load: t.load,
+                    })
+                }))
+                .expect("hex-encoded snapshot");
                 unsafe { present_window(line.as_ptr(), t.load.0) };
                 let raw = unsafe { pdf_pending(t.load.0) };
                 if !raw.is_null() {
@@ -642,6 +651,12 @@ extern "C" fn report(
     });
 }
 
+/// The native host coalesces page loading and playback changes into one call
+/// per run-loop turn. The shell redraws only the tabs whose state changed.
+extern "C" fn refresh() {
+    APP.with_borrow_mut(|app| app.render());
+}
+
 pub fn run() {
     let smoke = smoke_mode();
     let rules = APP.with_borrow_mut(|app| CString::new(app.services.rules()).unwrap());
@@ -652,6 +667,7 @@ pub fn run() {
         browser_run(
             command,
             report,
+            refresh,
             draft,
             smoke,
             rules.as_ptr(),

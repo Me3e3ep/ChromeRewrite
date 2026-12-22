@@ -35,6 +35,22 @@ static DraftAction draftAction;
 static uint64_t promptRequest;
 typedef void (*PageReport)(uint64_t, uint64_t, const char *, const char *, bool, bool);
 static PageReport report;
+// Tab strip indicators read loading and playback through page_activity.
+// Changes ask the coordinator for one render per run-loop turn, which the
+// shell applies in place and skips for unchanged windows.
+static void (*refreshTabs)(void);
+static BOOL refreshQueued;
+static NSUInteger refreshCount, loadingObservers;
+static void scheduleRefresh(void) {
+    if (refreshQueued || !refreshTabs) return;
+    refreshQueued = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        refreshQueued = NO;
+        refreshCount++;
+        refreshTabs();
+    });
+}
+static void *PageLoadingContext = &PageLoadingContext;
 static ShellCommandSink sendCommand;
 static bool smoke;
 static int webTest;
@@ -71,6 +87,7 @@ void user_notice(const char *message) {
 @property(nonatomic,strong) NSPopover *sitePopup;
 @property BOOL playbackSuspended;
 @property BOOL checkedPosition, playing, streaming, checkingMedia, checkingResponse;
+@property BOOL observingLoading;
 @property(nonatomic, strong) NSView *view;
 @property(nonatomic, copy) NSString *address;
 @end
@@ -100,12 +117,21 @@ static BOOL ignoredFailure(NSError *error);
     [self hideError];
     [web removeObserver:self forKeyPath:@"title"];
     [web removeObserver:self forKeyPath:@"URL"];
+    if (self.observingLoading) {
+        [web removeObserver:self forKeyPath:@"loading" context:PageLoadingContext];
+        self.observingLoading = NO;
+        loadingObservers--;
+    }
     web.navigationDelegate = nil;
     [web stopLoading];
 }
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
     change:(NSDictionary *)change context:(void *)context {
     WKWebView *web = object;
+    if (context == PageLoadingContext) {
+        if (web == self.view) scheduleRefresh();
+        return;
+    }
     if ([keyPath isEqual:@"URL"]) {
         [self.sitePopup close];
         self.generation++;
@@ -335,6 +361,9 @@ void page_open(uint64_t tab, uint64_t load, const char *raw) {
     page.view = web;
     [web addObserver:page forKeyPath:@"URL" options:0 context:nil];
     [web addObserver:page forKeyPath:@"title" options:0 context:nil];
+    [web addObserver:page forKeyPath:@"loading" options:0 context:PageLoadingContext];
+    page.observingLoading = YES;
+    loadingObservers++;
     if (restoreHistory(page, web, text)) return;
     if (smoke && [text hasPrefix:@"https://reader.invalid/"]) {
         NSString *body = [text hasSuffix:@"edit"] ? @"<textarea>unfinished</textarea>" : @"<article style='height:5000px'>Study</article>";
@@ -837,8 +866,10 @@ static void sampleActivity(BrowserPage *page, dispatch_group_t checks) {
             [web requestMediaPlaybackStateWithCompletionHandler:^(WKMediaPlaybackState state) {
                 page.checkingMedia = NO;
                 if (checks) dispatch_group_leave(checks);
-                if (generation == page.generation && pages[@(page.load)] == page)
-                    page.playing = state == WKMediaPlaybackStatePlaying;
+                if (generation == page.generation && pages[@(page.load)] == page) {
+                    BOOL playing = state == WKMediaPlaybackStatePlaying;
+                    if (playing != page.playing) { page.playing = playing; scheduleRefresh(); }
+                }
             }];
         }
     }
@@ -1006,7 +1037,19 @@ static void finishSmoke(int code) {
         subtype:0 data1:0 data2:0] atStart:NO];
 }
 
+static BOOL checkLoadingObservers(void);
 #import "NavigationSmoke.h"
+
+// Every live web view has exactly one loading observer and nothing else does.
+static BOOL checkLoadingObservers(void) {
+    NSUInteger web = 0;
+    for (BrowserPage *page in pages.allValues) {
+        BOOL live = [page.view isKindOfClass:WKWebView.class];
+        if (live != page.observingLoading) return NO;
+        if (live) web++;
+    }
+    return web == loadingObservers;
+}
 
 static void checkWebIdle(BrowserPage *page) {
     if (![page.address hasPrefix:@"https://reader.invalid/"]) return;
@@ -1054,7 +1097,16 @@ static void checkWebIdle(BrowserPage *page) {
                 completionHandler:^(id rejected, NSError *err) {
                     if (err || ![rejected boolValue]) { finishSmoke(26); return; }
                     puts("Web idle checks passed including stale probe, editor and media protection, release, scroll and zoom");
-                    TransferSmoke(shell);
+                    // Closed, released and replaced pages no longer observe loading.
+                    if (!checkLoadingObservers()) { finishSmoke(90); return; }
+                    // A burst of activity changes renders once.
+                    NSUInteger before = refreshCount;
+                    for (int i = 0; i < 3; i++) scheduleRefresh();
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (refreshCount != before + 1) { finishSmoke(91); return; }
+                        puts("Tab activity refresh checks passed: one coalesced render, loading observers balanced");
+                        TransferSmoke(shell);
+                    });
                 }];
         }];
     }
@@ -1400,7 +1452,7 @@ static void checkPDF(ShellView *shell, NSView *original) {
 }
 @end
 
-int browser_run(ShellCommandSink sink, PageReport callback, DraftAction draft, bool test, const char *rules, const char *youtube, const char *passive) {
+int browser_run(ShellCommandSink sink, PageReport callback, void (*refresh)(void), DraftAction draft, bool test, const char *rules, const char *youtube, const char *passive) {
     @autoreleasepool {
         smoke = test;
         passiveScript = [[WKUserScript alloc] initWithSource:@(passive)
@@ -1411,6 +1463,7 @@ int browser_run(ShellCommandSink sink, PageReport callback, DraftAction draft, b
             inContentWorld:WKContentWorld.defaultClientWorld];
         sendCommand = sink;
         report = callback;
+        refreshTabs = refresh;
         draftAction = draft;
         pages = [NSMutableDictionary dictionary];
         windows = [NSMutableDictionary dictionary];
