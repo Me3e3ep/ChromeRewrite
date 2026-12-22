@@ -325,7 +325,13 @@ int main(void) {
             NSEvent *commandF=[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
                 modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:window.windowNumber
                 context:nil characters:@"f" charactersIgnoringModifiers:@"f" isARepeat:NO keyCode:3];
-            assert(![shell key:commandF] && window.fullscreenRequests==1);
+            assert([shell key:commandF] && window.fullscreenRequests==1);
+            assert(shell.findBar.superview==shell && shell.findField);
+            NSMutableArray *otherTab=[snapshot mutableCopy];
+            otherTab[2]=@"2";
+            [shell apply:otherTab];
+            assert(!shell.findBar && !shell.findField);
+            [shell apply:snapshot];
             shell.recentPages=@[@{@"title":@"Example research",@"url":@"https://example.org/research"}];
             shell.bookmarkNodes=@[@{@"title":@"Research notes",@"url":@"https://example.org/notes"}];
             [window makeFirstResponder:shell.address];
