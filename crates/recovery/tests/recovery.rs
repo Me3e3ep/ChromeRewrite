@@ -553,6 +553,9 @@ fn compaction_drops_missing_files_but_keeps_the_batch() {
             url != reading_url(1) && url != reading_url(3)
         })
         .unwrap();
+    let mut urls = store.reading_urls().unwrap();
+    urls.sort();
+    assert_eq!(urls, vec![reading_url(0), reading_url(2), reading_url(3)]);
     // Entries in the batch are never offered for removal.
     assert_eq!(asked, vec![reading_url(0), reading_url(1), reading_url(2)]);
     assert_eq!(store.reading(&reading_url(1)).unwrap(), None);

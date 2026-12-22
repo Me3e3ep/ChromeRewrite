@@ -492,6 +492,12 @@ impl<K: KeyProvider> RecoveryStore<K> {
         self.write(&session)
     }
 
+    /// Every file URL with a saved position, for a caller that checks which
+    /// files still exist away from the main thread.
+    pub fn reading_urls(&self) -> Result<Vec<String>, Error> {
+        Ok(self.read()?.reading.into_keys().collect())
+    }
+
     pub fn reading(&self, url: &str) -> Result<Option<ReadingPosition>, Error> {
         Ok(self
             .read()?

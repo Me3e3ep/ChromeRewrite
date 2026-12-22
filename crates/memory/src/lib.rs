@@ -112,6 +112,14 @@ impl MemoryPolicy {
         self.urgent_due = Some(now + URGENT_INTERVAL);
         Some(page)
     }
+
+    /// The caller found the last urgent candidate cannot be released, for
+    /// example a parked form PDF. Give the slot to the next candidate now.
+    pub fn urgent_refused(&mut self, now: Duration) {
+        if self.pressure != Pressure::Normal {
+            self.urgent_due = Some(now);
+        }
+    }
 }
 
 impl IdlePolicy for MemoryPolicy {

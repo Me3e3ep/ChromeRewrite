@@ -232,4 +232,21 @@ mod pressure {
         assert!(policy.candidates(time(1000)).len() == 1);
         assert_eq!(policy.urgent_candidate(time(36), &[]), Some(tab(3)));
     }
+
+    #[test]
+    fn a_refused_page_passes_its_slot_to_the_next_one() {
+        let mut policy = MemoryPolicy::new();
+        let idle = Activity::default();
+        policy.observe(time(0), &tab(1), false, &idle);
+        policy.observe(time(1), &tab(2), false, &idle);
+        policy.set_pressure(Pressure::Critical, time(30));
+        assert_eq!(policy.urgent_candidate(time(30), &[]), Some(tab(1)));
+        assert_eq!(policy.urgent_candidate(time(30), &[]), None);
+        policy.urgent_refused(time(30));
+        assert_eq!(policy.urgent_candidate(time(30), &[]), Some(tab(2)));
+        // A refusal outside pressure never opens a slot.
+        policy.set_pressure(Pressure::Normal, time(31));
+        policy.urgent_refused(time(31));
+        assert_eq!(policy.urgent_candidate(time(31), &[]), None);
+    }
 }

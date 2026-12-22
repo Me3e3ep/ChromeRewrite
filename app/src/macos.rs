@@ -80,6 +80,17 @@ fn activity(key: &PageKey) -> Activity {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Release {
+    Released,
+    // A web page's asynchronous check was started.
+    Probing,
+    // This page cannot be released now.
+    Refused,
+    // live.enc could not be written.
+    Blocked,
+}
+
 struct Native;
 impl Backend for Native {
     fn open(&mut self, key: &PageKey, url: &str) -> Result<(), String> {
@@ -167,68 +178,89 @@ impl Browser {
     fn sweep_with(&mut self, simulate: bool, advance: std::time::Duration) {
         let windows = self.tabs.windows();
         self.services.observe_activity(&windows, activity);
-        let mut keys = self.services.candidates(simulate);
-        if let Some(key) = self.services.urgent_candidate(advance, &keys) {
-            keys.push(key);
+        let keys = self.services.candidates(simulate);
+        for key in keys.clone() {
+            self.release(key, &windows, simulate);
         }
-        for key in keys {
-            let Some((load, url, pos)) = self.positions.get(&key.tab) else {
-                if windows
-                    .iter()
-                    .flat_map(|w| &w.tabs)
-                    .any(|t| t.id == key.tab && t.load == key.load && web_candidate(&t.url))
-                {
-                    unsafe { web_probe(key.load.0, simulate, web_ready) };
-                }
-                continue;
-            };
-            if *load != key.load || !unsafe { pdf_eligible(load.0) } {
-                continue;
+        // A page the native side refuses, such as a parked form PDF, passes
+        // the urgent slot to the next candidate in the same tick.
+        while let Some(key) = self.services.urgent_candidate(advance, &keys) {
+            if self.release(key, &windows, simulate) != Release::Refused {
+                break;
             }
-            let Some(tab) = windows
+            self.services.urgent_refused(advance);
+        }
+    }
+    fn release(
+        &mut self,
+        key: PageKey,
+        windows: &[contracts::WindowSnapshot],
+        simulate: bool,
+    ) -> Release {
+        let Some((load, url, pos)) = self.positions.get(&key.tab) else {
+            if windows
                 .iter()
-                .filter(|w| w.selected != Some(key.tab))
                 .flat_map(|w| &w.tabs)
-                .find(|t| {
-                    t.id == key.tab
-                        && t.load == key.load
-                        && t.url == *url
-                        && t.state == contracts::PageState::Ready
-                })
-            else {
-                continue;
-            };
-            for event in self.engine.observe(
-                &key,
-                false,
-                activity(&key),
-                tab.revision,
-                Some(engine::PdfPosition {
-                    page: pos.page as usize,
-                    scale_milli: (pos.zoom * 1000.).round() as u32,
-                }),
-            ) {
-                self.tabs.event(event);
-            }
-            let requests = self.tabs.request_save(key.tab);
-            let [Effect::Page(PageRequest::Save(request, revision))] = requests.as_slice() else {
-                continue;
-            };
-            // Read the encrypted record back. A newer position for the same file,
-            // a failed write or a changed source must leave the view alive.
-            let url = url.clone();
-            let pos = *pos;
-            if request != &key
-                || !self.flush()
-                || self.services.saved_pdf(&url) != Some(pos)
-                || !self.engine.confirm_saved(&key, *revision)
+                .any(|t| t.id == key.tab && t.load == key.load && web_candidate(&t.url))
             {
-                self.tabs.saved(SaveResult::Failed(key));
-                continue;
+                unsafe { web_probe(key.load.0, simulate, web_ready) };
+                return Release::Probing;
             }
-            let effects = self.tabs.saved(SaveResult::Saved(key, *revision));
-            self.process(effects);
+            return Release::Refused;
+        };
+        if *load != key.load || !unsafe { pdf_eligible(load.0) } {
+            return Release::Refused;
         }
+        let Some(tab) = windows
+            .iter()
+            .filter(|w| w.selected != Some(key.tab))
+            .flat_map(|w| &w.tabs)
+            .find(|t| {
+                t.id == key.tab
+                    && t.load == key.load
+                    && t.url == *url
+                    && t.state == contracts::PageState::Ready
+            })
+        else {
+            return Release::Refused;
+        };
+        let (url, pos) = (url.clone(), *pos);
+        for event in self.engine.observe(
+            &key,
+            false,
+            activity(&key),
+            tab.revision,
+            Some(engine::PdfPosition {
+                page: pos.page as usize,
+                scale_milli: (pos.zoom * 1000.).round() as u32,
+            }),
+        ) {
+            self.tabs.event(event);
+        }
+        let requests = self.tabs.request_save(key.tab);
+        let [Effect::Page(PageRequest::Save(request, revision))] = requests.as_slice() else {
+            return Release::Refused;
+        };
+        let revision = *revision;
+        if request != &key {
+            self.tabs.saved(SaveResult::Failed(key));
+            return Release::Refused;
+        }
+        // A failed write stops urgent releases for this tick.
+        if !self.flush() {
+            self.tabs.saved(SaveResult::Failed(key));
+            return Release::Blocked;
+        }
+        // Read the encrypted record back. A newer position for the same file
+        // or a changed source must leave the view alive.
+        if self.services.saved_pdf(&url) != Some(pos) || !self.engine.confirm_saved(&key, revision)
+        {
+            self.tabs.saved(SaveResult::Failed(key));
+            return Release::Refused;
+        }
+        let effects = self.tabs.saved(SaveResult::Saved(key, revision));
+        self.process(effects);
+        Release::Released
     }
     // A WebKit probe can finish after selection, navigation, or close. Recheck
     // the current load, full idle interval and activity before writing anything.
@@ -433,7 +465,14 @@ impl Browser {
                 self.services.bookmark(&t.url, &t.title)?;
                 self.menus();
             }
-            "idle" => self.sweep(false),
+            "idle" => {
+                // Retry a failed write with backoff. The notice is not repeated.
+                if self.services.retry_due() {
+                    self.flush();
+                }
+                self.services.prune_tick();
+                self.sweep(false);
+            }
             "flush-positions" => {
                 self.flush();
             }

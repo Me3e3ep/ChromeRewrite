@@ -16,6 +16,7 @@ use std::{
     fs,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::PathBuf,
+    sync::mpsc::{self, Receiver, TryRecvError},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use url::Url;
@@ -48,16 +49,46 @@ pub struct Services {
     library_ui: library::api::Session,
     // PDF positions not yet written to live.enc, latest per file URL.
     pending: HashMap<String, ReadingPosition>,
-    compacted: bool,
+    // After a failed write, try again at this time, backing off to 5 minutes.
+    retry_at: Option<std::time::Duration>,
+    retry_delay: std::time::Duration,
+    prune: Prune,
 }
 
-// Keep a saved position unless its file is known to be gone. A missing
-// folder, such as an unmounted volume, keeps it.
-fn reading_file_exists(raw: &str) -> bool {
+const FIRST_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+const LAST_RETRY: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Dropping positions of deleted files, once per run. File checks run on a
+/// background thread because a stalled network volume can block them.
+enum Prune {
+    Idle,
+    Running {
+        gone: Receiver<Vec<String>>,
+        // Positions saved meanwhile are newer than the check and stay.
+        touched: HashSet<String>,
+    },
+    Done,
+}
+
+// True only when a local file is known to be deleted. Removable and network
+// volumes, including a stale empty folder under /Volumes, always keep their
+// positions, and so does a file whose folder is missing.
+fn reading_file_gone(raw: &str) -> bool {
     let Some(path) = Url::parse(raw).ok().and_then(|u| u.to_file_path().ok()) else {
-        return true;
+        return false;
     };
-    !(path.parent().is_some_and(|dir| dir.is_dir()) && matches!(path.try_exists(), Ok(false)))
+    let mounted = [
+        "/Volumes/",
+        "/Network/",
+        "/net/",
+        "/automount/",
+        "/private/var/automount/",
+    ]
+    .iter()
+    .any(|root| path.starts_with(root));
+    !mounted
+        && path.parent().is_some_and(|dir| dir.is_dir())
+        && matches!(path.try_exists(), Ok(false))
 }
 
 fn folder(b: &Bookmark) -> Value {
@@ -156,7 +187,9 @@ impl Services {
             live: None,
             library_ui: Default::default(),
             pending: HashMap::new(),
-            compacted: false,
+            retry_at: None,
+            retry_delay: std::time::Duration::ZERO,
+            prune: Prune::Idle,
         }
     }
     pub fn rules(&mut self) -> String {
@@ -323,29 +356,78 @@ impl Services {
         if !url.starts_with("file:///") || !pos.valid() {
             return false;
         }
+        if let Prune::Running { touched, .. } = &mut self.prune {
+            touched.insert(url.into());
+        }
         self.pending.insert(url.into(), pos);
         true
     }
     pub fn pending_pdfs(&self) -> usize {
         self.pending.len()
     }
-    /// Write every queued position with one atomic update of live.enc. The
-    /// first flush of a run also drops positions for files that are gone.
-    /// On failure the positions stay queued for the next flush.
+    /// Write every queued position with one atomic update of live.enc. It
+    /// checks no files, so it is safe on quit. On failure the positions stay
+    /// queued and `retry_due` schedules another attempt with backoff.
     pub fn flush_pdf(&mut self) -> Result<(), &'static str> {
         if self.pending.is_empty() {
             return Ok(());
         }
         let failed = "Could not save PDF reading position. Check Keychain and profile access.";
         let entries: Vec<_> = self.pending.iter().map(|(u, p)| (u.clone(), *p)).collect();
-        let compact = !self.compacted;
-        self.live(true)
-            .map_err(|_| failed)?
-            .save_readings(&entries, |url| !compact || reading_file_exists(url))
-            .map_err(|_| failed)?;
-        self.compacted = true;
+        let saved = self
+            .live(true)
+            .map_err(|_| failed)
+            .and_then(|store| store.save_readings(&entries, |_| true).map_err(|_| failed));
+        if saved.is_err() {
+            self.retry_delay = (self.retry_delay * 2).clamp(FIRST_RETRY, LAST_RETRY);
+            self.retry_at = Some(self.start.elapsed() + self.retry_delay);
+            return saved;
+        }
+        self.retry_at = None;
+        self.retry_delay = std::time::Duration::ZERO;
         self.pending.clear();
         Ok(())
+    }
+    /// Whether a failed write should be tried again now.
+    pub fn retry_due(&self) -> bool {
+        self.retry_due_at(self.start.elapsed())
+    }
+    fn retry_due_at(&self, now: std::time::Duration) -> bool {
+        !self.pending.is_empty() && self.retry_at.is_some_and(|at| now >= at)
+    }
+    /// Advance pruning by one step on an idle tick. It starts only once
+    /// recovery is already open, so it never asks for the Keychain key.
+    pub fn prune_tick(&mut self) {
+        match std::mem::replace(&mut self.prune, Prune::Done) {
+            Prune::Idle => {
+                let Some(Ok(urls)) = self.live.as_ref().map(|store| store.reading_urls()) else {
+                    self.prune = Prune::Idle;
+                    return;
+                };
+                let (send, gone) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = send.send(urls.into_iter().filter(|u| reading_file_gone(u)).collect());
+                });
+                self.prune = Prune::Running {
+                    gone,
+                    touched: HashSet::new(),
+                };
+            }
+            Prune::Running { gone, touched } => match gone.try_recv() {
+                Ok(list) => {
+                    let gone: HashSet<String> = list
+                        .into_iter()
+                        .filter(|url| !touched.contains(url) && !self.pending.contains_key(url))
+                        .collect();
+                    if let (false, Some(store)) = (gone.is_empty(), self.live.as_mut()) {
+                        let _ = store.save_readings(&[], |url| !gone.contains(url));
+                    }
+                }
+                Err(TryRecvError::Empty) => self.prune = Prune::Running { gone, touched },
+                Err(TryRecvError::Disconnected) => {}
+            },
+            Prune::Done => {}
+        }
     }
     /// The latest known position, queued or saved. Use for restoring a view.
     pub fn pdf(&mut self, url: &str) -> Option<ReadingPosition> {
@@ -476,6 +558,14 @@ impl Services {
         };
         self.policy
             .urgent_candidate(self.start.elapsed() + advance, exclude)
+    }
+    pub fn urgent_refused(&mut self, advance: std::time::Duration) {
+        let advance = if self.smoke {
+            advance
+        } else {
+            std::time::Duration::ZERO
+        };
+        self.policy.urgent_refused(self.start.elapsed() + advance);
     }
     /// Whether a page may still be released when an asynchronous check
     /// returns: past the normal deadline, or past the current pressure one.
@@ -897,28 +987,82 @@ mod tests {
     }
 
     #[test]
-    fn first_flush_drops_positions_of_deleted_files_only() {
+    fn pruning_runs_off_the_main_thread_and_keeps_mounted_and_newer_files() {
         let mut s = Services::new(true);
         let dir = s.dir.clone().unwrap();
         let kept = dir.join("kept.pdf");
         std::fs::write(&kept, b"%PDF").unwrap();
         let url = |name: &std::path::Path| Url::from_file_path(name).unwrap().to_string();
         let gone = url(&dir.join("gone.pdf"));
-        let unmounted = "file:///Volumes/missing-synthetic-volume/book.pdf";
-        for (i, u) in [url(&kept), gone.clone(), unmounted.into()]
-            .iter()
-            .enumerate()
-        {
+        let reopened = url(&dir.join("reopened.pdf"));
+        let volume = "file:///Volumes/missing-synthetic-volume/book.pdf";
+        let stale_root = "file:///Volumes/book.pdf";
+        let missing_folder = url(&dir.join("moved/book.pdf"));
+        let all = [
+            url(&kept),
+            gone.clone(),
+            reopened.clone(),
+            volume.into(),
+            stale_root.into(),
+            missing_folder.clone(),
+        ];
+        // Pruning waits until recovery is open and never runs inside a flush.
+        s.prune_tick();
+        assert!(matches!(s.prune, Prune::Idle));
+        for (i, u) in all.iter().enumerate() {
             assert!(s.queue_pdf(u, position(i as u64)));
         }
         s.flush_pdf().unwrap();
-        // The next run compacts once, keeping entries it cannot disprove.
-        s.compacted = false;
-        assert!(s.queue_pdf("file:///tmp/new.pdf", position(5)));
+        assert_eq!(s.saved_pdf(&gone), Some(position(1)));
+        s.prune_tick();
+        assert!(matches!(s.prune, Prune::Running { .. }));
+        // Saved after the check started: newer than its answer, so it stays.
+        assert!(s.queue_pdf(&reopened, position(9)));
         s.flush_pdf().unwrap();
-        assert!(s.saved_pdf(&url(&kept)).is_some());
-        assert!(s.saved_pdf(unmounted).is_some());
+        for _ in 0..200 {
+            s.prune_tick();
+            if matches!(s.prune, Prune::Done) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(matches!(s.prune, Prune::Done));
         assert_eq!(s.saved_pdf(&gone), None);
+        assert_eq!(s.saved_pdf(&reopened), Some(position(9)));
+        for kept in [url(&kept), volume.into(), stale_root.into(), missing_folder] {
+            assert!(s.saved_pdf(&kept).is_some(), "{kept}");
+        }
+    }
+
+    #[test]
+    fn failed_writes_retry_with_backoff_and_stop_once_saved() {
+        let mut s = Services::new(true);
+        let url = "file:///tmp/retry.pdf";
+        assert!(s.queue_pdf(url, position(1)));
+        s.flush_pdf().unwrap();
+        let path = s.dir.as_ref().unwrap().join("live.enc");
+        let good = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"CRF1 unreadable synthetic data").unwrap();
+        assert!(s.queue_pdf(url, position(2)));
+        let start = s.start.elapsed();
+        let secs = std::time::Duration::from_secs;
+        assert!(s.flush_pdf().is_err());
+        assert!(!s.retry_due_at(start));
+        assert!(s.retry_due_at(start + secs(6)));
+        assert!(s.flush_pdf().is_err());
+        // The second failure waits twice as long.
+        assert!(!s.retry_due_at(start + secs(8)));
+        assert!(s.retry_due_at(start + secs(11)));
+        for _ in 0..10 {
+            assert!(s.flush_pdf().is_err());
+        }
+        assert!(!s.retry_due_at(start + secs(299)));
+        assert!(s.retry_due_at(start + secs(301)));
+        // Repaired: the retry writes, and nothing further is due.
+        std::fs::write(&path, good).unwrap();
+        s.flush_pdf().unwrap();
+        assert_eq!(s.saved_pdf(url), Some(position(2)));
+        assert!(!s.retry_due_at(start + secs(10_000)));
     }
 
     #[test]
