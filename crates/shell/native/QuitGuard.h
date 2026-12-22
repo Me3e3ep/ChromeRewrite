@@ -99,6 +99,8 @@ static BOOL QuitGuardTrack(QuitGuard *guard, NSEvent *press) {
             e.type==NSEventTypeKeyDown;
         if (!released) continue;
         [guard releaseAt:e.timestamp];
+        // The reminder stays up exactly as long as a second press still quits.
+        QuitGuardShowReminder(guard.repeatWindow);
         // Another key press still reaches its window or menu.
         if (e.type==NSEventTypeKeyDown) [NSApp postEvent:e atStart:YES];
         return NO;

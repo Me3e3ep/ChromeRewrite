@@ -68,6 +68,15 @@
 -(void)browserReload:(id)sender { [self emitPageControl:@"reload"]; }
 -(void)browserReloadIgnoringCache:(id)sender { [self emitPageControl:@"reload-hard"]; }
 -(void)browserStop:(id)sender { if (self.navigationLoading && self.stopNavigation) self.stopNavigation(); }
+// Esc stops a load only after the focused view leaves it unhandled. WebKit
+// sees it first, so a page can close its own popup, menu or dialog.
+-(void)cancelOperation:(id)sender { [self browserStop:sender]; }
+-(void)keyDown:(NSEvent *)e {
+    NSEventModifierFlags f=e.modifierFlags & (NSEventModifierFlagCommand|NSEventModifierFlagShift|
+        NSEventModifierFlagOption|NSEventModifierFlagControl);
+    if (!f && e.keyCode==53) [self cancelOperation:nil];
+    else [super keyDown:e];
+}
 
 #pragma mark Tabs
 

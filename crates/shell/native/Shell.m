@@ -1772,11 +1772,6 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
             if ([self.dropdown handleKey:e]) return YES;
         } else [self.dropdown removeFromSuperview];
     }
-    // Esc stops a page load unless a text field needs it to cancel editing.
-    if (!f && e.keyCode==53 && self.navigationLoading && self.stopNavigation &&
-        ![self.window.firstResponder isKindOfClass:NSText.class]) {
-        self.stopNavigation(); return YES;
-    }
     if (!f && (e.keyCode==36 || e.keyCode==76 || e.keyCode==49) &&
         [self.window.firstResponder isKindOfClass:DropdownAnchor.class]) {
         if (!e.isARepeat) [(DropdownAnchor *)self.window.firstResponder performClick:nil];

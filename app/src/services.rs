@@ -21,8 +21,10 @@ use std::{
 use url::Url;
 use zeroize::Zeroizing;
 
-/// Encrypted files that share the Keychain session key.
-const RECOVERY_FILES: [&str; 3] = ["windows.enc", "live.enc", LAST_SESSION];
+/// Encrypted files holding work that only the Keychain session key can read.
+/// `last-session.enc` is left out: it is replaced at every quit, so a stale
+/// copy must never stop a lost key from being created again.
+const KEYED_WORK: [&str; 2] = ["windows.enc", "live.enc"];
 /// Windows saved on quit and offered at the next launch. Separate from the
 /// manual "Save Tab Session" snapshot in `windows.enc`, which it never replaces.
 const LAST_SESSION: &str = "last-session.enc";
@@ -44,6 +46,8 @@ pub(crate) fn forget_navigation_history(state: &mut NavigationState) {
 pub struct Services {
     dir: Option<PathBuf>,
     smoke: bool,
+    /// The launch prompt for `last-session.enc` has not been answered yet.
+    holding_last: std::cell::Cell<bool>,
     db: Option<Library>,
     policy: MemoryPolicy,
     seen: HashSet<PageKey>,
@@ -61,6 +65,17 @@ fn folder(b: &Bookmark) -> Value {
             json!({"title":b.title,"children":b.children.iter().map(folder).collect::<Vec<_>>()})
         }
     }
+}
+
+fn other_keyed_work(path: &std::path::Path, name: &str) -> Result<bool, &'static str> {
+    let mut found = false;
+    for other in KEYED_WORK.iter().filter(|other| **other != name) {
+        found |= path
+            .with_file_name(other)
+            .try_exists()
+            .map_err(|_| "Unable to check recovery state.")?;
+    }
+    Ok(found)
 }
 
 /// Keeps only restorable tabs and the windows that still have some.
@@ -161,6 +176,7 @@ impl Services {
         Self {
             dir,
             smoke,
+            holding_last: Default::default(),
             db,
             policy: MemoryPolicy::new(),
             seen: HashSet::new(),
@@ -280,16 +296,9 @@ impl Services {
         }
         let mut key = Zeroizing::new([0; 32]);
         if !self.smoke {
-            // Create a key only for a profile with no encrypted files. A missing
-            // key next to existing files must fail rather than replace it.
-            let mut others = false;
-            for other in RECOVERY_FILES.iter().filter(|other| **other != name) {
-                others |= path
-                    .with_file_name(other)
-                    .try_exists()
-                    .map_err(|_| "Unable to check recovery state.")?;
-            }
-            let provision = create && !exists && !others;
+            // Create a key only when no other encrypted work exists. A missing
+            // key next to such files must fail rather than replace it.
+            let provision = create && !exists && !other_keyed_work(&path, name)?;
             identity::keychain::session_key(provision, &mut key)
                 .map_err(|_| "Session key unavailable. Check Keychain access.")?;
         }
@@ -327,13 +336,25 @@ impl Services {
     /// Best-effort save on quit. Tabs still loading or showing an unsupported
     /// address are left out instead of failing the whole save.
     pub fn save_last(&self, windows: Vec<WindowSnapshot>) -> Result<(), &'static str> {
+        if self.holding_last.get() {
+            return Ok(());
+        }
         let windows = quit_snapshot(windows);
+        // An unreadable copy (corrupt, or from a lost key) holds nothing to
+        // keep. Replace it instead of failing on every quit.
+        if windows.is_empty() || self.read_last().is_err() {
+            self.forget_last()?;
+        }
         if windows.is_empty() {
-            return self.forget_last();
+            return Ok(());
         }
         self.store(LAST_SESSION, true)?
             .save_windows(&windows)
             .map_err(|_| "Unable to save the session.")
+    }
+    /// While held, quitting neither replaces nor deletes the saved session.
+    pub fn hold_last(&self, hold: bool) {
+        self.holding_last.set(hold);
     }
     /// Window and tab counts of the session saved on quit, if any.
     pub fn last_summary(&self) -> Option<(usize, usize)> {
@@ -347,11 +368,13 @@ impl Services {
     }
     /// Reads and deletes the session saved on quit, so it is offered once.
     pub fn restore_last(&self) -> Result<Vec<WindowSnapshot>, &'static str> {
+        self.hold_last(false);
         let windows = self.read_last()?;
         self.forget_last()?;
         Ok(windows)
     }
     pub fn forget_last(&self) -> Result<(), &'static str> {
+        self.hold_last(false);
         let path = self
             .dir
             .as_ref()
@@ -888,10 +911,45 @@ mod tests {
         assert_eq!(restored[0].tabs[0].url, "https://example.org/a");
         assert_eq!(restored[0].tabs[0].state, PageState::Unloaded);
         assert!(s.last_summary().is_none() && s.restore_last().is_err());
+        // An unanswered launch prompt keeps the session through a quit.
+        s.save_last(tabs.windows()).unwrap();
+        s.hold_last(true);
+        s.save_last(vec![]).unwrap();
+        assert_eq!(s.last_summary(), Some((1, 1)));
+        s.forget_last().unwrap();
         // Nothing restorable removes an older quit session.
         s.save_last(tabs.windows()).unwrap();
         s.save_last(vec![]).unwrap();
         assert!(s.last_summary().is_none());
         s.forget_last().unwrap();
+    }
+
+    #[test]
+    fn stale_last_session_is_replaced_and_never_blocks_a_new_key() {
+        let s = Services::new(true);
+        let dir = s.dir.clone().unwrap();
+        let last = dir.join(LAST_SESSION);
+        // Garbage stands in for a corrupt file or one written under a lost key.
+        std::fs::write(&last, b"not an encrypted session").unwrap();
+        assert!(s.last_summary().is_none());
+        // With only this leftover file, a missing key may still be created.
+        assert!(!other_keyed_work(&dir.join("windows.enc"), "windows.enc").unwrap());
+        assert!(!other_keyed_work(&last, LAST_SESSION).unwrap());
+        std::fs::write(dir.join("live.enc"), b"x").unwrap();
+        assert!(other_keyed_work(&dir.join("windows.enc"), "windows.enc").unwrap());
+        assert!(other_keyed_work(&last, LAST_SESSION).unwrap());
+        std::fs::remove_file(dir.join("live.enc")).unwrap();
+        let mut tabs = tabs::Tabs::default();
+        tabs.command(contracts::Command::NewWindow);
+        let first = tabs.windows()[0].tabs[0].id;
+        tabs.command(contracts::Command::Navigate(
+            first,
+            "https://example.org/".into(),
+        ));
+        s.save_last(tabs.windows()).unwrap();
+        assert_eq!(s.last_summary(), Some((1, 1)));
+        std::fs::write(&last, b"corrupt again").unwrap();
+        s.save_last(vec![]).unwrap();
+        assert!(!last.exists());
     }
 }

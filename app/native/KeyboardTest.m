@@ -127,6 +127,24 @@ int main(void) {
         [s closeFind];
         puts("Menu shortcuts from page focus passed");
 
+        // Esc stops a load only when the page leaves it unhandled.
+        __block int stops=0;
+        s.stopNavigation=^{ stops++; };
+        [s setNavigationBack:NO forward:NO loading:YES reload:YES];
+        [w makeFirstResponder:web];
+        js(web,@"b.focus()");
+        key(w,53,@"\033",0);
+        waitUntil(@"esc stops loading",^BOOL{return stops==1;});
+        js(web,@"window.escapes=0; t.addEventListener('keydown',e=>{if(e.key==='Escape'){e.preventDefault();escapes++;}}); t.focus()");
+        key(w,53,@"\033",0);
+        waitUntil(@"page handles esc",^BOOL{return [js(web,@"escapes") intValue]==1;});
+        key(w,6,@"z",0);   // A later key proves Esc was fully processed.
+        waitUntil(@"typing after esc",^BOOL{return value(web,@"xyzz");});
+        assert(stops==1);
+        [s setNavigationBack:NO forward:NO loading:NO reload:YES];
+        s.stopNavigation=nil;
+        puts("Esc reaches the page before it stops loading");
+
         // Space scrolls once the page has focus.
         [w makeFirstResponder:web];
         js(web,@"document.activeElement.blur(); scrollTo(0,0)");

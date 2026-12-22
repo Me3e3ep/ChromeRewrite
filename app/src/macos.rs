@@ -418,6 +418,8 @@ impl Browser {
             // At launch, offer the windows saved at the last quit.
             "launch" => match self.services.last_summary() {
                 Some((windows, tabs)) => unsafe {
+                    // Quitting before an answer must keep the offered session.
+                    self.services.hold_last(true);
                     offer_restore(
                         windows.min(u32::MAX as usize) as u32,
                         tabs.min(u32::MAX as usize) as u32,
@@ -426,8 +428,8 @@ impl Browser {
                 None => self.dispatch(Command::NewWindow),
             },
             // Quitting never waits for Keychain errors or unfinished pages.
+            // applicationWillTerminate: sends save-positions just before this.
             "session-quit-save" => {
-                self.save_positions(self.tabs.windows(), false);
                 if let Err(message) = self.services.save_last(self.tabs.windows()) {
                     eprintln!("{message}");
                 }
