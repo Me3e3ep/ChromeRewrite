@@ -930,9 +930,19 @@ void offer_restore(uint32_t windowCount, uint32_t tabCount) {
             windowCount, windowCount == 1 ? @"window" : @"windows", tabCount, tabCount == 1 ? @"tab" : @"tabs"];
         [alert addButtonWithTitle:@"Restore"];
         [alert addButtonWithTitle:@"Don’t Restore"];
+        if (!windowCount) {
+            alert.messageText = @"Your previous session couldn’t be read.";
+            alert.informativeText = @"Keep it to try again at the next launch. This session won’t replace it. Check Keychain access before restarting.";
+            alert.buttons[0].title = @"Keep Saved Session";
+            alert.buttons[1].title = @"Delete Saved Session";
+        }
         [NSApp activateIgnoringOtherApps:YES];
-        if ([alert runModal] == NSAlertFirstButtonReturn) command(@"session-restore-last");
-        else { command(@"session-forget-last"); command(@"window"); }
+        NSModalResponse answer = [alert runModal];
+        if (windowCount && answer == NSAlertFirstButtonReturn) command(@"session-restore-last");
+        else {
+            if (answer == NSAlertSecondButtonReturn) command(@"session-forget-last");
+            command(@"window");
+        }
     });
 }
 

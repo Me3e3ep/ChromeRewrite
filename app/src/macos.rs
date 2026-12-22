@@ -536,7 +536,7 @@ impl Browser {
             }
             // At launch, offer the windows saved at the last quit.
             "launch" => match self.services.last_summary() {
-                Some((windows, tabs)) => unsafe {
+                Ok(Some((windows, tabs))) => unsafe {
                     // Quitting before an answer must keep the offered session.
                     self.services.hold_last(true);
                     offer_restore(
@@ -544,7 +544,11 @@ impl Browser {
                         tabs.min(u32::MAX as usize) as u32,
                     )
                 },
-                None => self.dispatch(Command::NewWindow),
+                Ok(None) => self.dispatch(Command::NewWindow),
+                Err(_) => {
+                    self.services.hold_last(true);
+                    unsafe { offer_restore(0, 0) };
+                }
             },
             // Quitting never waits for Keychain errors or unfinished pages.
             // applicationWillTerminate: sends save-positions just before this.
@@ -555,9 +559,10 @@ impl Browser {
             }
             "session-restore-last" => {
                 // Only each window's selected tab loads; the rest wait for a click.
-                let result = self.services.restore_last().map(|windows| {
+                let result = self.services.restore_last().and_then(|windows| {
                     let effects = self.tabs.append_session(windows);
                     self.process(effects);
+                    self.services.forget_last()
                 });
                 if self.tabs.windows().is_empty() {
                     self.dispatch(Command::NewWindow);

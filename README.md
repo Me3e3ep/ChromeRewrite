@@ -24,7 +24,7 @@ Press ⌘L to enter an HTTP or HTTPS address. Bare domains use HTTPS and search 
 
 Clicking a tab, switching tabs or pressing Return in the address field gives the page keyboard focus, so Space, Page Down, the arrow keys, Home and End scroll it. A page keeps its focused text box when you switch away and back. Blank tabs, and tabs you left while typing an address, return to the address field.
 
-**Quitting.** Browser → Warn Before Quitting (⌘Q) is on by default. Hold ⌘Q for about a second, or press it again while the reminder shows. Choosing Quit from the menu or the Dock quits at once. On quit, the browser saves its windows, tabs and groups to a separate encrypted `last-session.enc`. At the next launch it offers to restore them once, and each tab loads when you select it. A tab that is still loading at quit is left out. A crash is not covered yet.
+**Quitting.** Browser → Warn Before Quitting (⌘Q) is on by default. Hold ⌘Q for about a second, or press it again while the reminder shows. Choosing Quit from the menu or the Dock quits at once. On quit, the browser saves its windows, tabs and groups to a separate encrypted `last-session.enc`. At the next launch it offers to restore them once, and each tab loads when you select it. Unsupported addresses are skipped. If the previous session is unreadable, you can keep it for a later launch or explicitly delete it. A crash is not covered yet.
 
 The AppKit shell sends commands to the Rust tab coordinator. Switching tabs keeps existing views alive. Closing a tab releases its view. Reopening loads the URL again.
 
