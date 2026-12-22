@@ -1,9 +1,9 @@
-// Run from the repo root with the custom dropdown implementation present.
-// xcrun clang -fobjc-arc -fblocks -framework AppKit -Icrates/shell/native crates/shell/tests/native/dropdown_clicks.m -o /tmp/dropdown-clicks
+// cargo test -p shell --test native native_dropdown_clicks
 // Optional: set SHELL_PREVIEW_DIR to an existing output directory before running.
 // Shell commands are intercepted. No web engine, files, or user profile are opened.
 #define SHELL_EMBEDDED
-#import "Shell.m"
+#import "../../native/Shell.m"
+#include <unistd.h>
 #include <assert.h>
 static NSString *result;
 @interface QAHome : NewTabView
@@ -76,6 +76,8 @@ static void check(ShellView *s,NSView *page) {
 }
 int main(void) {
  @autoreleasepool {
+    // Bound any unexpected modal or mouse tracking loop.
+    alarm(45);
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     [NSApp finishLaunching];
