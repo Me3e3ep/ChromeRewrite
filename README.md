@@ -14,6 +14,18 @@ Use stable Rust and Apple's Command Line Tools. Run `source "$HOME/.cargo/env"` 
 
 Press ⌘L to enter an HTTP or HTTPS address. Bare domains use HTTPS and search terms go to Google. Press ⌘O to open a local PDF in a new tab. Try ⌘T, ⌘W, ⇧⌘T and ⌘N. Typing a web address loads it in the current WebKit view, so back and forward history is kept. A server redirect adds one entry. If a page cannot load or its web process stops, the view stays and shows an error page with Reload. Reload retries the failed address. Back returns to the previous page. Moving between a webpage, a PDF and the new tab page still starts a new history.
 
+**Keyboard and menus.** The menu bar follows Chrome's order:
+- **Edit:** Undo ⌘Z and Redo ⇧⌘Z work in the address field, other native fields and web text boxes. Paste and Match Style ⌥⇧⌘V. Find ▸ adds Find Next ⌘G, Find Previous ⇧⌘G and Use Selection for Find ⌘E.
+- **View:** Stop ⌘. (or Esc while a page loads), Reload ⌘R and Reload Ignoring Cache ⇧⌘R.
+- **History:** Back ⌘[ and Forward ⌘].
+- **Tab:** next and previous tab with ⌥⌘→ and ⌥⌘←, ⌘1–⌘8 for the first eight tabs, and ⌘9 for the last tab.
+- **File:** Close Window ⇧⌘W. ⌘W also closes the History, Bookmarks and Downloads windows.
+- **Window and Help:** standard menus, so macOS lists open windows and Help can search every command.
+
+Clicking a tab, switching tabs or pressing Return in the address field gives the page keyboard focus, so Space, Page Down, the arrow keys, Home and End scroll it. A page keeps its focused text box when you switch away and back. Blank tabs, and tabs you left while typing an address, return to the address field.
+
+**Quitting.** Browser → Warn Before Quitting (⌘Q) is on by default. Hold ⌘Q for about a second, or press it again while the reminder shows. Choosing Quit from the menu or the Dock quits at once. On quit, the browser saves its windows, tabs and groups to a separate encrypted `last-session.enc`. At the next launch it offers to restore them once, and each tab loads when you select it. A tab that is still loading at quit is left out. A crash is not covered yet.
+
 The AppKit shell sends commands to the Rust tab coordinator. Switching tabs keeps existing views alive. Closing a tab releases its view. Reopening loads the URL again.
 
 ### Live services on macOS
@@ -73,6 +85,10 @@ The application routes commands to B. Route window effects to A and visits to E.
 G observes visibility and activity. Before passing an idle candidate to B, verify both the tab and load IDs. C must recheck the matching page and revision before releasing. Keep the original checkpoint key for restore even though reopening allocates a new load ID.
 
 The shared interfaces are a first version. Engine-specific checkpoint encoding, Keychain interaction, filtering backends and macOS process accounting belong in their respective modules. Never include URLs, credentials or draft contents in measurements.
+
+## Check keyboard shortcuts in WebKit
+
+`cargo test --workspace` also builds `app/native/KeyboardTest.m`. It uses the real menu bar with synthetic keys against local HTML: Undo and Redo in a web textarea, shortcuts while a page has focus, the focused element after a tab switch and Space scrolling. `crates/shell/tests/native/keyboard.m` checks the same menu with native fields, focus rules and the ⌘Q guard. Holding a physical ⌘Q and the real Delete key still need a manual check.
 
 ## Check tab movement in WebKit
 

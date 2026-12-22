@@ -88,6 +88,10 @@ fn page_controls_target_the_selected_page() {
         parse_page_control("reload\t4\t8"),
         Some((WindowId(4), TabId(8), PageControl::Reload))
     );
+    assert_eq!(
+        parse_page_control("reload-hard\t4\t8"),
+        Some((WindowId(4), TabId(8), PageControl::ReloadIgnoringCache))
+    );
     assert_eq!(parse_page_control("reload\tbad"), None);
 }
 

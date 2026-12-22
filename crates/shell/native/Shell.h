@@ -43,4 +43,28 @@ void ShellSetDownloadsHandler(ShellDownloadsHandler handler);
 -(void)moveSelectedTabBy:(NSInteger)delta;
 // Drop this window's typed-search suggestions after history is cleared.
 -(void)forgetSearches;
+-(void)searchTabs:(id)sender;
+-(void)groupCurrentTab:(id)sender;
+@end
+
+// Menu bar actions (nil target) and keyboard focus. See ShellKeyboard.h.
+@interface ShellView (Keyboard)
+-(void)browserBack:(id)sender;
+-(void)browserForward:(id)sender;
+-(void)browserReload:(id)sender;
+-(void)browserReloadIgnoringCache:(id)sender;
+-(void)browserStop:(id)sender;
+// Tags 1–8 select that tab and tag 9 the last tab.
+-(void)selectTabFromMenu:(NSMenuItem *)item;
+-(void)selectNextTab:(id)sender;
+-(void)selectPreviousTab:(id)sender;
+-(void)showFindBar:(id)sender;
+-(void)findNextMatch:(id)sender;
+-(void)findPreviousMatch:(id)sender;
+-(void)useSelectionForFind:(id)sender;
+-(void)selectTabID:(NSString *)tid;
+-(void)noteAddressFocusForTab:(NSString *)tid;
+// After a tab's view is attached: the address field for blank tabs and tabs
+// left while editing it, otherwise the page with its last focused element.
+-(void)restoreFocusForSelectedTab;
 @end

@@ -9,6 +9,8 @@
 #import "TabMove.h"
 #import "ErrorPage.h"
 #import "Library.h"
+#import "MainMenu.h"
+#import "QuitGuard.h"
 
 // Mirror recovery::ReadingPosition.
 typedef struct {
@@ -65,6 +67,7 @@ static WKUserScript *youtubeScript, *passiveScript;
 static NSArray *bookmarkTree;
 static NSArray *recentPages;
 static NSMenu *historyMenu;
+static NSInteger historyFixed;
 
 static NSString *lastNotice;
 void user_notice(const char *message) {
@@ -699,10 +702,11 @@ void page_control(uint64_t load, int action) {
     if (![view isKindOfClass:WKWebView.class]) return;
     WKWebView *web = (WKWebView *)view;
     if (page.errorPage) {
-        if (action == 0) { [page retryError]; return; }
+        if (action == 0 || action == 2) { [page retryError]; return; }
         if (action < 0 && [page backFromError]) return;
     }
-    if (action == 0) [web reload];
+    if (action == 2) [web reloadFromOrigin];
+    else if (action == 0) [web reload];
     else if (action < 0 && web.canGoBack) [web goBack];
     else if (action > 0 && web.canGoForward) [web goForward];
 }
@@ -848,10 +852,10 @@ void present_window(const char *snapshot, uint64_t load) {
             ReadingPosition pos = page.parkedPosition;
             applyReadingPosition(pdf, &pos, page.parkedAutoScales);
         }
-        if ([page.address isEqual:@"about:blank"]) {
-            shell.address.stringValue = @"";
-            [w makeFirstResponder:shell.address];
-        } else if (!shell.stripFocus) [w makeFirstResponder:view];
+        if ([page.address isEqual:@"about:blank"]) shell.address.stringValue = @"";
+        // The address field for blank tabs and tabs left while editing it,
+        // otherwise the page and its last focused element.
+        [shell restoreFocusForSelectedTab];
     }
     w.title = @"Rust Browser";
     if (created && !smoke) [w makeKeyAndOrderFront:nil];
@@ -907,6 +911,29 @@ static NSSet<NSString *> *siteDataTypes(BOOL cookies, BOOL cache) {
     if (cache) [types addObjectsFromArray:@[WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache,
         WKWebsiteDataTypeOfflineWebApplicationCache, WKWebsiteDataTypeFetchCache]];
     return types;
+}
+
+static ShellView *frontShell(void) {
+    for (NSWindow *w in NSApp.orderedWindows)
+        if (w.visible && [w.contentView isKindOfClass:ShellView.class]) return (ShellView *)w.contentView;
+    for (NSWindow *w in windows.allValues) return (ShellView *)w.contentView;
+    return nil;
+}
+
+// The previous quit saved these windows. Ask after the Rust call returns.
+void offer_restore(uint32_t windowCount, uint32_t tabCount) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = @"Restore your windows from last time?";
+        alert.informativeText = [NSString stringWithFormat:
+            @"%u %@ with %u %@ were open when you quit. Each tab loads when you select it.",
+            windowCount, windowCount == 1 ? @"window" : @"windows", tabCount, tabCount == 1 ? @"tab" : @"tabs"];
+        [alert addButtonWithTitle:@"Restore"];
+        [alert addButtonWithTitle:@"Don’t Restore"];
+        [NSApp activateIgnoringOtherApps:YES];
+        if ([alert runModal] == NSAlertFirstButtonReturn) command(@"session-restore-last");
+        else { command(@"session-forget-last"); command(@"window"); }
+    });
 }
 
 // Open a library entry in a new tab of the frontmost browser window.
@@ -1351,6 +1378,33 @@ static void checkSmoke(BrowserPage *page, NSString *title) {
 - (BOOL)resignFirstResponder { return !self.refuse; }
 @end
 
+// The selected page keeps keyboard focus, and the windows saved on quit
+// come back lazily once. The extra windows are closed again afterwards.
+static BOOL checkQuitSession(ShellView *shell, NSView *original) {
+    NSResponder *focus = shell.window.firstResponder;
+    if (![focus isKindOfClass:NSView.class] || ![(NSView *)focus isDescendantOf:original]) {
+        fprintf(stderr, "The selected page did not have keyboard focus\n"); return NO;
+    }
+    // The History menu keeps its fixed items and lists recent visits below them.
+    [(id<NSMenuDelegate>)NSApp.delegate menuNeedsUpdate:historyMenu];
+    if (historyMenu.numberOfItems != historyFixed + (NSInteger)MAX(recentPages.count, 1) ||
+        [historyMenu itemAtIndex:3].action != @selector(showHistory:) ||
+        [historyMenu itemAtIndex:historyFixed].action != (recentPages.count ? @selector(openRecent:) : NULL)) {
+        fprintf(stderr, "History menu items changed\n"); return NO;
+    }
+    NSSet *before = [NSSet setWithArray:windows.allKeys];
+    NSUInteger loaded = pages.count;
+    command(@"session-quit-save");
+    command(@"session-restore-last");
+    NSMutableArray *added = [NSMutableArray array];
+    for (NSString *wid in windows) if (![before containsObject:wid]) [added addObject:windows[wid]];
+    BOOL ok = added.count == before.count && pages.count == loaded + added.count;
+    command(@"session-restore-last");  // Offered once: nothing more to restore.
+    ok = ok && windows.count == before.count + added.count;
+    for (NSWindow *w in added) [w close];
+    return ok && windows.count == before.count && pages.count == loaded;
+}
+
 static void checkPDF(ShellView *shell, NSView *original) {
     command([@"bookmark\t" stringByAppendingString:shell.wid]);
     if (recentPages.count != 1 || shell.bookmarkNodes.count != 1) { finishSmoke(7); return; }
@@ -1528,7 +1582,8 @@ static void checkPDF(ShellView *shell, NSView *original) {
             if (windows.count != 2 || pages.count != 2 || original.superview != shell.content) {
                 finishSmoke(9); return;
             }
-            puts("WebKit rules, thumbnail deferral, automatic prompt backup, activity detection, history, bookmark, library bridge, site-data clearing, idle PDF unloading and restoration, tab return and session restore passed");
+            if (!checkQuitSession(shell, original)) { finishSmoke(36); return; }
+            puts("WebKit rules, thumbnail deferral, automatic prompt backup, activity detection, history, bookmark, library bridge, site-data clearing, idle PDF unloading and restoration, tab return, page focus, session restore and quit restore passed");
         }
         if (!opened || !resumed) { finishSmoke(4); return; }
         webTest = 1;
@@ -1537,8 +1592,10 @@ static void checkPDF(ShellView *shell, NSView *original) {
     });
 }
 
-@interface BrowserHost : NSObject <NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate,WKNavigationDelegate>
+@interface BrowserHost : NSObject <NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate,WKNavigationDelegate,ShellMenuHost>
 @property(nonatomic, strong) WKWebView *fixture;
+@property(nonatomic, strong) QuitGuard *quitGuard;
+@property(nonatomic) BOOL smokeQuitWarning;
 @end
 @implementation BrowserHost
 - (void)webView:(WKWebView *)web didFinishNavigation:(WKNavigation *)navigation {
@@ -1555,58 +1612,17 @@ static void checkPDF(ShellView *shell, NSView *original) {
         }];
 }
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
-    NSMenu *menu = [NSMenu new];
-    NSMenuItem *app = [menu addItemWithTitle:@"Browser" action:nil keyEquivalent:@""];
-    app.submenu = [NSMenu new];
-    [app.submenu addItemWithTitle:@"Quit Browser" action:@selector(terminate:) keyEquivalent:@"q"];
-    NSMenuItem *file = [menu addItemWithTitle:@"File" action:nil keyEquivalent:@""];
-    file.submenu = [NSMenu new];
-    [file.submenu addItemWithTitle:@"New Window" action:@selector(newWindow:) keyEquivalent:@"n"].target = self;
-    [file.submenu addItemWithTitle:@"Open PDF…" action:@selector(openPDF:) keyEquivalent:@"o"].target = self;
-    NSMenuItem *edit = [menu addItemWithTitle:@"Edit" action:nil keyEquivalent:@""];
-    edit.submenu = [NSMenu new];
-    [edit.submenu addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
-    [edit.submenu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
-    [edit.submenu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
-    [edit.submenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
-    [file.submenu addItemWithTitle:@"Import Bookmarks…" action:@selector(importBookmarks:) keyEquivalent:@""].target = self;
-    [file.submenu addItem:[NSMenuItem separatorItem]];
-    NSArray *actions = @[@"Save ChatGPT Draft…", @"Review ChatGPT Draft…", @"Delete ChatGPT Draft…",
-                         @"Start Automatic ChatGPT Backup…", @"Stop Automatic ChatGPT Backup"];
-    for (NSInteger i = 0; i < actions.count; i++) {
-        NSMenuItem *item = [file.submenu addItemWithTitle:actions[i] action:@selector(prompt:) keyEquivalent:@""];
-        item.target = self;
-        item.tag = i;
-    }
-    [file.submenu addItem:[NSMenuItem separatorItem]];
-    [file.submenu addItemWithTitle:@"Save Tab Session…" action:@selector(saveSession:) keyEquivalent:@""].target = self;
-    [file.submenu addItemWithTitle:@"Restore Saved Tabs" action:@selector(restoreSession:) keyEquivalent:@""].target = self;
-    [app.submenu insertItemWithTitle:@"Tab Diagnostics" action:@selector(diagnostics:) keyEquivalent:@"" atIndex:0].target = self;
-    NSMenuItem *history = [menu addItemWithTitle:@"History" action:nil keyEquivalent:@""];
-    historyMenu = [[NSMenu alloc] initWithTitle:@"History"];
-    history.submenu = historyMenu;
+    ShellInstallMainMenu(self, &historyMenu, &historyFixed);
     historyMenu.delegate = self;
-    [historyMenu addItemWithTitle:@"Show All History" action:@selector(showHistory:) keyEquivalent:@"y"].target = self;
-    NSMenuItem *clear = [historyMenu addItemWithTitle:@"Clear Browsing Data…" action:@selector(clearBrowsingData:)
-        keyEquivalent:[NSString stringWithFormat:@"%C", (unichar)NSBackspaceCharacter]];
-    clear.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
-    clear.target = self;
-    [historyMenu addItem:[NSMenuItem separatorItem]];
-    NSMenuItem *bookmarks = [menu addItemWithTitle:@"Bookmarks" action:nil keyEquivalent:@""];
-    bookmarks.submenu = [[NSMenu alloc] initWithTitle:@"Bookmarks"];
-    [bookmarks.submenu addItemWithTitle:@"Bookmark This Tab…" action:@selector(bookmark:) keyEquivalent:@"d"].target = self;
-    NSMenuItem *manager = [bookmarks.submenu addItemWithTitle:@"Bookmark Manager" action:@selector(bookmarkManager:) keyEquivalent:@"b"];
-    manager.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
-    manager.target = self;
     LibrarySetOpener(^(NSString *url) { openFromLibrary(url); });
     LibrarySetWebsiteDataClearer(^(BOOL cookies, BOOL cache, NSDate *since, void (^done)(void)) {
         // Tests never touch the persistent store.
         ClearSiteData(smoke ? WKWebsiteDataStore.nonPersistentDataStore : WKWebsiteDataStore.defaultDataStore,
                       siteDataTypes(cookies, cache), since, done);
     });
-    NSApp.mainMenu = menu;
     command(@"menus");
-    command(@"window");
+    // Offers to restore the windows saved at the last quit, or opens a window.
+    command(smoke ? @"window" : @"launch");
     if (smoke) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45*NSEC_PER_SEC),dispatch_get_main_queue(), ^{
             fprintf(stderr,"Timed out waiting for WebKit\n"); finishSmoke(1);
@@ -1697,7 +1713,34 @@ static void checkPDF(ShellView *shell, NSView *original) {
         user_notice("No backup remains for this label and conversation.");
     }
 }
-- (void)applicationWillTerminate:(NSNotification *)note { command(@"save-positions"); }
+// Saves PDF positions, then the windows, tabs and groups for the next launch.
+- (void)applicationWillTerminate:(NSNotification *)note {
+    command(@"save-positions");
+    command(@"session-quit-save");
+}
+- (BOOL)warnBeforeQuitting {
+    if (smoke) return self.smokeQuitWarning;
+    id value = [NSUserDefaults.standardUserDefaults objectForKey:@"WarnBeforeQuitting"];
+    return value ? [value boolValue] : YES;
+}
+- (void)toggleQuitWarning:(id)sender {
+    BOOL warn = !self.warnBeforeQuitting;
+    if (smoke) self.smokeQuitWarning = warn;
+    else [NSUserDefaults.standardUserDefaults setBool:warn forKey:@"WarnBeforeQuitting"];
+}
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (item.action == @selector(toggleQuitWarning:))
+        item.state = self.warnBeforeQuitting ? NSControlStateValueOn : NSControlStateValueOff;
+    return YES;
+}
+// Only a ⌘Q key press waits for a hold or a second press. Quit from the menu,
+// the Dock or a logout proceeds at once, as in Chrome.
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)app {
+    NSEvent *event = NSApp.currentEvent;
+    if (smoke || !windows.count || !self.warnBeforeQuitting || !QuitGuardIsQuitKey(event)) return NSTerminateNow;
+    if (!self.quitGuard) self.quitGuard = [QuitGuard new];
+    return QuitGuardTrack(self.quitGuard, event) ? NSTerminateNow : NSTerminateCancel;
+}
 - (void)saveSession:(id)sender { command(@"session-save"); }
 - (void)restoreSession:(id)sender { command(@"session-restore"); }
 - (void)diagnostics:(id)sender {
@@ -1714,8 +1757,8 @@ static void checkPDF(ShellView *shell, NSView *original) {
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     if (menu != historyMenu) return;
     command(@"menus");
-    // Keep Show All History, Clear Browsing Data and the separator.
-    while (menu.numberOfItems > 3) [menu removeItemAtIndex:3];
+    // Keep Back, Forward, Show All History, Clear Browsing Data and separators.
+    while (menu.numberOfItems > historyFixed) [menu removeItemAtIndex:historyFixed];
     if (!recentPages.count) [menu addItemWithTitle:@"No Recent Visits" action:nil keyEquivalent:@""];
     for (NSDictionary *entry in recentPages) {
         NSString *title = [entry[@"title"] length] ? entry[@"title"] : entry[@"url"];
@@ -1735,6 +1778,31 @@ static void checkPDF(ShellView *shell, NSView *original) {
     if ([shell isKindOfClass:ShellView.class]) navigate(shell,item.representedObject);
 }
 - (void)newWindow:(id)sender { command(@"window"); }
+// File menu items for keys the ShellView monitor handles in browser windows.
+// These run from a click or while another window, such as History, is key.
+- (void)newTabFromMenu:(id)sender {
+    ShellView *shell = frontShell();
+    if (!shell) { command(@"window"); return; }
+    [shell.window makeKeyAndOrderFront:nil];
+    command([@"new\t" stringByAppendingString:shell.wid]);
+}
+- (void)reopenClosedTab:(id)sender { command(@"reopen"); }
+- (void)openLocation:(id)sender {
+    if (!frontShell()) command(@"window");
+    ShellView *shell = frontShell();
+    if (!shell) return;
+    [shell.window makeKeyAndOrderFront:nil];
+    shell.stripFocus = NO;
+    [shell.window makeFirstResponder:shell.address];
+    [shell.address selectText:nil];
+}
+// ⌘W closes the selected tab, or a History, Bookmarks or Downloads window.
+- (void)closeTabOrWindow:(id)sender {
+    NSWindow *key = NSApp.keyWindow;
+    ShellView *shell = (ShellView *)key.contentView;
+    if (![shell isKindOfClass:ShellView.class]) [key performClose:sender];
+    else if (shell.selected.length) command([NSString stringWithFormat:@"close\t%@\t%@", shell.wid, shell.selected]);
+}
 - (void)openPDF:(id)sender {
     NSOpenPanel *panel = [NSOpenPanel openPanel];
     panel.allowedContentTypes = @[UTTypePDF];
