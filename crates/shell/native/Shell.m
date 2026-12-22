@@ -785,7 +785,7 @@ static CGFloat chipWidth(NSString *name) {
 #import "TabSearch.h"
 #import "Dropdown.h"
 @interface ShellView ()
-@property(nonatomic,weak) ToolbarDropdown *dropdown;
+@property(nonatomic,weak) ToolbarDropdown *activeDropdown;
 @property(nonatomic,strong) TabSearchController *tabSearchController;
 @property(nonatomic,strong) NSMutableDictionary *addressDrafts;
 @property(nonatomic,strong) StripViewport *viewport;
@@ -1145,6 +1145,8 @@ static CGFloat chipWidth(NSString *name) {
         else if (f.count==5) [tabs addObject:@[f[0],decode(f[1]),decode(f[2]),decode(f[3]),decode(f[4]),@"",@"0"]];
     }
     if (![old isEqual:self.selected]) [self hideSuggestions];
+    if (self.dropdown.anchor.tag==35 && (![old isEqual:self.selected] || ![oldTabs isEqual:tabs]))
+        [self.dropdown removeFromSuperview];
     self.tabs=tabs;
     NSMutableSet *live=[NSMutableSet set];
     for (NSArray *t in tabs) {
@@ -1254,6 +1256,11 @@ static CGFloat chipWidth(NSString *name) {
 -(void)showGroups:(NSButton *)sender {
     [self displayDropdown:self.tabGroupsMenu anchor:sender];
 }
+// Detached views may survive until the event autorelease pool drains.
+-(ToolbarDropdown *)dropdown {
+    ToolbarDropdown *menu=self.activeDropdown;
+    return menu.superview==self ? menu : nil;
+}
 -(void)displayDropdown:(NSMenu *)menu anchor:(NSButton *)sender {
     BOOL toggle=self.dropdown.anchor==sender;
     [self.dropdown removeFromSuperview];
@@ -1269,7 +1276,7 @@ static CGFloat chipWidth(NSString *name) {
     panel.backgroundColor=shade(25,29,30);
     panel.wantsLayer=YES; panel.layer.cornerRadius=12; panel.layer.masksToBounds=YES;
     [self addSubview:panel];
-    self.dropdown=panel;
+    self.activeDropdown=panel;
     [panel show:menu];
 }
 -(void)setFrameSize:(NSSize)size {
@@ -1345,7 +1352,8 @@ static CGFloat chipWidth(NSString *name) {
             button.imagePosition=NSImageLeft;
         button.contentTintColor=shade(215,218,224);
         }
-        button.frame=NSMakeRect(x,y,width,24); [self addSubview:button];
+        button.frame=NSMakeRect(x,y,width,24);
+        [self addSubview:button positioned:NSWindowBelow relativeTo:self.dropdown ?: [self viewWithTag:10]];
         x+=width+8;
     }
     if (index<nodes.count) {
@@ -1355,7 +1363,7 @@ static CGFloat chipWidth(NSString *name) {
         more.accessibilityLabel=@"More bookmarks"; more.toolTip=@"More bookmarks";
         more.frame=NSMakeRect(MAX(0,limit),y,30,24);
         more.payload=[nodes subarrayWithRange:NSMakeRange(index,nodes.count-index)];
-        [self addSubview:more];
+        [self addSubview:more positioned:NSWindowBelow relativeTo:self.dropdown ?: [self viewWithTag:10]];
     }
 }
 -(void)bookmarkOverflow:(BookmarkButton *)sender {
