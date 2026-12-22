@@ -8,8 +8,8 @@ Our goal is to use less memory than Chrome during study sessions while keeping f
 
 | Owner | Status | Next handoff |
 | --- | --- | --- |
-| Dropdown UI | `codex/dropdown-ui` owns shell dropdowns and tests for groups and ⋮. | Independent review and click checks. |
-| Interaction QA | `codex/dropdown-qa` owns isolated interaction tests and sanitized previews. | Exercise toolbar, tabs and both menus. |
+| Dropdown UI | `codex/dropdown-ui` reviewed locally at `ea97bab`. Workspace tests, formatting, Clippy and smoke passed. | Pending merge. When integrating Find in Page, keep both Find cleanup and group dropdown dismissal in Shell.m. Combined local preview passed smoke. |
+| Interaction QA | `codex/dropdown-qa` at `1678364` adds a standalone click fixture. 139 simulated clicks on `ea97bab`, including 440 and 1100 point windows and 31 groups. | A partial chip can appear at the scrolling tab strip edge. Physical keyboard and accessibility follow-ups are assigned below. |
 | Claude follow-ups | See [Claude UI assignments](CLAUDE_UI.md) for independent keyboard and visual QA tasks. | Use separate worktrees and report findings. |
 | UI worker · CG12 | Site information panels merged in `6a28728` after independent review. Native fixtures and browser smoke passed. | Test the four detail panels on live sites. Notifications remain read-only. |
 | UI worker · CG07 | Navigation controls merged in `0275ae5`. All 76 Rust tests, formatting, Clippy, native layout, WebKit navigation and browser smoke passed. | Live hover and remote network timing remain unverified. |
