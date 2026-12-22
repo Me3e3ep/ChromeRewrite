@@ -172,6 +172,19 @@ int main(void) {
     assert(notes.unloaded && !notes.throbber);
     assert([notes.accessibilityLabel isEqual:@"Timer 2, unloaded to save memory"]);
     assert(problems.audible && [problems.accessibilityLabel isEqual:@"Problems, playing audio"]);
+    // Four tabs at a 440-point window width leave 69 points per tab.
+    // Check both the close threshold and the first width with room for audio.
+    TabButton *compact=[[TabButton alloc] initWithFrame:NSMakeRect(0,0,69,34)];
+    compact.audible=YES;
+    for (NSInteger width=48; width<=100; ++width) {
+        [compact setFrameSize:NSMakeSize(width,34)];
+        assert(NSIsEmptyRect(compact.closeCircle)==(width<68));
+        assert(NSIsEmptyRect(compact.audioRect)==(width<88));
+        if (width>=88) {
+            assert(NSMinX(compact.audioRect)>=NSMaxX(compact.iconRect)+4);
+            assert(NSMaxX(compact.audioRect)==NSMinX(compact.closeCircle)-4);
+        }
+    }
     // The speaker sits 4 points left of the close button, inside the tab.
     NSRect audio=problems.audioRect;
     assert(NSWidth(audio)==16 && NSMaxX(audio)==NSMinX(problems.closeCircle)-4);
