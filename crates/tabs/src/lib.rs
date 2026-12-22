@@ -17,6 +17,8 @@ pub struct Tabs {
     activity: HashMap<TabId, Activity>,
     pending: HashMap<TabId, Revision>,
     releasing: HashMap<TabId, Revision>,
+    /// Child → opener for tabs opened from a link, in Chrome's opener order.
+    openers: HashMap<TabId, TabId>,
 }
 
 impl Tabs {
@@ -108,20 +110,97 @@ impl Tabs {
             "about:blank".into(),
         )));
     }
+    /// The user started a different task in this window: forget its openers.
+    fn forget_openers(&mut self, w: WindowId) {
+        if let Some(win) = self.windows.get(&w) {
+            for t in &win.tabs {
+                self.openers.remove(&t.id);
+            }
+        }
+    }
+    /// Insert a loading page for `url` and request it from the engine.
+    fn insert_page(
+        &mut self,
+        w: WindowId,
+        pos: usize,
+        url: String,
+        group: Option<GroupId>,
+        effects: &mut Vec<Effect>,
+    ) -> TabId {
+        let tab = TabId(self.id());
+        let load = LoadId(self.id());
+        let win = self.windows.get_mut(&w).unwrap();
+        win.tabs.insert(
+            pos.min(win.tabs.len()),
+            TabSnapshot {
+                id: tab,
+                load,
+                url: url.clone(),
+                title: url.clone(),
+                group,
+                state: PageState::Loading,
+                revision: Revision(0),
+            },
+        );
+        effects.push(Effect::Page(PageRequest::Open(PageKey { tab, load }, url)));
+        tab
+    }
+    fn open_link(&mut self, opener: TabId, url: String, d: Disposition, e: &mut Vec<Effect>) {
+        if d == Disposition::Window {
+            let w = self.new_window();
+            let tab = self.insert_page(w, 0, url, None, e);
+            self.windows.get_mut(&w).unwrap().selected = Some(tab);
+            return;
+        }
+        let Some((w, i)) = self.locate(opener) else {
+            return;
+        };
+        let win = &self.windows[&w];
+        // Chrome: a background tab goes after the tabs this opener already
+        // opened; a foreground tab goes right after the opener.
+        let pos = match d {
+            Disposition::BackgroundTab => (i + 1..win.tabs.len())
+                .rev()
+                .find(|&j| self.openers.get(&win.tabs[j].id) == Some(&opener))
+                .map_or(i + 1, |j| j + 1),
+            _ => i + 1,
+        };
+        let group = win.tabs[i].group;
+        let tab = self.insert_page(w, pos, url, group, e);
+        self.openers.insert(tab, opener);
+        if d == Disposition::ForegroundTab {
+            self.windows.get_mut(&w).unwrap().selected = Some(tab);
+        }
+    }
     fn remove_tab(
         &mut self,
         w: WindowId,
         tab: TabId,
         effects: &mut Vec<Effect>,
     ) -> Option<TabSnapshot> {
+        let opener = self.openers.remove(&tab);
+        self.openers.retain(|_, o| *o != tab);
         let win = self.windows.get_mut(&w)?;
         let i = win.tabs.iter().position(|t| t.id == tab)?;
         let t = win.tabs.remove(i);
         let next = if win.selected == Some(tab) {
             win.selected = None;
-            win.tabs
-                .get(i.min(win.tabs.len().saturating_sub(1)))
-                .map(|t| t.id)
+            // Closing a tab opened from a link returns to its next sibling,
+            // then to its opener, as Chrome does.
+            let sibling = opener.and_then(|o| {
+                let by = |t: &&TabSnapshot| self.openers.get(&t.id) == Some(&o);
+                win.tabs[i..]
+                    .iter()
+                    .find(by)
+                    .or_else(|| win.tabs[..i].iter().rev().find(by))
+                    .map(|t| t.id)
+                    .or_else(|| win.tabs.iter().find(|t| t.id == o).map(|t| t.id))
+            });
+            sibling.or_else(|| {
+                win.tabs
+                    .get(i.min(win.tabs.len().saturating_sub(1)))
+                    .map(|t| t.id)
+            })
         } else {
             None
         };
@@ -178,7 +257,13 @@ impl Tabs {
                 self.insert_blank(w, &mut e);
             }
             Command::NewTab(w) => self.insert_blank(w, &mut e),
-            Command::Select(w, t) => self.select(w, t, &mut e),
+            Command::Select(w, t) => {
+                if self.windows.get(&w).is_some_and(|x| x.selected != Some(t)) {
+                    self.forget_openers(w);
+                }
+                self.select(w, t, &mut e)
+            }
+            Command::OpenLink(opener, url, d) => self.open_link(opener, url, d, &mut e),
             Command::CloseTab(w, t) => {
                 let info = self.windows.get(&w).and_then(|win| {
                     win.tabs.iter().position(|x| x.id == t).map(|i| {
@@ -207,6 +292,8 @@ impl Tabs {
             Command::CloseWindow(w) => {
                 if let Some(win) = self.windows.remove(&w) {
                     for t in &win.tabs {
+                        self.openers.remove(&t.id);
+                        self.openers.retain(|_, o| *o != t.id);
                         self.invalidate(t.id);
                         self.activity.remove(&t.id);
                         if t.state != PageState::Unloaded {
@@ -300,6 +387,8 @@ impl Tabs {
             }
             Command::Navigate(t, url) => {
                 if let Some((w, i)) = self.locate(t) {
+                    // A typed address starts a new task, as in Chrome.
+                    self.forget_openers(w);
                     let old = self.key(t).unwrap();
                     self.invalidate(t);
                     self.activity.remove(&t);

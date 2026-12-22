@@ -90,3 +90,24 @@ fn page_controls_target_the_selected_page() {
     );
     assert_eq!(parse_page_control("reload\tbad"), None);
 }
+
+#[test]
+fn link_openings_parse_each_disposition() {
+    use contracts::Disposition::*;
+    // "https://a.test/" hex-encoded, as Shell.m and Links.h send it.
+    let url = "68747470733a2f2f612e746573742f";
+    for (word, d) in [
+        ("bg", BackgroundTab),
+        ("fg", ForegroundTab),
+        ("win", Window),
+    ] {
+        assert_eq!(
+            parse_command(&format!("open\t7\t{url}\t{word}")),
+            Some(Command::OpenLink(TabId(7), "https://a.test/".into(), d))
+        );
+    }
+    assert_eq!(parse_command(&format!("open\t7\t{url}\tpopup")), None);
+    assert_eq!(parse_command(&format!("open\tx\t{url}\tbg")), None);
+    assert_eq!(parse_command("open\t7\tzz\tbg"), None);
+    assert_eq!(parse_command("open\t7"), None);
+}

@@ -4,6 +4,9 @@
 typedef void (*ShellCommandSink)(const char *line);
 void ShellSetCommandSink(ShellCommandSink sink);
 NSView *ShellCreateNewTabView(void);
+// Where a link click opens, as Chrome does on macOS: "bg" for ⌘ or the middle
+// button, "fg" with ⇧ added, "win" for ⇧ alone, nil for the current tab.
+NSString *ShellLinkDisposition(NSEventModifierFlags flags, BOOL middle);
 @class ShellView;
 // The toolbar Downloads button calls this with itself as the anchor. Without
 // a handler it opens ~/Downloads in Finder.

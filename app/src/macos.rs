@@ -524,7 +524,13 @@ extern "C" fn library_call(
 
 extern "C" fn command(input: *const c_char) {
     let line = unsafe { CStr::from_ptr(input) }.to_string_lossy();
-    APP.with_borrow_mut(|app| {
+    // WebKit's createWebView sends a command synchronously so the new tab can
+    // adopt WebKit's configuration. A command arriving while the browser is
+    // busy is dropped (the pop-up stays blocked) instead of panicking.
+    APP.with(|app| {
+        let Ok(mut app) = app.try_borrow_mut() else {
+            return;
+        };
         if let Some((w, id, action)) = parse_page_control(&line) {
             if let Some(tab) = app.tabs.window(w).and_then(|win| {
                 win.tabs
