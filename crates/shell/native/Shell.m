@@ -26,12 +26,37 @@ static void emit(NSArray *a) {
 #import "Shell.h"
 #import "Library.h"
 #import "SiteIcons.h"
+#import "Theme.h"
 static ShellDownloadsHandler downloadsHandler;
 void ShellSetDownloadsHandler(ShellDownloadsHandler handler) { downloadsHandler=handler; }
 static NSColor *shade(CGFloat r, CGFloat g, CGFloat b) {
     return [NSColor colorWithSRGBRed:r/255 green:g/255 blue:b/255 alpha:1];
 }
-static NSColor *surface(void) { return shade(53,53,53); }
+static NSColor *surface(void) { return ThemeColor(ThemeToolbar); }
+// A layer-backed rectangle whose fill follows the view's appearance.
+@interface ThemeFillView : NSView
+@property(nonatomic) ThemeColorName fill;
+@property(nonatomic) BOOL edge;
+@end
+@implementation ThemeFillView
+-(BOOL)wantsUpdateLayer { return YES; }
+-(void)applyFill {
+    if (!self.layer) return;
+    self.layer.backgroundColor=ThemeCGColor(self.fill,self);
+    self.layer.borderWidth=self.edge ? 1 : 0;
+    self.layer.borderColor=self.edge ? ThemeCGColor(ThemePopupEdge,self) : NULL;
+}
+-(void)setEdge:(BOOL)edge { _edge=edge; [self applyFill]; }
+-(void)setFill:(ThemeColorName)fill { _fill=fill; [self applyFill]; self.needsDisplay=YES; }
+-(void)setWantsLayer:(BOOL)wants { [super setWantsLayer:wants]; [self applyFill]; }
+-(void)updateLayer { [self applyFill]; }
+-(void)viewDidMoveToWindow { [super viewDidMoveToWindow]; [self applyFill]; }
+-(void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self applyFill];
+    self.needsDisplay=YES;
+}
+@end
 // Empty tab-strip space remains available for dragging the native window.
 @interface StripViewport : NSClipView
 @end
@@ -191,11 +216,11 @@ static NSString *hoverTitle(NSString *title, NSString *site, NSString *localName
         }
     }
     if (!active && self.hovered) {
-        [shade(40,40,40) setFill];
+        [ThemeColor(ThemeTabHover) setFill];
         [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(r,5,1) xRadius:10 yRadius:10] fill];
     }
     if (!active && self.separator && !self.hovered) {
-        [shade(70,70,70) setFill]; NSRectFill(NSMakeRect(r.size.width-1,8,1,18));
+        [ThemeColor(ThemeTabDivider) setFill]; NSRectFill(NSMakeRect(r.size.width-1,8,1,18));
     }
     [NSGraphicsContext saveGraphicsState];
     if (r.size.width<68) {
@@ -205,15 +230,15 @@ static NSString *hoverTitle(NSString *title, NSString *site, NSString *localName
     if (self.siteImage) {
         [self.siteImage drawInRect:NSMakeRect(19,8,16,16) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
     } else {
-        [shade(190,195,200) setStroke];
+        [ThemeColor(ThemeFavicon) setStroke];
         NSBezierPath *globe=[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(20,9,14,14)];
         globe.lineWidth=1; [globe stroke];
         NSBezierPath *meridian=[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(24,9,6,14)];
         meridian.lineWidth=1; [meridian stroke];
-        [shade(190,195,200) setFill]; NSRectFill(NSMakeRect(20,15.5,14,1));
+        [ThemeColor(ThemeFavicon) setFill]; NSRectFill(NSMakeRect(20,15.5,14,1));
     }
     [NSGraphicsContext restoreGraphicsState];
-    NSDictionary *attrs=@{NSFontAttributeName:[NSFont systemFontOfSize:13 weight:active ? NSFontWeightMedium : NSFontWeightRegular],NSForegroundColorAttributeName:NSColor.whiteColor};
+    NSDictionary *attrs=@{NSFontAttributeName:[NSFont systemFontOfSize:13 weight:active ? NSFontWeightMedium : NSFontWeightRegular],NSForegroundColorAttributeName:ThemeColor(active ? ThemeTitleActive : ThemeTitleInactive)};
     CGFloat reserved=NSIsEmptyRect(self.closeRect) ? 12 : 32;
     CGFloat titleWidth=NSWidth(r)-42-reserved;
     if (titleWidth>=14) {
@@ -224,7 +249,7 @@ static NSString *hoverTitle(NSString *title, NSString *site, NSString *localName
     }
     if (!active && self.groupColor) { [self.groupColor setFill]; NSRectFill(NSMakeRect(0,self.isFlipped ? NSHeight(r)-2 : 0,NSWidth(r),2)); }
     if (self.closeHovered && !NSIsEmptyRect(self.closeRect)) {
-        [shade(75,75,75) setFill];
+        [ThemeColor(ThemePressed) setFill];
         [[NSBezierPath bezierPathWithOvalInRect:self.closeRect] fill];
     }
     if (!NSIsEmptyRect(self.closeRect)) [@"×" drawAtPoint:NSMakePoint(r.size.width-26,9) withAttributes:attrs];
@@ -311,11 +336,12 @@ static NSArray<NSImage *> *serviceIcons(void) {
             NSImage *mark=[[NSImage alloc] initWithData:data];
             if (!mark) { icons=@[]; return; }
             NSImage *badge=[NSImage imageWithSize:NSMakeSize(48,54) flipped:NO drawingHandler:^BOOL(NSRect rect) {
-                [shade(43,43,43) setFill];
+                [ThemeColor(ThemeTile) setFill];
                 [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(0,6,48,48)] fill];
                 [mark drawInRect:NSMakeRect(12,18,24,24)];
                 return YES;
             }];
+            badge.cacheMode=NSImageCacheNever;
             [loaded addObject:badge];
         }
         icons=[loaded copy];
@@ -355,13 +381,13 @@ static NSString *const ShortcutsChanged=@"ShellShortcutsChanged";
     [surface() setFill]; NSRectFill(NSIntersectionRect(dirty,self.bounds));
     CGFloat top=[self logoTop], w=self.bounds.size.width;
     NSString *logo=@"Google";
-    NSDictionary *a=@{NSFontAttributeName:[NSFont systemFontOfSize:88 weight:NSFontWeightRegular],NSForegroundColorAttributeName:NSColor.whiteColor};
+    NSDictionary *a=@{NSFontAttributeName:[NSFont systemFontOfSize:88 weight:NSFontWeightRegular],NSForegroundColorAttributeName:ThemeColor(ThemeTitleActive)};
     NSSize size=[logo sizeWithAttributes:a];
     if (top-82>NSMaxY(self.searchRect)) [logo drawAtPoint:NSMakePoint((w-size.width)/2,top-82) withAttributes:a];
-    [[NSColor colorWithWhite:0.98 alpha:1] setFill];
+    [ThemeColor(ThemeNewTabSearch) setFill];
     NSRect pill=self.searchRect;
     [[NSBezierPath bezierPathWithRoundedRect:pill xRadius:28 yRadius:28] fill];
-    [shade(32,33,36) setStroke];
+    [ThemeColor(ThemeIcon) setStroke];
     CGFloat x=NSMinX(pill), y=NSMinY(pill);
     NSBezierPath *magnifier=[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(x+24,y+22,12,12)];
     magnifier.lineWidth=2; [magnifier stroke];
@@ -565,7 +591,7 @@ static NSString *shortcutURL(NSString *input) {
         if (!add) {
             NSButton *menu=[NSButton buttonWithTitle:@"⋯" target:self action:@selector(shortcutMenu:)];
             menu.tag=i; menu.bordered=NO; menu.alphaValue=0.55;
-            menu.contentTintColor=NSColor.whiteColor;
+            menu.contentTintColor=ThemeColor(ThemeIcon);
             menu.accessibilityLabel=[NSString stringWithFormat:@"Options for %@",name];
             menu.toolTip=@"Shortcut options"; tile.menuButton=menu; [tile addSubview:menu];
         }
@@ -573,7 +599,7 @@ static NSString *shortcutURL(NSString *input) {
     }
     if (self.removedShortcut) {
         NSButton *undo=[NSButton buttonWithTitle:@"Shortcut removed · Undo" target:self action:@selector(undoShortcutRemoval:)];
-        undo.bordered=NO; undo.contentTintColor=NSColor.whiteColor; [self.shortcutDocument addSubview:undo];
+        undo.bordered=NO; undo.contentTintColor=ThemeColor(ThemeTitleActive); [self.shortcutDocument addSubview:undo];
     }
     [self setNeedsLayout:YES];
 }
@@ -613,14 +639,13 @@ static NSString *shortcutURL(NSString *input) {
     if ((self=[super initWithFrame:frame])) {
         self.shortcutDefaults=defaults;
         NSTextField *field=[NSTextField new]; field.tag=1;
-        field.appearance=[NSAppearance appearanceNamed:NSAppearanceNameAqua];
-        field.textColor=shade(32,33,36); field.bordered=NO; field.drawsBackground=NO;
-        field.placeholderAttributedString=[[NSAttributedString alloc] initWithString:@"Ask Google" attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:16],NSForegroundColorAttributeName:shade(100,100,100)}];
+        field.textColor=ThemeColor(ThemeOmniboxText); field.bordered=NO; field.drawsBackground=NO;
+        field.placeholderAttributedString=[[NSAttributedString alloc] initWithString:@"Ask Google" attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:16],NSForegroundColorAttributeName:ThemeColor(ThemePlaceholder)}];
         field.font=[NSFont systemFontOfSize:16];
         field.delegate=(id<NSTextFieldDelegate>)self;
         field.target=self; field.action=@selector(submit:); [self addSubview:field];
         NSButton *clear=[NSButton buttonWithTitle:@"×" target:self action:@selector(clearSearch:)];
-        clear.tag=5; clear.bordered=NO; clear.contentTintColor=shade(32,33,36);
+        clear.tag=5; clear.bordered=NO; clear.contentTintColor=ThemeColor(ThemeIcon);
         clear.toolTip=@"Clear search"; clear.hidden=YES; [self addSubview:clear];
         self.shortcutScroll=[[NSScrollView alloc] initWithFrame:NSZeroRect];
         self.shortcutScroll.hasVerticalScroller=YES;
@@ -632,7 +657,7 @@ static NSString *shortcutURL(NSString *input) {
         for (NSString *name in @[@"Gmail",@"Images"]) {
             NSButton *link=[NSButton buttonWithTitle:name target:self action:@selector(link:)];
             link.tag=[name isEqual:@"Gmail"] ? 3 : 4;
-            link.bordered=NO; link.contentTintColor=NSColor.whiteColor;
+            link.bordered=NO; link.contentTintColor=ThemeColor(ThemeTitleActive);
             link.font=[NSFont systemFontOfSize:13]; [self addSubview:link];
         }
         for (NSNumber *kind in @[@6,@7]) {
@@ -643,10 +668,10 @@ static NSString *shortcutURL(NSString *input) {
             button.accessibilityLabel=button.toolTip;
             button.image=[NSImage imageWithSize:NSMakeSize(32,32) flipped:NO drawingHandler:^BOOL(NSRect rect) {
                 if (account) {
-                    [shade(43,43,43) setFill];
+                    [ThemeColor(ThemeTile) setFill];
                     NSBezierPath *circle=[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(1,1,30,30)];
-                    [circle fill]; [shade(85,85,85) setStroke]; circle.lineWidth=1; [circle stroke];
-                    [shade(189,193,198) setFill];
+                    [circle fill]; [ThemeColor(ThemeToolbarSeparator) setStroke]; circle.lineWidth=1; [circle stroke];
+                    [ThemeColor(ThemeIcon) setFill];
                     [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(12,17,8,8)] fill];
                     NSBezierPath *body=[NSBezierPath bezierPath];
                     [body moveToPoint:NSMakePoint(7,9)];
@@ -654,12 +679,13 @@ static NSString *shortcutURL(NSString *input) {
                     [body curveToPoint:NSMakePoint(7,9) controlPoint1:NSMakePoint(20,4) controlPoint2:NSMakePoint(12,4)];
                     [body fill];
                 } else {
-                    [NSColor.whiteColor setFill];
+                    [ThemeColor(ThemeIcon) setFill];
                     for (int x=0;x<3;x++) for (int y=0;y<3;y++)
                         [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(6+8*x,6+8*y,4,4)] fill];
                 }
                 return YES;
             }];
+            button.image.cacheMode=NSImageCacheNever;
             button.imagePosition=NSImageOnly; [self addSubview:button];
         }
         NSArray *services=@[@[@"Gmail",@"https://mail.google.com"],@[@"YouTube",@"https://www.youtube.com"],@[@"Maps",@"https://maps.google.com"],@[@"Drive",@"https://drive.google.com"]];
@@ -668,7 +694,7 @@ static NSString *shortcutURL(NSString *input) {
             NSButton *b=[NSButton buttonWithTitle:services[i][0] target:self action:@selector(serviceLink:)];
             b.image=icons[i]; b.imagePosition=NSImageAbove; b.imageScaling=NSImageScaleNone;
             b.font=[NSFont systemFontOfSize:13]; b.accessibilityLabel=b.title;
-            b.tag=100+i; b.identifier=services[i][1]; b.bordered=NO; b.contentTintColor=NSColor.whiteColor;
+            b.tag=100+i; b.identifier=services[i][1]; b.bordered=NO; b.contentTintColor=ThemeColor(ThemeTitleActive);
             [self addSubview:b];
         }
         [self rebuildShortcuts];
@@ -692,17 +718,7 @@ static NSString *shortcutURL(NSString *input) {
 NSView *ShellCreateNewTabView(void) {
     return [[NewTabView alloc] initWithFrame:NSZeroRect];
 }
-static NSColor *groupColor(NSString *name) {
-    static NSDictionary *colors;
-    static dispatch_once_t once;
-    dispatch_once(&once,^{
-        colors=@{@"blue":shade(138,180,248),@"red":shade(242,139,130),
-                 @"green":shade(129,201,149),@"yellow":shade(253,214,99),
-                 @"purple":shade(197,138,249),@"orange":shade(252,173,112),
-                 @"pink":shade(255,139,203),@"cyan":shade(120,217,236)};
-    });
-    return colors[name.lowercaseString] ?: shade(189,193,198);
-}
+static NSColor *groupColor(NSString *name) { return ThemeGroupColor(name); }
 @interface GroupButton : NSButton
 @property(nonatomic,weak) ShellView *shell;
 @property(nonatomic,copy) NSString *gid, *label, *color;
@@ -717,7 +733,7 @@ static NSColor *groupColor(NSString *name) {
     }
     NSMutableParagraphStyle *style=[NSMutableParagraphStyle new];
     style.lineBreakMode=NSLineBreakByTruncatingTail; style.alignment=NSTextAlignmentCenter;
-    if (self.label.length) [self.label drawInRect:NSInsetRect(self.bounds,8,9) withAttributes:@{NSFontAttributeName:[NSFont systemFontOfSize:12],NSForegroundColorAttributeName:NSColor.blackColor,NSParagraphStyleAttributeName:style}];
+    if (self.label.length) [self.label drawInRect:NSInsetRect(self.bounds,8,9) withAttributes:@{NSFontAttributeName:[NSFont systemFontOfSize:12],NSForegroundColorAttributeName:ThemeTextOn(groupColor(self.color)),NSParagraphStyleAttributeName:style}];
 }
 -(void)toggle:(id)sender { self.shell.stripFocus=YES; self.shell.focusedGroup=self.gid; [self.window makeFirstResponder:self.shell]; emit(@[@"collapse",self.shell.wid,self.gid,self.collapsed ? @"false" : @"true"]); }
 -(void)edit:(id)sender {
@@ -821,6 +837,15 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
     else [self.window makeFirstResponder:self.address];
 }
 -(BOOL)acceptsFirstResponder { return YES; }
+// Colors are dynamic, so drawn views pick up a new appearance when they redraw.
+// Rebuild what holds resolved layer colors or lives in a separate window.
+-(void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self dismissHover];
+    if (self.suggestionPanel.superview) [self drawSuggestions];
+    for (NSView *view in self.strip.subviews) view.needsDisplay=YES;
+    self.needsDisplay=YES;
+}
 -(void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
     [NSNotificationCenter.defaultCenter removeObserver:self name:NSWindowDidResignKeyNotification object:nil];
@@ -892,7 +917,7 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
         self.tabSearch=[NSButton buttonWithTitle:@"⌄" target:self action:@selector(searchTabs:)];
         self.plus=[NSButton buttonWithTitle:@"+" target:self action:@selector(newTab:)];
         for (NSButton *button in @[self.tabSearch,self.plus]) {
-            button.bordered=NO; button.contentTintColor=NSColor.whiteColor; [self addSubview:button];
+            button.bordered=NO; button.contentTintColor=ThemeColor(ThemeIcon); [self addSubview:button];
         }
         // AppKit retracts the native title bar in full screen.
         NSMutableArray *controls=[NSMutableArray array];
@@ -913,17 +938,15 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
         self.siteButton=[NSButton buttonWithTitle:@"G" target:self action:@selector(siteInfo:)];
         self.siteButton.bordered=NO;
         self.siteButton.font=[NSFont boldSystemFontOfSize:17];
-        self.siteButton.contentTintColor=NSColor.whiteColor;
-        self.siteButton.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        self.siteButton.contentTintColor=ThemeColor(ThemeIcon);
         self.siteButton.toolTip=@"View site information";
         self.siteButton.accessibilityLabel=self.siteButton.toolTip;
         [self addSubview:self.siteButton];
-        self.address=[NSTextField new]; self.address.placeholderAttributedString=[[NSAttributedString alloc] initWithString:@"Search Google or type a URL" attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:15],NSForegroundColorAttributeName:shade(175,175,175)}];
+        self.address=[NSTextField new]; self.address.placeholderAttributedString=[[NSAttributedString alloc] initWithString:@"Search Google or type a URL" attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:15],NSForegroundColorAttributeName:ThemeColor(ThemePlaceholder)}];
         self.address.bordered=NO; self.address.drawsBackground=NO;
         self.address.usesSingleLineMode=YES;
         self.address.focusRingType=NSFocusRingTypeNone;
-        self.address.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-        self.address.textColor=NSColor.whiteColor; self.address.font=[NSFont systemFontOfSize:15];
+        self.address.textColor=ThemeColor(ThemeOmniboxText); self.address.font=[NSFont systemFontOfSize:15];
         self.address.delegate=self; self.address.target=self; self.address.action=@selector(navigate:);
         [self addSubview:self.address];
         NSArray *titles=@[@"arrow.left",@"arrow.right",@"arrow.clockwise"];
@@ -932,44 +955,41 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
             button.image=[NSImage imageWithSystemSymbolName:titles[i] accessibilityDescription:nil];
             button.image=[button.image imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:17 weight:NSFontWeightMedium]];
             button.imagePosition=NSImageOnly;
-            button.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-            button.bordered=NO; button.contentTintColor=NSColor.whiteColor;
+            button.bordered=NO; button.contentTintColor=ThemeColor(ThemeIcon);
             button.font=[NSFont systemFontOfSize:21];
             button.tag=21+i; button.toolTip=(@[@"Back",@"Forward",@"Reload"])[i];
             button.accessibilityLabel=button.toolTip;
             [self addSubview:button];
         }
         NSButton *star=[NSButton buttonWithTitle:@"" target:self action:@selector(bookmarkCurrent:)];
-        star.tag=31; star.bordered=NO; star.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        star.tag=31; star.bordered=NO;
         star.image=[NSImage imageWithSystemSymbolName:@"star" accessibilityDescription:@"Bookmark this tab"];
-        star.imagePosition=NSImageOnly; star.contentTintColor=NSColor.whiteColor;
+        star.imagePosition=NSImageOnly; star.contentTintColor=ThemeColor(ThemeIcon);
         star.toolTip=@"Bookmark this tab"; [self addSubview:star];
         NSButton *downloads=[NSButton buttonWithTitle:@"" target:self action:@selector(openDownloadsFolder:)];
         downloads.tag=33; downloads.bordered=NO;
         downloads.image=[NSImage imageWithSystemSymbolName:@"arrow.down.to.line" accessibilityDescription:@"Downloads"];
-        downloads.imagePosition=NSImageOnly; downloads.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-        downloads.contentTintColor=NSColor.whiteColor; downloads.toolTip=@"Downloads";
+        downloads.imagePosition=NSImageOnly;
+        downloads.contentTintColor=ThemeColor(ThemeIcon); downloads.toolTip=@"Downloads";
         [self addSubview:downloads];
         NSButton *profile=[NSButton buttonWithTitle:@"" target:self action:@selector(localProfile:)];
-        profile.tag=32; profile.bordered=NO; profile.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        profile.tag=32; profile.bordered=NO;
         profile.image=[NSImage imageWithSystemSymbolName:@"person.crop.circle" accessibilityDescription:@"Local profile"];
-        profile.imagePosition=NSImageOnly; profile.contentTintColor=NSColor.whiteColor;
+        profile.imagePosition=NSImageOnly; profile.contentTintColor=ThemeColor(ThemeIcon);
         profile.toolTip=@"Local profile"; [self addSubview:profile];
         DropdownAnchor *groups=[DropdownAnchor new];
         groups.title=@""; groups.target=self; groups.action=@selector(showGroups:);
-        groups.tag=35; groups.bordered=NO; groups.contentTintColor=NSColor.whiteColor;
-        groups.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        groups.tag=35; groups.bordered=NO; groups.contentTintColor=ThemeColor(ThemeIcon);
         groups.image=[NSImage imageWithSystemSymbolName:@"square.grid.2x2" accessibilityDescription:@"Tab groups"];
         groups.imagePosition=NSImageOnly; groups.toolTip=@"Tab groups"; groups.accessibilityLabel=groups.toolTip;
         [self addSubview:groups];
         self.bookmarkNodes=@[];
         NSButton *book=[NSButton buttonWithTitle:@"All Bookmarks" target:self action:@selector(bookmarks:)];
         book.image=bookmarkFolderIcon(); book.imagePosition=NSImageLeft; book.alignment=NSTextAlignmentLeft;
-        book.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-        book.bordered=NO; book.contentTintColor=NSColor.whiteColor; book.frame=NSMakeRect(16,0,130,20); book.tag=10; [self addSubview:book];
+        book.bordered=NO; book.contentTintColor=ThemeColor(ThemeBookmarkText); book.frame=NSMakeRect(16,0,130,20); book.tag=10; [self addSubview:book];
         DropdownAnchor *menu=[DropdownAnchor new];
         menu.title=@"⋮"; menu.target=self; menu.action=@selector(browserMenu:);
-        menu.tag=30; menu.bordered=NO; menu.contentTintColor=NSColor.whiteColor;
+        menu.tag=30; menu.bordered=NO; menu.contentTintColor=ThemeColor(ThemeIcon);
         menu.font=[NSFont systemFontOfSize:22]; menu.toolTip=@"Browser menu"; menu.accessibilityLabel=menu.toolTip; [self addSubview:menu];
         self.content=[NSView new];
         // A page can receive a dirty rect extending into the toolbar on macOS 14+.
@@ -988,16 +1008,16 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
 -(void)drawRect:(NSRect)dirty {
     [surface() setFill]; NSRectFill(dirty);
     CGFloat h=self.bounds.size.height,w=self.bounds.size.width;
-    [shade(5,5,5) setFill]; NSRectFill(NSMakeRect(0,h-40,w,40));
-    [shade(32,33,36) setFill];
+    [ThemeColor(ThemeFrame) setFill]; NSRectFill(NSMakeRect(0,h-40,w,40));
+    [ThemeColor(ThemeOmnibox) setFill];
     NSBezierPath *bar=[NSBezierPath bezierPathWithRoundedRect:self.addressPill xRadius:17 yRadius:17]; [bar fill];
-    [shade(53,53,53) setFill];
+    [ThemeColor(ThemeChip) setFill];
     [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(126,h-75,24,24)] fill];
     if (self.address.currentEditor) {
-        [shade(113,218,235) setStroke]; bar.lineWidth=2; [bar stroke];
+        [ThemeColor(ThemeFocusRing) setStroke]; bar.lineWidth=2; [bar stroke];
     }
-    [shade(100,100,100) setFill]; NSRectFill(NSMakeRect(0,h-120,w,1));
-    [shade(15,15,15) setFill]; NSRectFill(NSMakeRect(43,h-110,2,16));
+    [ThemeColor(ThemeToolbarSeparator) setFill]; NSRectFill(NSMakeRect(0,h-120,w,1));
+    [ThemeColor(ThemeToolbarSeparator) setFill]; NSRectFill(NSMakeRect(43,h-110,2,16));
     NSRectFill(NSMakeRect(MAX(0,w-137),h-110,2,16));
 }
 -(void)layout {
@@ -1017,7 +1037,7 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
     NSString *hint=NSWidth(self.address.frame)<210 ? @"Search or type" : @"Search Google or type a URL";
     if (![self.address.placeholderAttributedString.string isEqual:hint])
         self.address.placeholderAttributedString=[[NSAttributedString alloc] initWithString:hint attributes:@{
-            NSFontAttributeName:[NSFont systemFontOfSize:15],NSForegroundColorAttributeName:shade(175,175,175)}];
+            NSFontAttributeName:[NSFont systemFontOfSize:15],NSForegroundColorAttributeName:ThemeColor(ThemePlaceholder)}];
     for (NSButton *button in self.subviews) if ([button isKindOfClass:NSButton.class] && button.tag >= 21 && button.tag <= 23)
         button.frame=NSMakeRect(7+(button.tag-21)*36,h-77,32,28);
     [self viewWithTag:31].frame=star;
@@ -1053,21 +1073,23 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
         !NSIntersectsRect([tab convertRect:tab.bounds toView:self.viewport],self.viewport.bounds)) return;
     NSString *title=hoverTitle(tab.title,tab.siteLabel,tab.localName);
     CGFloat width=260, height=70;
-    NSView *content=[[NSView alloc] initWithFrame:NSMakeRect(0,0,width,height)];
+    ThemeFillView *content=[[ThemeFillView alloc] initWithFrame:NSMakeRect(0,0,width,height)];
     content.wantsLayer=YES;
-    content.layer.backgroundColor=shade( 40, 40, 40).CGColor;
+    content.fill=ThemePopup; content.edge=YES;
     content.layer.cornerRadius=10;
     NSTextField *heading=[NSTextField labelWithString:title];
     heading.font=[NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
-    heading.textColor=NSColor.whiteColor; heading.lineBreakMode=NSLineBreakByTruncatingTail;
+    heading.textColor=ThemeColor(ThemePopupText); heading.lineBreakMode=NSLineBreakByTruncatingTail;
     heading.frame=NSMakeRect(14,39,width-28,20); [content addSubview:heading];
     NSTextField *site=[NSTextField labelWithString:tab.siteLabel ?: @"New tab"];
-    site.font=[NSFont systemFontOfSize:12]; site.textColor=shade(185,185,185);
+    site.font=[NSFont systemFontOfSize:12]; site.textColor=ThemeColor(ThemePopupSecondary);
     site.lineBreakMode=NSLineBreakByTruncatingMiddle; site.frame=NSMakeRect(14,13,width-28,20); [content addSubview:site];
     NSPanel *panel=[[NSPanel alloc] initWithContentRect:content.bounds
         styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel
         backing:NSBackingStoreBuffered defer:NO];
     panel.releasedWhenClosed=NO; panel.opaque=NO; panel.backgroundColor=NSColor.clearColor;
+    // A separate window: match the browser window, not just the app.
+    panel.appearance=self.effectiveAppearance;
     panel.hasShadow=YES; panel.ignoresMouseEvents=YES; panel.contentView=content;
     NSRect anchor=[tab convertRect:tab.bounds toView:nil];
     anchor=[self.window convertRectToScreen:anchor];
@@ -1297,12 +1319,12 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
     [self dismissHover];
     ToolbarDropdown *panel=[ToolbarDropdown new];
     panel.root=menu; panel.anchor=sender;
-    panel.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     panel.hasVerticalScroller=YES;
     panel.scrollerStyle=NSScrollerStyleOverlay;
     panel.autohidesScrollers=YES;
-    panel.backgroundColor=shade(25,29,30);
+    panel.backgroundColor=ThemeColor(ThemeMenu);
     panel.wantsLayer=YES; panel.layer.cornerRadius=12; panel.layer.masksToBounds=YES;
+    panel.layer.borderWidth=1; panel.layer.borderColor=ThemeCGColor(ThemePopupEdge,self);
     [self addSubview:panel];
     self.activeDropdown=panel;
     [panel show:menu];
@@ -1332,10 +1354,10 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
     NSButton *forwardButton=(NSButton *)[self viewWithTag:22];
     NSButton *reloadButton=(NSButton *)[self viewWithTag:23];
     backButton.enabled=back; forwardButton.enabled=forward;
-    backButton.contentTintColor=back ? NSColor.whiteColor : [NSColor colorWithWhite:0.55 alpha:1];
-    forwardButton.contentTintColor=forward ? NSColor.whiteColor : [NSColor colorWithWhite:0.55 alpha:1];
+    backButton.contentTintColor=ThemeColor(back ? ThemeIcon : ThemeIconDisabled);
+    forwardButton.contentTintColor=ThemeColor(forward ? ThemeIcon : ThemeIconDisabled);
     self.navigationLoading=loading; reloadButton.enabled=loading || reload;
-    reloadButton.contentTintColor=reloadButton.enabled ? NSColor.whiteColor : [NSColor colorWithWhite:0.55 alpha:1];
+    reloadButton.contentTintColor=ThemeColor(reloadButton.enabled ? ThemeIcon : ThemeIconDisabled);
     NSString *symbol=loading ? @"xmark" : @"arrow.clockwise";
     reloadButton.image=[[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil]
         imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:17 weight:NSFontWeightMedium]];
@@ -1372,13 +1394,11 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
         BookmarkButton *button=[BookmarkButton new];
         button.title=node[@"title"]; button.target=self; button.action=@selector(bookmarkClicked:);
         button.tag=1000+index; button.payload=node;
-        button.bordered=NO; button.contentTintColor=NSColor.whiteColor;
+        button.bordered=NO; button.contentTintColor=ThemeColor(ThemeBookmarkText);
         button.font=[NSFont systemFontOfSize:13]; button.alignment=NSTextAlignmentLeft;
         if ([node[@"children"] isKindOfClass:NSArray.class]) {
             button.image=bookmarkFolderIcon();
-            button.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
             button.imagePosition=NSImageLeft;
-        button.contentTintColor=shade(215,218,224);
         }
         button.frame=NSMakeRect(x,y,width,24);
         [self addSubview:button positioned:NSWindowBelow relativeTo:self.dropdown ?: [self viewWithTag:10]];
@@ -1387,7 +1407,7 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
     if (index<nodes.count) {
         BookmarkButton *more=[BookmarkButton new];
         more.title=@"»"; more.target=self; more.action=@selector(bookmarkOverflow:);
-        more.tag=34; more.bordered=NO; more.contentTintColor=NSColor.whiteColor;
+        more.tag=34; more.bordered=NO; more.contentTintColor=ThemeColor(ThemeBookmarkText);
         more.accessibilityLabel=@"More bookmarks"; more.toolTip=@"More bookmarks";
         more.frame=NSMakeRect(MAX(0,limit),y,30,24);
         more.payload=[nodes subarrayWithRange:NSMakeRange(index,nodes.count-index)];
@@ -1432,7 +1452,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     BOOL saved=url.length && containsURL(self.bookmarkNodes,withoutFragment(url));
     star.image=[NSImage imageWithSystemSymbolName:saved ? @"star.fill" : @"star" accessibilityDescription:saved ? @"Edit bookmark" : @"Bookmark this tab"];
     star.toolTip=saved ? @"Edit bookmark for this tab" : @"Bookmark this tab";
-    star.contentTintColor=saved ? shade(138,180,248) : NSColor.whiteColor;
+    star.contentTintColor=ThemeColor(saved ? ThemeAccent : ThemeIcon);
 }
 -(void)forgetSearches {
     [self.sessionSearches removeAllObjects];
@@ -1463,7 +1483,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     NSButton *button=[self viewWithTag:33];
     button.image=[NSImage imageWithSystemSymbolName:active ? @"arrow.down.circle.fill" : @"arrow.down.to.line"
                            accessibilityDescription:active ? @"Downloads in progress" : @"Downloads"];
-    button.contentTintColor=active ? shade(138,180,248) : NSColor.whiteColor;
+    button.contentTintColor=ThemeColor(active ? ThemeAccent : ThemeIcon);
     button.toolTip=active ? @"Downloads in progress" : @"Downloads";
 }
 -(void)openDownloadsFolder:(id)sender {
@@ -1531,9 +1551,9 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     CGFloat height=12+32*self.suggestions.count;
     CGFloat top=NSMinY(self.addressPill)-4;
     if (top-height<0) height=MIN(height,top);
-    NSView *panel=[[NSView alloc] initWithFrame:NSMakeRect(NSMinX(self.addressPill),top-height,width,height)];
+    ThemeFillView *panel=[[ThemeFillView alloc] initWithFrame:NSMakeRect(NSMinX(self.addressPill),top-height,width,height)];
     panel.wantsLayer=YES;
-    panel.layer.backgroundColor=shade(45,46,49).CGColor;
+    panel.fill=ThemePopup; panel.edge=YES;
     panel.layer.cornerRadius=12;
     panel.layer.masksToBounds=YES;
     self.suggestionPanel=panel;
@@ -1545,15 +1565,15 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
         button.refusesFirstResponder=YES;
         button.wantsLayer=YES;
         button.layer.cornerRadius=7;
-        if ((NSInteger)i==self.suggestionIndex) button.layer.backgroundColor=shade(66,75,91).CGColor;
+        if ((NSInteger)i==self.suggestionIndex) button.layer.backgroundColor=ThemeCGColor(ThemePressed,self);
         NSString *kind=row[@"kind"];
         NSString *symbol=[kind isEqual:@"search"] ? @"magnifyingglass" : [kind isEqual:@"bookmark"] ? @"star" : @"clock";
         button.image=[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:kind];
         button.imagePosition=NSImageLeft;
-        button.contentTintColor=shade(215,218,224);
+        button.contentTintColor=ThemeColor(ThemePopupSecondary);
         button.alignment=NSTextAlignmentLeft;
         NSString *label=[@"  " stringByAppendingString:row[@"label"]];
-        NSMutableAttributedString *title=[[NSMutableAttributedString alloc] initWithString:label attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:14],NSForegroundColorAttributeName:NSColor.whiteColor}];
+        NSMutableAttributedString *title=[[NSMutableAttributedString alloc] initWithString:label attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:14],NSForegroundColorAttributeName:ThemeColor(ThemePopupText)}];
         NSRange match=[label rangeOfString:self.address.stringValue options:NSCaseInsensitiveSearch];
         if (match.location!=NSNotFound && match.length) [title addAttribute:NSFontAttributeName value:[NSFont boldSystemFontOfSize:14] range:match];
         button.attributedTitle=title;
@@ -1647,7 +1667,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     if (self.address.currentEditor) return;
     NSString *value=self.address.stringValue;
     NSDictionary *base=@{NSFontAttributeName:self.address.font ?: [NSFont systemFontOfSize:15],
-                         NSForegroundColorAttributeName:NSColor.whiteColor};
+                         NSForegroundColorAttributeName:ThemeColor(ThemeOmniboxText)};
     NSMutableAttributedString *styled=[[NSMutableAttributedString alloc] initWithString:value attributes:base];
     NSURLComponents *parts=[NSURLComponents componentsWithString:value];
     if ([parts.string isEqual:value] && [@[@"http",@"https"] containsObject:parts.scheme.lowercaseString ?: @""] && parts.host.length) {
@@ -1655,8 +1675,8 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
         // Only emphasize an exact host range in the original text.
         if (host.location!=NSNotFound && NSMaxRange(host)<=value.length &&
             [[value substringWithRange:host] caseInsensitiveCompare:parts.host]==NSOrderedSame) {
-            [styled addAttribute:NSForegroundColorAttributeName value:shade(180,180,180) range:NSMakeRange(0,value.length)];
-            [styled addAttribute:NSForegroundColorAttributeName value:NSColor.whiteColor range:host];
+            [styled addAttribute:NSForegroundColorAttributeName value:ThemeColor(ThemeOmniboxDim) range:NSMakeRange(0,value.length)];
+            [styled addAttribute:NSForegroundColorAttributeName value:ThemeColor(ThemeOmniboxText) range:host];
         }
     }
     self.address.attributedStringValue=styled;
@@ -1669,7 +1689,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
         NSString *draft=self.addressDrafts[self.selected][@"text"];
         if (draft) { self.address.stringValue=draft; editor.string=draft; }
         [editor.textStorage setAttributes:@{NSFontAttributeName:self.address.font ?: [NSFont systemFontOfSize:15],
-                                             NSForegroundColorAttributeName:NSColor.whiteColor}
+                                             NSForegroundColorAttributeName:ThemeColor(ThemeOmniboxText)}
                                    range:NSMakeRange(0,editor.textStorage.length)];
     }
     [self setNeedsDisplay:YES];
@@ -1729,22 +1749,21 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
         CGFloat width=MIN(342,MAX(180,NSWidth(self.bounds)-16));
         BOOL compact=width<300;
         CGFloat height=compact ? 54 : 34;
-        NSView *bar=[[NSView alloc] initWithFrame:NSMakeRect(MAX(8,NSWidth(self.bounds)-width-8),NSHeight(self.bounds)-120-height,width,height)];
-        bar.wantsLayer=YES; bar.layer.backgroundColor=shade(45,45,45).CGColor;
+        ThemeFillView *bar=[[ThemeFillView alloc] initWithFrame:NSMakeRect(MAX(8,NSWidth(self.bounds)-width-8),NSHeight(self.bounds)-120-height,width,height)];
+        bar.wantsLayer=YES; bar.fill=ThemePopup; bar.edge=YES;
         bar.layer.cornerRadius=8; bar.autoresizingMask=NSViewMinXMargin|NSViewMinYMargin;
         self.findBar=bar;
         CGFloat fieldWidth=MAX(40,width-(compact ? 122 : 184));
         NSTextField *field=[[NSTextField alloc] initWithFrame:NSMakeRect(8,compact ? 27 : 5,fieldWidth,24)];
-        field.placeholderString=@"Find in page"; field.textColor=NSColor.whiteColor;
-        field.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        field.placeholderString=@"Find in page"; field.textColor=ThemeColor(ThemePopupText);
         field.delegate=self; field.target=self; field.action=@selector(findNext:);
         self.findField=field; [bar addSubview:field];
         self.findStatus=[NSTextField labelWithString:@""];
         self.findStatus.font=[NSFont systemFontOfSize:10]; self.findStatus.frame=compact ? NSMakeRect(8,3,width-16,20) : NSMakeRect(fieldWidth+10,8,60,18);
-        self.findStatus.textColor=NSColor.whiteColor; [bar addSubview:self.findStatus];
+        self.findStatus.textColor=ThemeColor(ThemePopupSecondary); [bar addSubview:self.findStatus];
         for (NSInteger i=0;i<3;i++) {
             NSButton *button=[NSButton buttonWithTitle:(@[@"↑",@"↓",@"×"])[i] target:self action:@selector(findButton:)];
-            button.tag=i; button.bordered=NO; button.contentTintColor=NSColor.whiteColor;
+            button.tag=i; button.bordered=NO; button.contentTintColor=ThemeColor(ThemeIcon);
             button.accessibilityLabel=(@[@"Previous match",@"Next match",@"Close find"])[i];
             button.frame=NSMakeRect(width-108+36*i,compact ? 24 : 3,34,28); [bar addSubview:button];
         }
