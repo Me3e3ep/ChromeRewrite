@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#import "LossyUTF8.h"
 
 static NSString *decode(NSString *s) {
     NSMutableData *d = [NSMutableData data];
@@ -10,7 +11,7 @@ static NSString *decode(NSString *s) {
     return [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: @"";
 }
 static NSString *encode(NSString *s) {
-    NSData *d=[s dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *d=LossyUTF8Data(s);
     const unsigned char *b=d.bytes;
     NSMutableString *r=[NSMutableString string];
     for (NSUInteger i=0;i<d.length;i++) [r appendFormat:@"%02x",b[i]];
@@ -20,8 +21,8 @@ static void (*commandSink)(const char *);
 void ShellSetCommandSink(void (*sink)(const char *)) { commandSink=sink; }
 static void emit(NSArray *a) {
     NSString *line=[a componentsJoinedByString:@"\t"];
-    if (commandSink) commandSink(line.UTF8String);
-    else { puts(line.UTF8String); fflush(stdout); }
+    if (commandSink) commandSink(LossyUTF8(line));
+    else { puts(LossyUTF8(line)); fflush(stdout); }
 }
 #import "Shell.h"
 #import "Library.h"

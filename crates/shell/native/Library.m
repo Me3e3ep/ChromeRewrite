@@ -24,13 +24,13 @@ NSDictionary *LibraryRequest(NSDictionary *request) {
     NSData *data=[NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
     NSString *json=[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
     NSMutableArray *box=[NSMutableArray array];
-    if (!json || !libraryBridge(json.UTF8String,(__bridge void *)box,libraryReceive) || !box.count)
+    if (!json || !libraryBridge(LossyUTF8(json),(__bridge void *)box,libraryReceive) || !box.count)
         return @{@"error":@"The library could not complete this request."};
     return box[0];
 }
 
 static void libraryNotice(NSString *message) {
-    if (!NSApp.isRunning) { fprintf(stderr,"%s\n",message.UTF8String); return; }
+    if (!NSApp.isRunning) { fprintf(stderr,"%s\n",LossyUTF8(message)); return; }
     NSAlert *alert=[NSAlert new];
     alert.messageText=message;
     [alert runModal];

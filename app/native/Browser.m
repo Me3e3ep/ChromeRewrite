@@ -1,4 +1,5 @@
 #import "Shell.h"
+#import "LossyUTF8.h"
 #import <WebKit/WebKit.h>
 #import <PDFKit/PDFKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -29,7 +30,8 @@ static bool fingerprint(NSURL *file, ReadingPosition *p) {
 }
 
 typedef void (*DraftReply)(void *, const char *);
-typedef bool (*DraftAction)(const char *, const char *, const char *, void *, DraftReply);
+// account, conversation, save, text (NULL on review), review buffer, reply.
+typedef bool (*DraftAction)(const char *, const char *, bool, const char *, void *, DraftReply);
 static DraftAction draftAction;
 // A newer menu action (including delete in a second tab) cancels a pending read.
 static uint64_t promptRequest;
@@ -127,7 +129,7 @@ static BOOL ignoredFailure(NSError *error);
     uint64_t load = self.load;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (pages[@(load)] != self) return;
-        report(self.tab, load, address.UTF8String, title.UTF8String, failed, visit);
+        report(self.tab, load, LossyUTF8(address), LossyUTF8(title), failed, visit);
         if (smoke && visit) checkSmoke(self, title);
     });
 }
@@ -488,10 +490,10 @@ void web_probe(uint64_t load, bool simulate, WebReady ready) {
                     if (!history) return;
                     page.approvedGeneration = generation;
                     page.approved = YES;
-                    ready(page.tab, load, page.address.UTF8String, [value[1] doubleValue],
+                    ready(page.tab, load, LossyUTF8(page.address), [value[1] doubleValue],
                           [value[2] doubleValue], web.pageZoom, simulate, history.length ? history.bytes : NULL,
-                          history.length, historyList(web.backForwardList.backList).UTF8String,
-                          historyList(web.backForwardList.forwardList).UTF8String);
+                          history.length, LossyUTF8(historyList(web.backForwardList.backList)),
+                          LossyUTF8(historyList(web.backForwardList.forwardList)));
                     page.approved = NO;
                 }];
         }];
@@ -519,14 +521,14 @@ const char *pdf_capture(uint64_t load, ReadingPosition *pos) {
     pos->x = dest.point.x;
     pos->y = dest.point.y;
     pos->zoom = pdf.scaleFactor;
-    return pos->page < pdf.document.pageCount ? page.address.UTF8String : NULL;
+    return pos->page < pdf.document.pageCount && page.address ? LossyUTF8(page.address) : NULL;
 }
 
 const char *pdf_pending(uint64_t load) {
     BrowserPage *page = pages[@(load)];
     if (page.checkedPosition || !attachedPDF(page)) return NULL;
     page.checkedPosition = YES;
-    return page.address.UTF8String;
+    return page.address ? LossyUTF8(page.address) : NULL;
 }
 
 static void applyReadingPosition(PDFView *pdf, const ReadingPosition *pos, BOOL autoScales) {
@@ -757,13 +759,13 @@ void dismiss_window(uint64_t wid) {
 }
 
 // Commands are copied before handing control back to the AppKit event loop.
-static void command(NSString *line) { sendCommand(line.UTF8String); }
+static void command(NSString *line) { sendCommand(LossyUTF8(line)); }
 static void enqueue(const char *raw) {
     NSString *line = @(raw);
     dispatch_async(dispatch_get_main_queue(), ^{ command(line); });
 }
 static void navigate(ShellView *shell, NSString *address) {
-    NSData *data = [address dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *data = LossyUTF8Data(address);
     NSMutableString *line = [NSMutableString stringWithFormat:@"nav\t%@\t%@\t",shell.wid,shell.selected];
     const unsigned char *bytes = data.bytes;
     for (NSUInteger i=0; i<data.length; i++) [line appendFormat:@"%02x",bytes[i]];
@@ -860,8 +862,13 @@ static void copyDraft(void *context, const char *text) {
     [(__bridge NSMutableString *)context setString:@(text)];
 }
 
-static BOOL transferDraft(NSString *account, NSString *chat, NSString *text, NSMutableString *review) {
-    return draftAction(account.UTF8String, chat.UTF8String, text.UTF8String, (__bridge void *)review, copyDraft);
+// Save and review are separate requests, so text that cannot cross into Rust
+// fails the save instead of turning it into a review. Empty text deletes.
+static BOOL saveDraft(NSString *account, NSString *chat, NSString *text) {
+    return draftAction(LossyUTF8(account), LossyUTF8(chat), true, text ? LossyUTF8(text) : NULL, NULL, copyDraft);
+}
+static BOOL reviewDraft(NSString *account, NSString *chat, NSMutableString *review) {
+    return draftAction(LossyUTF8(account), LossyUTF8(chat), false, NULL, (__bridge void *)review, copyDraft);
 }
 
 static void readPrompt(BrowserPage *page, NSString *account, NSString *chat, BOOL automatic, void (^done)(BOOL)) {
@@ -894,7 +901,7 @@ static void readPrompt(BrowserPage *page, NSString *account, NSString *chat, BOO
             // Empty text can also mean a transient editor reset. Only explicit
             // deletion may remove a saved prompt.
             if (automatic && (![value length] || [page.lastBackup isEqual:value])) { done(YES); return; }
-            BOOL saved = transferDraft(account, chat, value, nil);
+            BOOL saved = saveDraft(account, chat, value);
             if (automatic) {
                 if (saved) page.lastBackup = value;
                 else [page stopBackup];
@@ -930,7 +937,7 @@ static void beginBackup(BrowserPage *page, NSString *account, NSString *chat, vo
 
 static void reviewPrompt(NSString *account, NSString *chat) {
     NSMutableString *text = [NSMutableString string];
-    if (!transferDraft(account, chat, nil, text)) return;
+    if (!reviewDraft(account, chat, text)) return;
     if (!text.length) { user_notice("No backup found for this label and conversation."); return; }
     NSAlert *panel = [NSAlert new];
     panel.messageText = @"Saved prompt";
@@ -986,12 +993,50 @@ static void checkProtectedField(BrowserPage *page, NSString *chat, ShellView *sh
             if (error) { finishSmoke(12); return; }
             backupTick(page, ^(BOOL accepted) {
                 NSMutableString *kept = [NSMutableString string];
-                if (accepted || page.backupChat || !transferDraft(@"test", chat, nil, kept) ||
-                    ![kept isEqual:updated] || !transferDraft(@"test", chat, @"", nil)) {
+                if (accepted || page.backupChat || !reviewDraft(@"test", chat, kept) ||
+                    ![kept isEqual:updated] || !saveDraft(@"test", chat, @"")) {
                     finishSmoke(13); return;
                 }
                 sampleActivity(page, nil);
                 checkLibrary(shell, ^{ checkPDF(shell, original); });
+            });
+        }];
+}
+// Wait up to three seconds for the first tab's shell title.
+static void awaitTabTitle(ShellView *shell, NSString *title, int tries, void (^next)(BOOL)) {
+    if ([shell.tabs.firstObject[1] isEqual:title] || tries <= 0) {
+        next([shell.tabs.firstObject[1] isEqual:title]);
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        awaitTabTitle(shell, title, tries - 1, next);
+    });
+}
+// Any page can produce unpaired UTF-16 surrogates. A draft holding one must
+// save as U+FFFD, and a title holding one must not crash the coordinator.
+static void checkLoneSurrogate(BrowserPage *page, NSString *chat, ShellView *shell, void (^next)(NSString *)) {
+    WKWebView *web = (WKWebView *)page.view;
+    [web evaluateJavaScript:@"document.querySelector('#prompt-textarea').innerText='Lone \\uD800 draft'"
+        completionHandler:^(id value, NSError *error) {
+            if (error) { finishSmoke(17); return; }
+            backupTick(page, ^(BOOL saved) {
+                NSMutableString *stored = [NSMutableString string];
+                if (!saved || !reviewDraft(@"test", chat, stored) || ![stored isEqual:@"Lone \uFFFD draft"]) {
+                    finishSmoke(17); return;
+                }
+                [web evaluateJavaScript:@"document.title='\\uD800 lone surrogate'" completionHandler:^(id v, NSError *e) {
+                    if (e) { finishSmoke(18); return; }
+                    awaitTabTitle(shell, @"\uFFFD lone surrogate", 60, ^(BOOL shown) {
+                        if (!shown) { finishSmoke(18); return; }
+                        [web evaluateJavaScript:@"document.title='Offline test'" completionHandler:^(id v2, NSError *e2) {
+                            awaitTabTitle(shell, @"Offline test", 60, ^(BOOL restored) {
+                                if (e2 || !restored) { finishSmoke(18); return; }
+                                puts("Lone surrogate checks passed for page title and draft backup");
+                                next(stored);
+                            });
+                        }];
+                    });
+                }];
             });
         }];
 }
@@ -1086,7 +1131,7 @@ static void checkSmoke(BrowserPage *page, NSString *title) {
     if (!chat) { finishSmoke(10); return; }
     readPrompt(page, @"test", chat, NO, ^(BOOL saved) {
         NSMutableString *review = [NSMutableString string];
-        if (!saved || !transferDraft(@"test", chat, nil, review) || ![review isEqual:@"Offline draft"]) {
+        if (!saved || !reviewDraft(@"test", chat, review) || ![review isEqual:@"Offline draft"]) {
             finishSmoke(11); return;
         }
         beginBackup(page, @"test", chat, ^(BOOL enabled) {
@@ -1099,11 +1144,13 @@ static void checkSmoke(BrowserPage *page, NSString *title) {
                     sampleActivity(page, nil);
                     backupTick(page, ^(BOOL savedEdit) {
                         NSMutableString *updated = [NSMutableString string];
-                        if (!savedEdit || !transferDraft(@"test",chat,nil,updated) ||
+                        if (!savedEdit || !reviewDraft(@"test",chat,updated) ||
                             ![updated isEqual:@"Updated draft"] || !(page_activity(page.load) & 8)) {
                             finishSmoke(16); return;
                         }
-                        checkProtectedField(page, chat, shell, original, updated);
+                        checkLoneSurrogate(page, chat, shell, ^(NSString *stored) {
+                            checkProtectedField(page, chat, shell, original, stored);
+                        });
                     });
                 }];
         });
@@ -1339,7 +1386,7 @@ static void checkPDF(ShellView *shell, NSView *original) {
         readPrompt(page, account, chat, NO, ^(BOOL saved) { if (saved) user_notice("Prompt text saved locally."); });
     } else if (item.tag == 1) {
         reviewPrompt(account, chat);
-    } else if (transferDraft(account, chat, @"", nil)) {
+    } else if (saveDraft(account, chat, @"")) {
         user_notice("No backup remains for this label and conversation.");
     }
 }

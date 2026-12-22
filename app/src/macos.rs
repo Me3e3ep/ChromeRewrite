@@ -14,9 +14,11 @@ use tabs::Tabs;
 type DraftReply = extern "C" fn(*mut std::ffi::c_void, *const c_char);
 type LibraryReply = extern "C" fn(*mut std::ffi::c_void, *const c_char);
 type LibraryCall = extern "C" fn(*const c_char, *mut std::ffi::c_void, LibraryReply) -> bool;
+// account, conversation, save, text (NULL on review), context, reply.
 type DraftAction = extern "C" fn(
     *const c_char,
     *const c_char,
+    bool,
     *const c_char,
     *mut std::ffi::c_void,
     DraftReply,
@@ -125,13 +127,12 @@ impl Browser {
                 self.positions.remove(&t.id);
                 let mut pos = ReadingPosition::default();
                 let raw = unsafe { pdf_capture(t.load.0, &mut pos) };
-                if !raw.is_null() {
-                    let url = unsafe { CStr::from_ptr(raw) }.to_string_lossy();
+                if let Some(url) = unsafe { native_text(raw) } {
                     if !self.services.save_pdf(&url, pos) {
                         notice("Could not save PDF reading position. Check Keychain and profile access.");
                         continue;
                     }
-                    self.positions.insert(t.id, (t.load, url.into_owned(), pos));
+                    self.positions.insert(t.id, (t.load, url, pos));
                     if park {
                         unsafe { pdf_park(t.load.0, &pos) };
                     }
@@ -281,8 +282,7 @@ impl Browser {
                 let line = CString::new(render_line(&w)).expect("hex-encoded snapshot");
                 unsafe { present_window(line.as_ptr(), t.load.0) };
                 let raw = unsafe { pdf_pending(t.load.0) };
-                if !raw.is_null() {
-                    let url = unsafe { CStr::from_ptr(raw) }.to_string_lossy();
+                if let Some(url) = unsafe { native_text(raw) } {
                     let resume = self
                         .positions
                         .remove(&t.id)
@@ -443,6 +443,29 @@ impl Browser {
         Ok(())
     }
 }
+/// Copies a string that native code lends for the duration of one call.
+/// NULL gives `None`; invalid UTF-8 becomes U+FFFD.
+///
+/// # Safety
+/// `raw` is NULL or points to a NUL-terminated string valid for this call.
+unsafe fn native_text(raw: *const c_char) -> Option<String> {
+    (!raw.is_null()).then(|| {
+        unsafe { CStr::from_ptr(raw) }
+            .to_string_lossy()
+            .into_owned()
+    })
+}
+
+/// The text a draft call saves, or `None` for a review. A save whose text did
+/// not arrive fails; it never turns into a review that reports success.
+fn draft_request(save: bool, text: Option<String>) -> Result<Option<String>, &'static str> {
+    match (save, text) {
+        (false, _) => Ok(None),
+        (true, Some(text)) => Ok(Some(text)),
+        (true, None) => Err("Draft could not be saved. Keep this tab open."),
+    }
+}
+
 fn notice(msg: &str) {
     let msg = CString::new(msg).expect("static or numeric message");
     unsafe { user_notice(msg.as_ptr()) };
@@ -465,24 +488,23 @@ thread_local! {
 extern "C" fn draft(
     account: *const c_char,
     conversation: *const c_char,
+    save: bool,
     text: *const c_char,
     context: *mut std::ffi::c_void,
     reply: DraftReply,
 ) -> bool {
     let id = DraftIdentity {
         origin: "https://chatgpt.com".into(),
-        account: unsafe { CStr::from_ptr(account) }
-            .to_string_lossy()
-            .into_owned(),
-        conversation: unsafe { CStr::from_ptr(conversation) }
-            .to_string_lossy()
-            .into_owned(),
+        account: unsafe { native_text(account) }.unwrap_or_default(),
+        conversation: unsafe { native_text(conversation) }.unwrap_or_default(),
         field: "prompt-textarea".into(),
     };
-    let text = if text.is_null() {
-        None
-    } else {
-        Some(unsafe { CStr::from_ptr(text) }.to_string_lossy())
+    let text = match draft_request(save, unsafe { native_text(text) }) {
+        Ok(text) => text,
+        Err(message) => {
+            notice(message);
+            return false;
+        }
     };
     match APP.with_borrow_mut(|app| app.services.draft(id, text.as_deref())) {
         Ok(Some(saved)) => {
@@ -507,8 +529,7 @@ extern "C" fn library_call(
     context: *mut std::ffi::c_void,
     reply: LibraryReply,
 ) -> bool {
-    let Ok(req) = serde_json::from_str(&unsafe { CStr::from_ptr(request) }.to_string_lossy())
-    else {
+    let Some(Ok(req)) = unsafe { native_text(request) }.map(|r| serde_json::from_str(&r)) else {
         return false;
     };
     let answer = APP.with(|app| match app.try_borrow_mut() {
@@ -523,7 +544,9 @@ extern "C" fn library_call(
 }
 
 extern "C" fn command(input: *const c_char) {
-    let line = unsafe { CStr::from_ptr(input) }.to_string_lossy();
+    let Some(line) = (unsafe { native_text(input) }) else {
+        return;
+    };
     APP.with_borrow_mut(|app| {
         if let Some((w, id, action)) = parse_page_control(&line) {
             if let Some(tab) = app.tabs.window(w).and_then(|win| {
@@ -547,11 +570,8 @@ extern "C" fn command(input: *const c_char) {
 }
 
 fn history_list(raw: *const c_char) -> Vec<String> {
-    if raw.is_null() {
-        return vec![];
-    }
-    unsafe { CStr::from_ptr(raw) }
-        .to_string_lossy()
+    unsafe { native_text(raw) }
+        .unwrap_or_default()
         .split('\n')
         .filter(|url| !url.is_empty())
         .map(str::to_owned)
@@ -576,9 +596,7 @@ extern "C" fn web_ready(
         tab: TabId(tab),
         load: LoadId(load),
     };
-    let current = unsafe { CStr::from_ptr(url) }
-        .to_string_lossy()
-        .into_owned();
+    let current = unsafe { native_text(url) }.unwrap_or_default();
     let state = NavigationState {
         current,
         scroll_x: x,
@@ -606,12 +624,8 @@ extern "C" fn report(
         tab: TabId(tab),
         load: LoadId(load),
     };
-    let url = unsafe { CStr::from_ptr(url) }
-        .to_string_lossy()
-        .into_owned();
-    let title = unsafe { CStr::from_ptr(title) }
-        .to_string_lossy()
-        .into_owned();
+    let url = unsafe { native_text(url) }.unwrap_or_default();
+    let title = unsafe { native_text(title) }.unwrap_or_default();
     APP.with_borrow_mut(|app| {
         if visit
             && !failed
@@ -661,5 +675,41 @@ pub fn run() {
     };
     if status != 0 {
         std::process::exit(status)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{draft_request, native_text};
+    use std::ffi::c_char;
+
+    #[test]
+    fn native_text_accepts_null_and_invalid_utf8() {
+        assert_eq!(unsafe { native_text(std::ptr::null()) }, None);
+        assert_eq!(
+            unsafe { native_text(c"Offline test".as_ptr()) }.as_deref(),
+            Some("Offline test")
+        );
+        // A lone surrogate encoded as CESU-style bytes is not UTF-8.
+        let bad = b"\xED\xA0\x80 lone\0";
+        assert_eq!(
+            unsafe { native_text(bad.as_ptr() as *const c_char) }.as_deref(),
+            Some("\u{FFFD}\u{FFFD}\u{FFFD} lone")
+        );
+    }
+
+    #[test]
+    fn a_save_never_becomes_a_review() {
+        assert!(draft_request(true, None).is_err());
+        assert_eq!(
+            draft_request(true, Some(String::new())),
+            Ok(Some(String::new()))
+        );
+        assert_eq!(
+            draft_request(true, Some("Lone \u{FFFD} draft".into())),
+            Ok(Some("Lone \u{FFFD} draft".into()))
+        );
+        assert_eq!(draft_request(false, None), Ok(None));
+        assert_eq!(draft_request(false, Some("ignored".into())), Ok(None));
     }
 }
