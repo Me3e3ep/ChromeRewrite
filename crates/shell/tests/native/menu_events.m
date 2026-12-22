@@ -123,6 +123,24 @@ int main(void) {
         [s layoutSubtreeIfNeeded];
         click(s.strip.subviews[1]);
         key(s,123,@"\uF702",NSEventModifierFlagCommand|NSEventModifierFlagShift|NSEventModifierFlagFunction,NO,@"move\t1\t2\t0");
+        // A native page control should allow movement even after address editing
+        // cleared strip focus. Text editors must keep their selection shortcuts.
+        key(s,37,@"l",NSEventModifierFlagCommand,NO,nil);
+        assert(!s.stripFocus && s.address.currentEditor);
+        NSTextField *editor=[[NSTextField alloc] initWithFrame:NSMakeRect(200,30,220,28)];
+        editor.stringValue=@"Text selection";
+        [s.content addSubview:editor];
+        assert([w makeFirstResponder:editor] && editor.currentEditor);
+        NSEventModifierFlags move=NSEventModifierFlagCommand|NSEventModifierFlagShift|NSEventModifierFlagFunction;
+        [editor.currentEditor setSelectedRange:NSMakeRange(4,0)];
+        key(s,123,@"\uF702",move,NO,nil);
+        assert(NSEqualRanges(editor.currentEditor.selectedRange,NSMakeRange(0,4)));
+        [editor.currentEditor setSelectedRange:NSMakeRange(4,0)];
+        key(s,124,@"\uF703",move,NO,nil);
+        assert(NSEqualRanges(editor.currentEditor.selectedRange,NSMakeRange(4,10)));
+        assert([w makeFirstResponder:content] && w.firstResponder==content);
+        key(s,123,@"\uF702",move,NO,@"move\t1\t2\t0");
+        key(s,124,@"\uF703",move,NO,@"move\t1\t2\t2");
         NSMutableArray *tabs=[@[@"S",@"1",@"1",@"1|41|||||0"] mutableCopy];
         for (int i=2;i<=32;i++) {
             [tabs addObject:[NSString stringWithFormat:@"%d|41||41|626c7565|%d|1",i,i+20]];
