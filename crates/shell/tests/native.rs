@@ -167,3 +167,30 @@ fn native_menu_events() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_lossy_utf8() {
+    let dir = std::env::temp_dir().join(format!("shell-lossy-utf8-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("lossy-utf8");
+    assert!(std::process::Command::new("xcrun")
+        .args(["clang", "-fobjc-arc", "-framework", "Foundation"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native/lossy_utf8.m"
+        ))
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .unwrap()
+        .success());
+    let output = std::process::Command::new(exe).output().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
