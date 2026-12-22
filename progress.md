@@ -1,6 +1,6 @@
 # ChromeRewrite progress
 
-Updated 2026-12-22 · macOS prototype · [v0.1.2 for Apple silicon](https://github.com/Me3e3ep/ChromeRewrite/releases/tag/v0.1.2) · [Tested source 7ba59e3](https://github.com/Me3e3ep/ChromeRewrite/commit/7ba59e306a985be12ea28f91baeb2e08ea1452e1)
+Updated 2026-12-22 · macOS prototype · [v0.1.3 for Apple silicon](https://github.com/Me3e3ep/ChromeRewrite/releases/tag/v0.1.3) · [Tested source 5c2e82a](https://github.com/Me3e3ep/ChromeRewrite/commit/5c2e82a97704b1deb73c96f17db5f3f661e33026)
 
 Our goal is to use less memory than Chrome during study sessions while keeping familiar tab controls and protecting work in progress.
 
