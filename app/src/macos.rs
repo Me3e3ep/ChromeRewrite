@@ -529,6 +529,12 @@ extern "C" fn command(input: *const c_char) {
     // busy is dropped (the pop-up stays blocked) instead of panicking.
     APP.with(|app| {
         let Ok(mut app) = app.try_borrow_mut() else {
+            // Only the verb: commands can carry addresses.
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "Dropped a '{}' command while the browser was busy",
+                line.split('\t').next().unwrap_or("")
+            );
             return;
         };
         if let Some((w, id, action)) = parse_page_control(&line) {

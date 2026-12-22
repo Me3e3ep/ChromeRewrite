@@ -66,20 +66,40 @@ static BOOL LinkDecideAction(BrowserPage *page, WKNavigationAction *action,
 static __weak WKWebView *linkMenuWeb;
 static NSString *linkMenuDisposition;
 static uint64_t linkMenuToken;
+static id linkMenuMonitor;
+
+// Forget a menu choice WebKit did not act on. Any later click or key press
+// starts something new, such as a click-started window.open.
+static void linkMenuClear(void) {
+    linkMenuWeb = nil;
+    linkMenuDisposition = nil;
+    if (linkMenuMonitor) [NSEvent removeMonitor:linkMenuMonitor];
+    linkMenuMonitor = nil;
+}
 static NSString *linkMenuInvoke; // smoke only: our item to choose from the next menu
 
 @interface BrowserWebView : WKWebView
+- (NSMenuItem *)linkItem:(NSString *)title id:(NSString *)identifier forward:(NSMenuItem *)original
+             disposition:(NSString *)disposition;
 @end
 @implementation BrowserWebView
 - (void)linkMenuItem:(NSMenuItem *)item {
     NSArray *info = item.representedObject;
     NSMenuItem *original = info.firstObject;
+    linkMenuClear();
     linkMenuWeb = self;
     linkMenuDisposition = info.lastObject;
     uint64_t token = ++linkMenuToken;
-    // A request WebKit drops must not redirect a later window.open.
+    // A request WebKit drops must not redirect a later window.open: clear it
+    // on the next user input, or after 2 s at the latest.
+    linkMenuMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown |
+        NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown | NSEventMaskKeyDown
+        handler:^NSEvent *(NSEvent *event) {
+            linkMenuClear();
+            return event;
+        }];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        if (linkMenuToken == token) { linkMenuWeb = nil; linkMenuDisposition = nil; }
+        if (linkMenuToken == token) linkMenuClear();
     });
     [NSApp sendAction:original.action to:original.target from:original];
 }
@@ -130,21 +150,44 @@ static WKWebView *linkAdopted;
 // reloading either side would sever window.opener.
 static NSMapTable<BrowserPage *, BrowserPage *> *linkOpeners;
 
+// A noopener window.open, a page that cleared window.opener, or one whose
+// opener was severed by navigation (COOP) no longer pins either page. An
+// unanswered check keeps both loaded.
+static void linkRecheck(BrowserPage *child) {
+    WKWebView *web = (WKWebView *)child.view;
+    if (![web isKindOfClass:WKWebView.class]) return;
+    __weak BrowserPage *weak = child;
+    [web evaluateJavaScript:@"window.opener === null" inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld
+          completionHandler:^(id severed, NSError *error) {
+        if (weak && [severed isEqual:@YES]) [linkOpeners removeObjectForKey:weak];
+    }];
+}
+
 static BOOL LinkAdopt(BrowserPage *page, WKWebView *web) {
     if (!linkPending) return NO;
     linkPending = nil;
     linkAdopted = web;
     if (!linkOpeners) linkOpeners = [NSMapTable weakToWeakObjectsMapTable];
     if (linkPendingOpener) [linkOpeners setObject:linkPendingOpener forKey:page];
+    // Ask once WebKit holds the view. Idle checks ask again (LinkRelated).
+    dispatch_async(dispatch_get_main_queue(), ^{ linkRecheck(page); });
     return YES;
 }
 
+// Idle checks call this for each candidate. A related pair is rechecked so a
+// severed opener stops pinning its pages by the next check.
 static BOOL LinkRelated(BrowserPage *page) {
     if (!page || !linkOpeners) return NO;
     BrowserPage *opener = [linkOpeners objectForKey:page];
-    if (opener && pages[@(opener.load)] == opener && pages[@(page.load)] == page) return YES;
+    if (opener && pages[@(opener.load)] == opener && pages[@(page.load)] == page) {
+        linkRecheck(page);
+        return YES;
+    }
     for (BrowserPage *child in linkOpeners.keyEnumerator)
-        if ([linkOpeners objectForKey:child] == page && pages[@(child.load)] == child) return YES;
+        if ([linkOpeners objectForKey:child] == page && pages[@(child.load)] == child) {
+            linkRecheck(child);
+            return YES;
+        }
     return NO;
 }
 
@@ -154,8 +197,7 @@ static BOOL LinkRelated(BrowserPage *page) {
     NSURL *url = action.request.URL;
     NSString *menu = linkMenuWeb == web ? linkMenuDisposition : nil;
     if (menu) {
-        linkMenuWeb = nil;
-        linkMenuDisposition = nil;
+        linkMenuClear();
         if (LinkWebURL(url)) LinkOpen(self.tab, url, menu);
         return nil;
     }
@@ -268,6 +310,7 @@ static void linkClick(WKWebView *web, NSString *element, NSEventModifierFlags fl
 }
 static NSData *linkFixture(NSString *path) {
     @synchronized (linkRequests) { [linkRequests addObject:path]; }
+    if ([path isEqual:@"/dl"]) return transferResponse(@"Content-Type: text/plain\r\n", @"download body");
     if (![path isEqual:@"/"])
         return transferResponse(@"Content-Type: text/html\r\n",
             [NSString stringWithFormat:@"<!doctype html><title>%@</title>%@", path, path]);
@@ -281,7 +324,66 @@ static NSData *linkFixture(NSString *path) {
          "<a id=w href=/w style='position:absolute;left:260px;top:10px'>w</a>"
          "<a id=blank href=/blank target=_blank style='position:absolute;left:310px;top:10px'>blank</a>"
          "<button id=pop onclick=\"window.child=window.open('/pop')\" style='position:absolute;left:400px;top:10px'>pop</button>"
+         "<a id=dl href=/dl download=dl.txt style='position:absolute;left:460px;top:10px'>dl</a>"
+         "<button id=np onclick=\"window.np=window.open('/np','_blank','noopener')\" style='position:absolute;left:510px;top:10px'>np</button>"
          "<script>setTimeout(()=>{window.auto=window.open('/auto')},50)</script>");
+}
+
+// A key press dispatched through NSApp, so local event monitors see it. F19
+// has no binding in the browser or the fixture page.
+static void linkAppKey(NSWindow *w) {
+    [NSApp sendEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0
+        timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:w.windowNumber context:nil
+        characters:@"\uF716" charactersIgnoringModifiers:@"\uF716" isARepeat:NO keyCode:80]];
+}
+
+static void linkSmokeTail(ShellView *shell, WKWebView *web, NSString *opener) {
+    BrowserPage *page = linkPage(opener);
+    // ⌘-click on a download link still downloads, in this tab.
+    NSString *before = linkStrip(shell);
+    linkClick(web, @"dl", NSEventModifierFlagCommand, LinkLeft, ^{
+      linkWait(^BOOL { return transferNamed(@"dl.txt").state == DownloadDone; }, 3, 91, @"⌘-click download", ^{
+        if (![linkStrip(shell) isEqual:before]) { linkFail(92, @"⌘-click download opened a tab"); return; }
+        transferCleanup();
+        // A menu choice WebKit never acts on must not turn the next
+        // click-started window.open into a menu open without an opener.
+        NSObject *dud = [NSObject new];
+        NSMenuItem *dropped = [[NSMenuItem alloc] initWithTitle:@"" action:@selector(self) keyEquivalent:@""];
+        dropped.target = dud;
+        NSMenuItem *ours = [(BrowserWebView *)web linkItem:@"" id:@"" forward:dropped disposition:@"bg"];
+        [NSApp sendAction:ours.action to:ours.target from:ours];
+        if (linkMenuWeb != web) { linkFail(93, @"menu choice not recorded"); return; }
+        // The smoke window never becomes key, so AppKit would not pass a
+        // click on to the page. Any user input clears the choice; then click.
+        linkAppKey(web.window);
+        if (linkMenuWeb) { linkFail(98, @"user input did not clear the menu choice"); return; }
+        linkClick(web, @"pop", 0, LinkLeft, ^{
+          linkWait(^BOOL { return [linkStrip(shell) containsString:@" / */pop "]; }, 3, 94, @"window.open after a dropped menu choice", ^{
+            BrowserPage *child = linkPage(linkTab(shell, @"/pop"));
+            if (linkMenuWeb || [linkOpeners objectForKey:child] != page) { linkFail(95, @"popup lost its opener after a menu choice"); return; }
+            command([NSString stringWithFormat:@"close\t%@\t%@", shell.wid, linkTab(shell, @"/pop")]);
+            command([NSString stringWithFormat:@"select\t%@\t%@", shell.wid, opener]);
+            // A noopener window.open opens a tab that pins neither page.
+            linkClick(web, @"np", 0, LinkLeft, ^{
+              linkWait(^BOOL { return linkTab(shell, @"/np") != nil; }, 3, 96, @"noopener window.open", ^{
+                BrowserPage *np = linkPage(linkTab(shell, @"/np"));
+                linkWait(^BOOL { return !LinkRelated(np) && !LinkRelated(page); }, 3, 97, @"noopener popup still pinned", ^{
+                  // window.open from a timer never opened a tab or reached the server.
+                  BOOL automatic;
+                  @synchronized (linkRequests) { automatic = [linkRequests containsObject:@"/auto"]; }
+                  if (automatic || linkTab(shell, @"/auto")) { linkFail(90, @"popup without a gesture opened"); return; }
+                  for (NSString *path in @[@"/np", @"/e", @"/blank", @"/a", @"/b", @"/c", @"/"])
+                    command([NSString stringWithFormat:@"close\t%@\t%@", shell.wid, linkTab(shell, path)]);
+                  linkTest = NO;
+                  puts("Link checks passed: ⌘, ⇧⌘, ⇧ and middle clicks, opener order, target=_blank, gesture, noopener and blocked window.open, window.close, both context menu items, a dropped menu choice and ⌘-click downloads");
+                  finishSmoke(0);
+                });
+              });
+            });
+          });
+        });
+      });
+    });
 }
 
 static void LinksSmoke(ShellView *shell) {
@@ -355,7 +457,9 @@ static void LinksSmoke(ShellView *shell) {
                                           // Context menu: Open Link in New Tab, then New Window.
                                           linkMenuInvoke = @"ChromeRewriteOpenLinkInNewTab";
                                           linkClick(web, @"e", 0, LinkRight, ^{
-                                            expect = @"*/ /e /blank /a /b /c";
+                                            // Returning to the opener keeps its links (Chromium), so
+                                            // the menu's background tab follows the opener's other tabs.
+                                            expect = @"*/ /blank /a /b /c /e";
                                             linkWait(strip, 3, 87, @"Open Link in New Tab", ^{
                                               linkMenuInvoke = @"ChromeRewriteOpenLinkInNewWindow";
                                               linkClick(web, @"e", 0, LinkRight, ^{
@@ -365,15 +469,7 @@ static void LinksSmoke(ShellView *shell) {
                                                     if (w != shell.window && [linkStrip((ShellView *)w.contentView) isEqual:@"*/e"]) menuWindow = w;
                                                   if (!menuWindow) { linkFail(89, @"menu window does not show /e"); return; }
                                                   [menuWindow close];
-                                                  // window.open from a timer never opened a tab or reached the server.
-                                                  BOOL automatic;
-                                                  @synchronized (linkRequests) { automatic = [linkRequests containsObject:@"/auto"]; }
-                                                  if (automatic || linkTab(shell, @"/auto")) { linkFail(90, @"popup without a gesture opened"); return; }
-                                                  for (NSString *path in @[@"/e", @"/blank", @"/a", @"/b", @"/c", @"/"])
-                                                    command([NSString stringWithFormat:@"close\t%@\t%@", shell.wid, linkTab(shell, path)]);
-                                                  linkTest = NO;
-                                                  puts("Link checks passed: ⌘, ⇧⌘, ⇧ and middle clicks, opener order, target=_blank, gesture and blocked window.open, window.close and both context menu items");
-                                                  finishSmoke(0);
+                                                  linkSmokeTail(shell, web, opener);
                                                 });
                                               });
                                             });

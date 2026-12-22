@@ -520,17 +520,24 @@ fn background_links_follow_chrome_opener_order() {
         (t.state.clone(), t.url.as_str()),
         (PageState::Loading, "https://a.test/1")
     );
-    // Selecting another tab starts a new task: the next link goes next to its opener.
+    // Moving between an opener and the tabs it opened keeps the relationship.
     b.command(Command::Select(w, c2));
     b.command(Command::Select(w, a));
     let (c4, _) = open(&mut b, a, "https://a.test/4", Disposition::BackgroundTab);
-    assert_eq!(order(&b, w), vec![a, c4, c1, c2, c3, next]);
-    // So does typing an address.
+    assert_eq!(order(&b, w), vec![a, c1, c2, c3, c4, next]);
+    // Switching to an unrelated tab starts a new task: the next link goes
+    // right after its opener.
+    b.command(Command::Select(w, c2));
+    b.command(Command::Select(w, next));
+    b.command(Command::Select(w, a));
     let (c5, _) = open(&mut b, a, "https://a.test/5", Disposition::BackgroundTab);
-    assert_eq!(order(&b, w), vec![a, c4, c5, c1, c2, c3, next]);
-    b.command(Command::Navigate(a, "https://elsewhere.test/".into()));
+    assert_eq!(order(&b, w), vec![a, c5, c1, c2, c3, c4, next]);
+    // So does typing an address in the opener.
     let (c6, _) = open(&mut b, a, "https://a.test/6", Disposition::BackgroundTab);
-    assert_eq!(order(&b, w)[..3], [a, c6, c4]);
+    assert_eq!(order(&b, w)[..3], [a, c5, c6]);
+    b.command(Command::Navigate(a, "https://elsewhere.test/".into()));
+    let (c7, _) = open(&mut b, a, "https://a.test/7", Disposition::BackgroundTab);
+    assert_eq!(order(&b, w)[..3], [a, c7, c5]);
 }
 #[test]
 fn foreground_links_select_and_closing_returns_to_the_opener() {
@@ -607,4 +614,39 @@ fn closed_and_moved_openers_are_forgotten() {
     assert_eq!(order(&b, w), vec![fg, c2]);
     b.command(Command::CloseTab(w, fg));
     assert_eq!(selected(&b, w), c2);
+}
+#[test]
+fn background_links_stay_out_of_a_child_moved_to_another_group() {
+    let (mut b, w, a) = setup();
+    b.command(Command::SetGroup(w, vec![a], "Study".into(), "blue".into()));
+    let g = b.window(w).unwrap().groups[0].id;
+    let (c1, _) = open(&mut b, a, "https://a.test/1", Disposition::BackgroundTab);
+    b.command(Command::SetGroup(w, vec![c1], "Other".into(), "red".into()));
+    let x = b.window(w).unwrap().tabs[1].group;
+    assert!(x.is_some() && x != Some(g));
+    // Chromium places it before the group discontinuity (crbug.com/40789226).
+    let (c2, _) = open(&mut b, a, "https://a.test/2", Disposition::BackgroundTab);
+    assert_eq!(order(&b, w), vec![a, c2, c1]);
+    let groups: Vec<_> = b.window(w).unwrap().tabs.iter().map(|t| t.group).collect();
+    assert_eq!(groups, vec![Some(g), Some(g), x]);
+}
+#[test]
+fn closing_an_opener_hands_its_tabs_to_its_own_opener() {
+    let (mut b, w, a) = setup();
+    let (c1, _) = open(&mut b, a, "https://a.test/1", Disposition::ForegroundTab);
+    let (g1, _) = open(&mut b, c1, "https://a.test/g1", Disposition::BackgroundTab);
+    assert_eq!(order(&b, w), vec![a, c1, g1]);
+    // Closing the selected tab prefers a tab it opened.
+    b.command(Command::CloseTab(w, c1));
+    assert_eq!(selected(&b, w), g1);
+    // g1 now counts as opened by `a`: a new background link from `a` goes
+    // after it, and closing g1 returns to `a`.
+    b.command(Command::Select(w, a));
+    let (c2, _) = open(&mut b, a, "https://a.test/2", Disposition::BackgroundTab);
+    assert_eq!(order(&b, w), vec![a, g1, c2]);
+    b.command(Command::Select(w, g1));
+    b.command(Command::CloseTab(w, g1));
+    assert_eq!(selected(&b, w), c2);
+    b.command(Command::CloseTab(w, c2));
+    assert_eq!(selected(&b, w), a);
 }
