@@ -1831,19 +1831,31 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     if (f==(NSEventModifierFlagCommand|NSEventModifierFlagShift)) {
         if ([c isEqual:@"a"]) { [self searchTabs:self.tabSearch]; return YES; }
         if ([c isEqual:@"t"]) { emit(@[@"reopen"]); return YES; }
-        if (!self.stripFocus || self.window.firstResponder!=self) return NO;
         int delta=e.keyCode==123 ? -1 : e.keyCode==124 ? 1 : 0;
         if (!delta) return NO;
-        NSUInteger i=0;
-        for (NSArray *t in self.tabs) {
-            if ([t[0] isEqual:self.selected]) {
-                NSInteger next=(NSInteger)i+delta;
-                if (next>=0 && next<(NSInteger)self.tabs.count) emit(@[@"move",self.wid,self.selected,@(next).stringValue]);
-                return YES;
-            } i++;
-        }
+        NSResponder *focus=self.window.firstResponder;
+        if ([focus isKindOfClass:NSText.class] || [focus isKindOfClass:NSTextField.class]) return NO;
+        // WebKit must inspect the actual event target in the focused frame.
+        // Keep standalone Shell builds free of any WebKit link dependency.
+        Class web=NSClassFromString(@"WKWebView");
+        for (NSView *view=[focus isKindOfClass:NSView.class] ? (NSView *)focus : nil; view; view=view.superview)
+            if (web && [view isKindOfClass:web]) return NO;
+        [self moveSelectedTabBy:delta];
+        return YES;
     }
     return NO;
+}
+-(void)moveSelectedTabBy:(NSInteger)delta {
+    if (delta!=1 && delta!=-1) return;
+    NSInteger index=0;
+    for (NSArray *tab in self.tabs) {
+        if ([tab[0] isEqual:self.selected]) {
+            NSInteger next=index+delta;
+            if (next>=0 && next<(NSInteger)self.tabs.count) emit(@[@"move",self.wid,self.selected,@(next).stringValue]);
+            return;
+        }
+        index++;
+    }
 }
 @end
 @interface Host : NSObject <NSApplicationDelegate,NSWindowDelegate>

@@ -36,6 +36,8 @@ void ShellSetDownloadsHandler(ShellDownloadsHandler handler);
 @property(nonatomic) BOOL downloadsActive;
 -(void)apply:(NSArray *)parts;
 -(BOOL)key:(NSEvent *)e;
+// Shared by AppKit and the isolated WebKit shortcut handler.
+-(void)moveSelectedTabBy:(NSInteger)delta;
 // Drop this window's typed-search suggestions after history is cleared.
 -(void)forgetSearches;
 @end
