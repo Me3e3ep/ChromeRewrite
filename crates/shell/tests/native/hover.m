@@ -44,7 +44,22 @@ int main(void) {
     first.hovered=NO; [shell dismissHover];
     second.hovered=YES; [shell queueHover:second]; spin(0.25);
     assert(shell.hoverPanel && shell.hoverTab==second);
-    [shell rebuild]; assert(!shell.hoverPanel);
+    // Rebuilding an unchanged strip, or another tab's title change, keeps the
+    // card. Before in-place updates every background title change closed it.
+    [shell rebuild]; assert(shell.hoverPanel && shell.hoverTab==second);
+    NSString *notes=@"2|4e6f746573|68747470733a2f2f6e6f7465732e746573742f||";
+    [shell apply:@[@"S",@"1",@"1",@"1|54696d65722031|68747470733a2f2f6578616d706c652e746573742f70726976617465|576f726b|626c7565|10|0",notes]];
+    assert(shell.hoverPanel && shell.hoverTab==second);
+    // A same-title navigation to another site dismisses it too.
+    [shell apply:@[@"S",@"1",@"1",@"1|54696d65722031|68747470733a2f2f6578616d706c652e746573742f70726976617465|576f726b|626c7565|10|0",
+        @"2|4e6f746573|68747470733a2f2f6f746865722e746573742f||"]];
+    assert(!shell.hoverPanel);
+    second.hovered=YES; [shell queueHover:second]; spin(0.25);
+    assert(shell.hoverPanel && shell.hoverTab==second);
+    // The hovered tab's own title change dismisses the stale card.
+    [shell apply:@[@"S",@"1",@"1",@"1|54696d65722031|68747470733a2f2f6578616d706c652e746573742f70726976617465|576f726b|626c7565|10|0",
+        @"2|4e6f7465732032|68747470733a2f2f6e6f7465732e746573742f||"]];
+    assert(!shell.hoverPanel);
     spin(0.8); assert(!shell.hoverPanel);
     [window close];
  }

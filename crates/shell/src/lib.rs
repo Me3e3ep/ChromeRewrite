@@ -1,6 +1,6 @@
 //! Snapshot-driven macOS browser chrome. The native view owns no tab state.
-pub use contracts::{Command, WindowSnapshot};
-use contracts::{GroupId, TabId, WindowId};
+pub use contracts::{Activity, Command, WindowSnapshot};
+use contracts::{GroupId, PageState, TabId, TabSnapshot, WindowId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
@@ -43,8 +43,16 @@ pub fn shortcut(window: &WindowSnapshot, focus: Focus, key: Key) -> Option<Comma
 fn hex(s: &str) -> String {
     s.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
 }
-/// Line protocol consumed by native/Shell.swift. Strings are UTF-8 encoded as hex.
+/// Line protocol consumed by native/Shell.m. Strings are UTF-8 encoded as hex.
+/// Each tab is `id|title|url|group|color|gid|collapsed|state`.
 pub fn render_line(w: &WindowSnapshot) -> String {
+    render_line_with(w, |_| Activity::default())
+}
+
+/// Like [`render_line`], with live engine activity per tab. The host passes
+/// what the engine reports, so a tab shows loading for its whole main-frame
+/// load and a speaker while it plays audio.
+pub fn render_line_with(w: &WindowSnapshot, activity: impl Fn(&TabSnapshot) -> Activity) -> String {
     let mut fields = vec![
         "S".into(),
         w.id.0.to_string(),
@@ -55,17 +63,36 @@ pub fn render_line(w: &WindowSnapshot) -> String {
     for t in &w.tabs {
         let group = t.group.and_then(|id| w.groups.iter().find(|g| g.id == id));
         fields.push(format!(
-            "{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}",
             t.id.0,
             hex(&t.title),
             hex(&t.url),
             group.map(|g| hex(&g.name)).unwrap_or_default(),
             group.map(|g| hex(&g.color)).unwrap_or_default(),
             group.map(|g| g.id.0.to_string()).unwrap_or_default(),
-            group.is_some_and(|g| g.collapsed) as u8
+            group.is_some_and(|g| g.collapsed) as u8,
+            tab_state(t, &activity(t))
         ));
     }
     fields.join("\t")
+}
+
+/// One state letter, then `a` when the page plays audio. `l` loading, `r`
+/// ready, `f` failed, `u` unloaded. An unloaded tab has no page, so it never
+/// shows loading or audio even if stale activity says otherwise.
+fn tab_state(t: &TabSnapshot, a: &Activity) -> String {
+    let state = match t.state {
+        PageState::Unloaded => return "u".into(),
+        PageState::Loading => 'l',
+        _ if a.loading => 'l',
+        PageState::Failed(_) => 'f',
+        PageState::Ready => 'r',
+    };
+    let mut code = state.to_string();
+    if a.playing {
+        code.push('a');
+    }
+    code
 }
 fn unhex(s: &str) -> Option<String> {
     if !s.len().is_multiple_of(2) || !s.is_ascii() {

@@ -37,6 +37,25 @@ static DraftAction draftAction;
 static uint64_t promptRequest;
 typedef void (*PageReport)(uint64_t, uint64_t, const char *, const char *, bool, bool);
 static PageReport report;
+// Tab strip indicators read loading and playback through page_activity.
+// Changes ask the coordinator for one render per run-loop turn, which the
+// shell applies in place and skips for unchanged windows.
+static bool (*refreshTabs)(void);
+static BOOL refreshQueued;
+static NSUInteger refreshCount, loadingObservers;
+static void queueRefresh(dispatch_time_t when) {
+    if (refreshQueued || !refreshTabs) return;
+    refreshQueued = YES;
+    dispatch_after(when, dispatch_get_main_queue(), ^{
+        refreshQueued = NO;
+        refreshCount++;
+        // The coordinator is busy, for example inside a modal panel. Retry
+        // shortly without spinning.
+        if (!refreshTabs()) queueRefresh(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC));
+    });
+}
+static void scheduleRefresh(void) { queueRefresh(DISPATCH_TIME_NOW); }
+static void *PageLoadingContext = &PageLoadingContext;
 static ShellCommandSink sendCommand;
 static bool smoke;
 static int webTest;
@@ -73,6 +92,7 @@ void user_notice(const char *message) {
 @property(nonatomic,strong) NSPopover *sitePopup;
 @property BOOL playbackSuspended;
 @property BOOL checkedPosition, playing, streaming, checkingMedia, checkingResponse;
+@property BOOL observingLoading, recheckMedia;
 @property(nonatomic, strong) NSView *view;
 @property(nonatomic, copy) NSString *address;
 @end
@@ -102,12 +122,21 @@ static BOOL ignoredFailure(NSError *error);
     [self hideError];
     [web removeObserver:self forKeyPath:@"title"];
     [web removeObserver:self forKeyPath:@"URL"];
+    if (self.observingLoading) {
+        [web removeObserver:self forKeyPath:@"loading" context:PageLoadingContext];
+        self.observingLoading = NO;
+        loadingObservers--;
+    }
     web.navigationDelegate = nil;
     [web stopLoading];
 }
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
     change:(NSDictionary *)change context:(void *)context {
     WKWebView *web = object;
+    if (context == PageLoadingContext) {
+        if (web == self.view) scheduleRefresh();
+        return;
+    }
     if ([keyPath isEqual:@"URL"]) {
         [self.sitePopup close];
         self.generation++;
@@ -176,6 +205,7 @@ static BOOL ignoredFailure(NSError *error) {
 }
 // Keep the view. WebKit keeps the back/forward list and relaunches on reload.
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)web {
+    if (self.playing) scheduleRefresh();
     self.playing = self.streaming = NO;
     [self showError:ErrorPageForCrash(web.URL ?: [NSURL URLWithString:self.address])];
 }
@@ -295,6 +325,30 @@ static BOOL restoreHistory(BrowserPage *page, WKWebView *web, NSString *address)
     return NO;
 }
 
+static void sampleMedia(BrowserPage *page, dispatch_group_t checks);
+// Trusted media events in any frame ask the host to re-sample playback, so a
+// background tab's speaker appears when it starts and clears when a media key
+// pauses it. The message carries nothing, the page's own scripts cannot reach
+// this world, and WebKit's playback state stays the only source of truth.
+// Idle pages cost nothing. Media that never enters the document, such as a
+// detached Audio object or Web Audio, is only seen by the visible-tab poll.
+@interface MediaHintHandler : NSObject <WKScriptMessageHandler>
+@end
+@implementation MediaHintHandler
+- (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
+    for (BrowserPage *page in pages.allValues)
+        if (page.view == message.webView) { sampleMedia(page, nil); return; }
+}
+@end
+static WKContentWorld *mediaHintWorld(void) { return [WKContentWorld worldWithName:@"ChromeRewrite.MediaHint"]; }
+static void installMediaHint(WKUserContentController *controller) {
+    [controller addScriptMessageHandler:[MediaHintHandler new] contentWorld:mediaHintWorld() name:@"mediaHint"];
+    NSString *source = @"for (const type of ['playing', 'pause', 'ended', 'emptied'])"
+        " addEventListener(type, e => { if (e.isTrusted) window.webkit.messageHandlers.mediaHint.postMessage(0); }, true);";
+    [controller addUserScript:[[WKUserScript alloc] initWithSource:source
+        injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO inContentWorld:mediaHintWorld()]];
+}
+
 void page_open(uint64_t tab, uint64_t load, const char *raw) {
     BrowserPage *page = [BrowserPage new];
     pages[@(load)] = page;
@@ -329,6 +383,7 @@ void page_open(uint64_t tab, uint64_t load, const char *raw) {
     if (smoke) config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
     [config.userContentController addUserScript:passiveScript];
     installTabMove(config.userContentController);
+    installMediaHint(config.userContentController);
     [config.userContentController addUserScript:youtubeScript];
     if (activeRules) [config.userContentController addContentRuleList:activeRules];
     WKWebView *web = [[WKWebView alloc] initWithFrame:NSMakeRect(0,0,800,600) configuration:config];
@@ -337,6 +392,9 @@ void page_open(uint64_t tab, uint64_t load, const char *raw) {
     page.view = web;
     [web addObserver:page forKeyPath:@"URL" options:0 context:nil];
     [web addObserver:page forKeyPath:@"title" options:0 context:nil];
+    [web addObserver:page forKeyPath:@"loading" options:0 context:PageLoadingContext];
+    page.observingLoading = YES;
+    loadingObservers++;
     if (restoreHistory(page, web, text)) return;
     if (smoke && [text hasPrefix:@"https://reader.invalid/"]) {
         NSString *body = [text hasSuffix:@"edit"] ? @"<textarea>unfinished</textarea>" : @"<article style='height:5000px'>Study</article>";
@@ -828,22 +886,44 @@ static NSString *conversation(BrowserPage *page) {
     return chat;
 }
 
-static void sampleActivity(BrowserPage *page, dispatch_group_t checks) {
+// Ask WebKit whether the page plays media. A change redraws the speaker.
+// A hint that arrives mid-request asks again once the reply lands.
+static void sampleMedia(BrowserPage *page, dispatch_group_t checks) {
     if (![page.view isKindOfClass:WKWebView.class]) return;
     WKWebView *web = (WKWebView *)page.view;
     uint64_t generation = page.generation;
     if (@available(macOS 12.0, *)) {
-        if (!page.checkingMedia) {
-            page.checkingMedia = YES;
-            if (checks) dispatch_group_enter(checks);
-            [web requestMediaPlaybackStateWithCompletionHandler:^(WKMediaPlaybackState state) {
-                page.checkingMedia = NO;
-                if (checks) dispatch_group_leave(checks);
-                if (generation == page.generation && pages[@(page.load)] == page)
-                    page.playing = state == WKMediaPlaybackStatePlaying;
-            }];
-        }
+        if (page.checkingMedia) { page.recheckMedia = YES; return; }
+        page.checkingMedia = YES;
+        page.recheckMedia = NO;
+        if (checks) dispatch_group_enter(checks);
+        [web requestMediaPlaybackStateWithCompletionHandler:^(WKMediaPlaybackState state) {
+            page.checkingMedia = NO;
+            if (checks) dispatch_group_leave(checks);
+            if (generation != page.generation || pages[@(page.load)] != page) return;
+            BOOL playing = state == WKMediaPlaybackStatePlaying;
+            if (playing != page.playing) { page.playing = playing; scheduleRefresh(); }
+            if (page.recheckMedia) sampleMedia(page, nil);
+        }];
     }
+}
+
+static void sampleActivity(BrowserPage *page, dispatch_group_t checks);
+// Visible pages get the full activity check. Background pages are sampled
+// only while they show a speaker, so pausing them clears it; the media hint
+// script catches background starts without waking idle pages.
+static void pollActivity(void) {
+    for (BrowserPage *page in pages.allValues) {
+        if (page.view.superview) sampleActivity(page, nil);
+        else if (page.playing) sampleMedia(page, nil);
+    }
+}
+
+static void sampleActivity(BrowserPage *page, dispatch_group_t checks) {
+    if (![page.view isKindOfClass:WKWebView.class]) return;
+    WKWebView *web = (WKWebView *)page.view;
+    uint64_t generation = page.generation;
+    sampleMedia(page, checks);
     NSString *chat = conversation(page);
     if (!chat) { page.streaming = NO; return; }
     if (page.checkingResponse) return;
@@ -1051,7 +1131,50 @@ static void finishSmoke(int code) {
         subtype:0 data1:0 data2:0] atStart:NO];
 }
 
+static BOOL checkLoadingObservers(void);
 #import "NavigationSmoke.h"
+
+// The speaker must clear when a page stops playing, visible or not. These
+// pages play nothing, so a forced stale flag must be corrected by WebKit.
+static void checkMediaHints(BrowserPage *page, void (^next)(void)) {
+    WKWebView *web = (WKWebView *)page.view;
+    BrowserPage *background = nil;
+    for (BrowserPage *candidate in pages.allValues)
+        if ([candidate.view isKindOfClass:WKWebView.class] && !candidate.view.superview) background = candidate;
+    if (!background) { finishSmoke(93); return; }
+    // Smoke mode runs no activity timer, so only the hint can clear this flag.
+    page.playing = YES;
+    [web evaluateJavaScript:@"typeof window.webkit?.messageHandlers?.mediaHint" inFrame:nil
+        inContentWorld:WKContentWorld.pageWorld completionHandler:^(id pageType, NSError *e1) {
+        [web evaluateJavaScript:@"window.webkit.messageHandlers.mediaHint.postMessage(0); typeof window.webkit.messageHandlers.mediaHint"
+            inFrame:nil inContentWorld:mediaHintWorld() completionHandler:^(id hintType, NSError *e2) {
+            // The page's own scripts cannot see the hint bridge.
+            if (e1 || e2 || ![pageType isEqual:@"undefined"] || ![hintType isEqual:@"object"]) { finishSmoke(94); return; }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                if (page.playing) { finishSmoke(95); return; }
+                // A background tab that shows a speaker is re-sampled by the poll.
+                background.playing = YES;
+                pollActivity();
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                    if (background.playing) { finishSmoke(96); return; }
+                    puts("Media hint and background playback poll checks passed");
+                    next();
+                });
+            });
+        }];
+    }];
+}
+
+// Every live web view has exactly one loading observer and nothing else does.
+static BOOL checkLoadingObservers(void) {
+    NSUInteger web = 0;
+    for (BrowserPage *page in pages.allValues) {
+        BOOL live = [page.view isKindOfClass:WKWebView.class];
+        if (live != page.observingLoading) return NO;
+        if (live) web++;
+    }
+    return web == loadingObservers;
+}
 
 static void checkWebIdle(BrowserPage *page) {
     if (![page.address hasPrefix:@"https://reader.invalid/"]) return;
@@ -1099,7 +1222,16 @@ static void checkWebIdle(BrowserPage *page) {
                 completionHandler:^(id rejected, NSError *err) {
                     if (err || ![rejected boolValue]) { finishSmoke(26); return; }
                     puts("Web idle checks passed including stale probe, editor and media protection, release, scroll and zoom");
-                    TransferSmoke(shell);
+                    // Closed, released and replaced pages no longer observe loading.
+                    if (!checkLoadingObservers()) { finishSmoke(90); return; }
+                    // A burst of activity changes renders once.
+                    NSUInteger before = refreshCount;
+                    for (int i = 0; i < 3; i++) scheduleRefresh();
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (refreshCount != before + 1) { finishSmoke(91); return; }
+                        puts("Tab activity refresh checks passed: one coalesced render, loading observers balanced");
+                        checkMediaHints(page, ^{ TransferSmoke(shell); });
+                    });
                 }];
         }];
     }
@@ -1329,8 +1461,7 @@ static void checkPDF(ShellView *shell, NSView *original) {
         }];
         [NSTimer scheduledTimerWithTimeInterval:5 repeats:YES block:^(NSTimer *timer) {
             // Let detached WebKit processes idle. Only PDFs are release candidates.
-            for (BrowserPage *page in pages.allValues)
-                if (page.view.superview) sampleActivity(page, nil);
+            pollActivity();
             command(@"idle");
         }];
         [NSApp activateIgnoringOtherApps:YES];
@@ -1447,7 +1578,7 @@ static void checkPDF(ShellView *shell, NSView *original) {
 }
 @end
 
-int browser_run(ShellCommandSink sink, PageReport callback, DraftAction draft, bool test, const char *rules, const char *youtube, const char *passive) {
+int browser_run(ShellCommandSink sink, PageReport callback, bool (*refresh)(void), DraftAction draft, bool test, const char *rules, const char *youtube, const char *passive) {
     @autoreleasepool {
         smoke = test;
         passiveScript = [[WKUserScript alloc] initWithSource:@(passive)
@@ -1458,6 +1589,7 @@ int browser_run(ShellCommandSink sink, PageReport callback, DraftAction draft, b
             inContentWorld:WKContentWorld.defaultClientWorld];
         sendCommand = sink;
         report = callback;
+        refreshTabs = refresh;
         draftAction = draft;
         pages = [NSMutableDictionary dictionary];
         windows = [NSMutableDictionary dictionary];

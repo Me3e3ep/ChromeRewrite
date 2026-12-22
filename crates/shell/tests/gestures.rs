@@ -90,3 +90,48 @@ fn page_controls_target_the_selected_page() {
     );
     assert_eq!(parse_page_control("reload\tbad"), None);
 }
+
+#[test]
+fn snapshot_lines_carry_page_state_and_activity() {
+    use shell::{render_line_with, Activity};
+    let field = |line: &str, tab: usize| {
+        let entry = line.split('\t').nth(2 + tab).unwrap().to_string();
+        assert_eq!(entry.split('|').count(), 8, "{entry}");
+        entry.rsplit('|').next().unwrap().to_string()
+    };
+    let mut w = window(1);
+    w.tabs[0].state = PageState::Loading;
+    w.tabs[1].state = PageState::Unloaded;
+    w.tabs[2].state = PageState::Failed("offline".into());
+    let line = render_line(&w);
+    assert_eq!(
+        (field(&line, 1), field(&line, 2), field(&line, 3)),
+        ("l".into(), "u".into(), "f".into())
+    );
+    w.tabs[2].state = PageState::Ready;
+    assert_eq!(field(&render_line(&w), 3), "r");
+
+    // Live activity: a ready page still loading its main frame shows the
+    // throbber, playback adds the speaker, and an unloaded tab shows neither.
+    let busy = Activity {
+        loading: true,
+        playing: true,
+        ..Default::default()
+    };
+    let line = render_line_with(&w, |t| {
+        if t.id == TabId(1) {
+            Activity::default()
+        } else {
+            busy.clone()
+        }
+    });
+    assert_eq!(
+        (field(&line, 1), field(&line, 2), field(&line, 3)),
+        ("l".into(), "u".into(), "la".into())
+    );
+    let playing = Activity {
+        playing: true,
+        ..Default::default()
+    };
+    assert_eq!(field(&render_line_with(&w, |_| playing.clone()), 3), "ra");
+}

@@ -156,6 +156,120 @@ static NSString *hoverTitle(NSString *title, NSString *site, NSString *localName
 -(void)queueHover:(NSView *)tab;
 -(void)dismissHover;
 @end
+static NSColor *groupColor(NSString *name);
+// Chromium values (main, read 2026-12-22):
+// ui/gfx/paint_throbber.cc: 270° maximum arc, 2/3 s per arc phase,
+// 1568 ms per revolution, FAST_OUT_SLOW_IN sweep, 5° minimum.
+// chrome/browser/ui/views/tabs/tab/tab_icon.cc: 2 dp stroke in the 16 dp
+// favicon slot (gfx::kFaviconSize) for every network state but none and error.
+static CGFloat easeFastOutSlowIn(CGFloat t) {
+    // cubic-bezier(0.4, 0, 0.2, 1), solved for x by bisection.
+    CGFloat lo=0, hi=1, s=t;
+    for (int i=0;i<16;i++) {
+        s=(lo+hi)/2;
+        CGFloat x=3*(1-s)*(1-s)*s*0.4+3*(1-s)*s*s*0.2+s*s*s;
+        if (x<t) lo=s; else hi=s;
+    }
+    return 3*(1-s)*s*s+s*s*s;
+}
+// Start and end angles in degrees, clockwise from three o'clock, for a
+// throbber that has spun for `elapsed` seconds.
+static void throbberArc(NSTimeInterval elapsed, CGFloat *start, CGFloat *end) {
+    const CGFloat arcTime=2.0/3.0, maxArc=270, minArc=5;
+    long cycle=(long)floor(elapsed/arcTime);
+    CGFloat progress=easeFastOutSlowIn(fmod(elapsed,arcTime)/arcTime);
+    // The head grows, then the tail catches up. Each pair advances the arc
+    // by the distance the tail travelled, so neither end ever jumps.
+    CGFloat travel=maxArc-minArc;
+    CGFloat rotation=270+360*elapsed/1.568+travel*(cycle/2);
+    if (cycle%2==0) { *start=rotation; *end=rotation+minArc+travel*progress; }
+    else { *start=rotation+travel*progress; *end=rotation+maxArc; }
+}
+// One 30 fps timer repaints the throbbers of visible windows. It stops when
+// no visible window has one, including minimized, hidden and covered windows,
+// and restarts when a window with a throbber becomes visible again.
+@interface TabThrobber : NSView
+@property(nonatomic) NSTimeInterval startedAt;
+@end
+static NSHashTable<TabThrobber *> *liveThrobbers;
+static NSTimer *throbberTimer;
+static BOOL reduceMotion(void) { return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion; }
+@implementation TabThrobber
+-(BOOL)isFlipped { return YES; }
+-(NSView *)hitTest:(NSPoint)point { return nil; }
+-(BOOL)onScreen {
+    return self.window && (self.window.occlusionState & NSWindowOcclusionStateVisible) && !self.hiddenOrHasHiddenAncestor;
+}
++(void)updateTimer {
+    BOOL visible=NO;
+    for (TabThrobber *t in liveThrobbers.allObjects) if (t.onScreen) { visible=YES; break; }
+    if (visible && !throbberTimer) {
+        throbberTimer=[NSTimer timerWithTimeInterval:1.0/30 target:TabThrobber.class selector:@selector(tick:) userInfo:nil repeats:YES];
+        throbberTimer.tolerance=1.0/120;
+        [NSRunLoop.mainRunLoop addTimer:throbberTimer forMode:NSRunLoopCommonModes];
+    } else if (!visible && throbberTimer) { [throbberTimer invalidate]; throbberTimer=nil; }
+}
++(void)tick:(NSTimer *)timer {
+    BOOL visible=NO;
+    for (TabThrobber *t in liveThrobbers.allObjects) if (t.onScreen) { visible=YES; [t setNeedsDisplay:YES]; }
+    if (!visible) [self updateTimer];
+}
+-(void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    static dispatch_once_t once;
+    dispatch_once(&once,^{
+        [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidChangeOcclusionStateNotification object:nil
+            queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) { [TabThrobber updateTimer]; }];
+    });
+    if (!self.window || reduceMotion()) [liveThrobbers removeObject:self];
+    else {
+        if (!liveThrobbers) liveThrobbers=[NSHashTable weakObjectsHashTable];
+        [liveThrobbers addObject:self];
+    }
+    [TabThrobber updateTimer];
+}
+-(void)drawRect:(NSRect)dirty {
+    CGFloat start=270, end=540;
+    if (!reduceMotion()) throbberArc(NSProcessInfo.processInfo.systemUptime-self.startedAt,&start,&end);
+    NSRect r=NSInsetRect(self.bounds,1,1);
+    NSBezierPath *arc=[NSBezierPath bezierPath];
+    // A flipped view turns increasing angles clockwise, matching Skia.
+    [arc appendBezierPathWithArcWithCenter:NSMakePoint(NSMidX(r),NSMidY(r)) radius:NSWidth(r)/2 startAngle:start endAngle:end clockwise:NO];
+    arc.lineWidth=2; arc.lineCapStyle=NSLineCapStyleRound;
+    [ThemeColor(ThemeAccent) setStroke]; [arc stroke];
+}
+@end
+static NSImage *tintedSymbol(NSString *name, CGFloat size, NSFontWeight weight, NSColor *color) {
+    NSImage *symbol=[[NSImage imageWithSystemSymbolName:name accessibilityDescription:nil]
+        imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:size weight:weight]];
+    if (!symbol) return nil;
+    return [NSImage imageWithSize:symbol.size flipped:NO drawingHandler:^BOOL(NSRect rect) {
+        [symbol drawInRect:rect]; [color set]; NSRectFillUsingOperation(rect,NSCompositingOperationSourceAtop); return YES;
+    }];
+}
+// Tab glyphs take the tab title color. Each is cached per active state and
+// appearance, with the color resolved, so a cached image never keeps the
+// other appearance's tint.
+static NSImage *titleGlyph(NSImage *__strong cache[4], NSString *name, CGFloat size, NSFontWeight weight, BOOL active, NSAppearance *appearance) {
+    BOOL dark=ThemeIsDark(appearance);
+    NSUInteger slot=(active ? 2 : 0)+(dark ? 1 : 0);
+    if (!cache[slot]) cache[slot]=tintedSymbol(name,size,weight,ThemeResolved(active ? ThemeTitleActive : ThemeTitleInactive,appearance));
+    return cache[slot];
+}
+static NSImage *closeGlyph(BOOL active, NSAppearance *appearance) {
+    static NSImage *cache[4];
+    return titleGlyph(cache,@"xmark",10,NSFontWeightSemibold,active,appearance);
+}
+static NSImage *audioGlyph(BOOL active, NSAppearance *appearance) {
+    static NSImage *cache[4];
+    return titleGlyph(cache,@"speaker.wave.2.fill",11,NSFontWeightRegular,active,appearance);
+}
+static void drawCentered(NSImage *image, NSPoint center) {
+    if (!image) return;
+    NSSize s=image.size;
+    [image drawInRect:NSMakeRect(round(center.x-s.width/2),round(center.y-s.height/2),s.width,s.height) fromRect:NSZeroRect
+            operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+}
 @interface TabButton : NSButton
 @property(nonatomic,weak) ShellView *shell;
 @property(nonatomic,copy) NSString *tid, *gid, *siteLabel, *localName;
@@ -165,7 +279,14 @@ static NSString *hoverTitle(NSString *title, NSString *site, NSString *localName
 @property(nonatomic) BOOL closeHovered;
 @property(nonatomic) BOOL animationGhost;
 @property(nonatomic) BOOL separator;
+@property(nonatomic) BOOL active;
+// Page state from the snapshot: loading shows the throbber in the favicon
+// slot, unloaded shows the discard ring, audible shows the speaker.
+@property(nonatomic) BOOL loading, unloaded, audible;
+@property(nonatomic,copy) NSString *url;
+@property(nonatomic,strong) TabThrobber *throbber;
 @property(nonatomic,strong) NSTrackingArea *tracking;
+-(BOOL)configure:(NSArray *)tab active:(BOOL)active separator:(BOOL)separator;
 @end
 @implementation TabButton
 -(NSView *)hitTest:(NSPoint)point { return self.animationGhost ? nil : [super hitTest:point]; }
@@ -178,17 +299,119 @@ static NSString *hoverTitle(NSString *title, NSString *site, NSString *localName
 -(void)mouseEntered:(NSEvent *)event { self.hovered=YES; [self.shell queueHover:self]; [self setNeedsDisplay:YES]; }
 -(void)mouseExited:(NSEvent *)event { self.hovered=NO; [self.shell dismissHover]; self.closeHovered=NO; [self setNeedsDisplay:YES]; }
 -(void)mouseMoved:(NSEvent *)event {
-    BOOL inside=NSPointInRect([self convertPoint:event.locationInWindow fromView:nil],self.closeRect);
+    BOOL inside=[self closeContains:[self convertPoint:event.locationInWindow fromView:nil]];
     if (inside!=self.closeHovered) { self.closeHovered=inside; [self setNeedsDisplay:YES]; }
 }
+// Chromium (main, read 2026-12-22): layout_constants.cc kTabCloseButtonSize
+// is 16; tab/tab_close_button.cc pads the button by 12 to a 28-point target
+// and highlights it with a CircleHighlightPathGenerator. tab.cc shows the
+// close button on inactive tabs whenever the contents are wide enough, not
+// only on hover. Chromium's kMinimumContentsWidthForCloseButtons value was
+// not readable, so this keeps the shell's 68-point threshold.
+static const CGFloat TabCloseSize=16, TabClosePadding=12, TabCloseMinimumWidth=68;
+-(NSPoint)closeCenter { return NSMakePoint(NSWidth(self.bounds)-21,17); }
+// The visible circle; hovering it shows the highlight.
+-(NSRect)closeCircle {
+    if (NSWidth(self.bounds)<TabCloseMinimumWidth) return NSZeroRect;
+    NSPoint c=self.closeCenter;
+    return NSMakeRect(c.x-TabCloseSize/2,c.y-TabCloseSize/2,TabCloseSize,TabCloseSize);
+}
+// The click target, padded like Chromium's TabCloseButton.
 -(NSRect)closeRect {
-    CGFloat w=self.bounds.size.width;
-    if (w<68 || !(self.hovered || [self.tid isEqual:self.shell.selected])) return NSZeroRect;
-    return NSMakeRect(w-32,5,22,24);
+    NSRect circle=self.closeCircle;
+    return NSIsEmptyRect(circle) ? NSZeroRect : NSInsetRect(circle,-TabClosePadding/2,-TabClosePadding/2);
+}
+-(BOOL)closeContains:(NSPoint)p {
+    if (NSIsEmptyRect(self.closeRect)) return NO;
+    NSPoint c=self.closeCenter;
+    CGFloat radius=NSWidth(self.closeRect)/2;
+    return (p.x-c.x)*(p.x-c.x)+(p.y-c.y)*(p.y-c.y)<=radius*radius;
+}
+-(CGFloat)iconShift { return NSWidth(self.bounds)<TabCloseMinimumWidth ? NSWidth(self.bounds)/2-27 : 0; }
+-(NSRect)iconRect { return NSMakeRect(19+self.iconShift,8,16,16); }
+// Chromium tab.cc places the alert indicator left of the close button,
+// separated by kTabAfterTitlePadding (4); kTabAlertIndicatorIconWidth is 16.
+-(NSRect)audioRect {
+    if (!self.audible || NSWidth(self.bounds)<TabCloseMinimumWidth) return NSZeroRect;
+    NSRect circle=self.closeCircle;
+    CGFloat right=NSIsEmptyRect(circle) ? NSWidth(self.bounds)-13 : NSMinX(circle)-4;
+    return NSMakeRect(right-16,8,16,16);
+}
+-(void)updateThrobber {
+    if (self.loading && !self.throbber) {
+        self.throbber=[[TabThrobber alloc] initWithFrame:self.iconRect];
+        self.throbber.startedAt=NSProcessInfo.processInfo.systemUptime;
+        [self addSubview:self.throbber];
+    } else if (!self.loading && self.throbber) {
+        [self.throbber removeFromSuperview]; self.throbber=nil;
+    }
+    if (self.throbber) self.throbber.frame=self.iconRect;
+}
+-(void)resizeSubviewsWithOldSize:(NSSize)old { [super resizeSubviewsWithOldSize:old]; if (self.throbber) self.throbber.frame=self.iconRect; }
+-(BOOL)configure:(NSArray *)t active:(BOOL)active separator:(BOOL)separator {
+    BOOL dirty=NO;
+    NSString *title=[t[1] length] ? t[1] : @"New Tab";
+    if (![self.title isEqualToString:title]) { self.title=title; dirty=YES; }
+    if (![self.url isEqualToString:t[2]]) {
+        self.url=t[2];
+        NSURL *url=[NSURL URLWithString:t[2]];
+        NSString *scheme=url.scheme.lowercaseString;
+        self.siteImage=siteIcon(url);
+        self.localName=url.isFileURL ? (url.lastPathComponent.length ? url.lastPathComponent : @"Local document") : nil;
+        self.siteLabel=([scheme isEqual:@"https"] || [scheme isEqual:@"http"]) && url.host.length ? url.host :
+            [scheme isEqual:@"file"] ? @"Local document" : @"New tab";
+        dirty=YES;
+    }
+    if (![self.gid isEqualToString:t[5]]) {
+        self.gid=t[5]; self.groupColor=[t[5] length] ? groupColor(t[4]) : nil; dirty=YES;
+    } else if ([t[5] length] && ![self.groupColor isEqual:groupColor(t[4])]) { self.groupColor=groupColor(t[4]); dirty=YES; }
+    if (self.active!=active) { self.active=active; self.state=active ? NSControlStateValueOn : NSControlStateValueOff; dirty=YES; }
+    if (self.separator!=separator) { self.separator=separator; dirty=YES; }
+    NSString *state=t.count>7 ? t[7] : @"r";
+    BOOL loading=[state hasPrefix:@"l"], unloaded=[state hasPrefix:@"u"];
+    BOOL audible=state.length>1 && [[state substringFromIndex:1] containsString:@"a"];
+    if (loading!=self.loading || unloaded!=self.unloaded || audible!=self.audible) {
+        self.loading=loading; self.unloaded=unloaded; self.audible=audible; dirty=YES;
+    }
+    [self updateThrobber];
+    if (dirty) [self setNeedsDisplay:YES];
+    return dirty;
+}
+-(NSString *)accessibilityLabel {
+    NSString *title=self.title;
+    if (self.loading) return [title stringByAppendingString:@", loading"];
+    if (self.audible) return [title stringByAppendingString:@", playing audio"];
+    if (self.unloaded) return [title stringByAppendingString:@", unloaded to save memory"];
+    return title;
+}
+-(NSArray<NSAccessibilityCustomAction *> *)accessibilityCustomActions {
+    __weak TabButton *weakSelf=self;
+    return @[[[NSAccessibilityCustomAction alloc] initWithName:@"Close Tab" handler:^BOOL{
+        TabButton *tab=weakSelf; if (!tab.shell) return NO;
+        emit(@[@"close",tab.shell.wid,tab.tid]); return YES;
+    }]];
+}
+// Chromium tab/tab_icon.cc PaintDiscardRingAndIcon and views/dotted_icon.cc
+// PaintRingDottedPath (main, read 2026-12-22), behind the
+// kDiscardRingTreatmentEnabled preference: the favicon shrinks inside a ring
+// made of one 160° arc and four 25° arcs with 20° gaps, round caps.
+static void drawDiscardRing(NSRect icon, BOOL flipped) {
+    NSPoint c=NSMakePoint(NSMidX(icon),NSMidY(icon));
+    CGFloat radius=NSWidth(icon)/2+0.5, sign=flipped ? 1 : -1;
+    NSBezierPath *ring=[NSBezierPath bezierPath];
+    ring.lineWidth=1.5; ring.lineCapStyle=NSLineCapStyleRound;
+    void (^arc)(CGFloat,CGFloat)=^(CGFloat from,CGFloat sweep) {
+        [ring moveToPoint:NSMakePoint(c.x+radius*cos(from*M_PI/180),c.y+sign*radius*sin(from*M_PI/180))];
+        [ring appendBezierPathWithArcWithCenter:c radius:radius startAngle:sign*from endAngle:sign*(from+sweep) clockwise:!flipped];
+    };
+    arc(100,160);
+    for (int i=0;i<4;i++) arc(280+45*i,25);
+    [[ThemeColor(ThemeFavicon) colorWithAlphaComponent:0.8] setStroke];
+    [ring stroke];
 }
 -(void)drawRect:(NSRect)dirty {
     NSRect r=self.bounds;
-    BOOL active=[self.tid isEqual:self.shell.selected];
+    BOOL active=self.active;
     if (active) {
         NSBezierPath *p=[NSBezierPath bezierPath];
         [p moveToPoint:NSMakePoint(0,0)];
@@ -224,11 +447,19 @@ static NSString *hoverTitle(NSString *title, NSString *site, NSString *localName
         [ThemeColor(ThemeTabDivider) setFill]; NSRectFill(NSMakeRect(r.size.width-1,8,1,18));
     }
     [NSGraphicsContext saveGraphicsState];
-    if (r.size.width<68) {
+    if (self.iconShift) {
         NSAffineTransform *shift=[NSAffineTransform transform];
-        [shift translateXBy:r.size.width/2-27 yBy:0]; [shift concat];
+        [shift translateXBy:self.iconShift yBy:0]; [shift concat];
     }
-    if (self.siteImage) {
+    if (self.unloaded && !self.loading) {
+        // Shrink the favicon inside the discard ring.
+        drawDiscardRing(NSMakeRect(19,8,16,16),self.isFlipped);
+        NSAffineTransform *shrink=[NSAffineTransform transform];
+        [shrink translateXBy:27 yBy:16]; [shrink scaleBy:0.6875]; [shrink translateXBy:-27 yBy:-16]; [shrink concat];
+    }
+    if (self.loading) {
+        // The throbber subview replaces the favicon.
+    } else if (self.siteImage) {
         [self.siteImage drawInRect:NSMakeRect(19,8,16,16) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
     } else {
         [ThemeColor(ThemeFavicon) setStroke];
@@ -240,8 +471,11 @@ static NSString *hoverTitle(NSString *title, NSString *site, NSString *localName
     }
     [NSGraphicsContext restoreGraphicsState];
     NSDictionary *attrs=@{NSFontAttributeName:[NSFont systemFontOfSize:13 weight:active ? NSFontWeightMedium : NSFontWeightRegular],NSForegroundColorAttributeName:ThemeColor(active ? ThemeTitleActive : ThemeTitleInactive)};
-    CGFloat reserved=NSIsEmptyRect(self.closeRect) ? 12 : 32;
-    CGFloat titleWidth=NSWidth(r)-42-reserved;
+    // Chromium tab.cc: kTabAfterTitlePadding (4) before the alert indicator
+    // or close button.
+    NSRect audio=self.audioRect, circle=self.closeCircle;
+    CGFloat titleRight=!NSIsEmptyRect(audio) ? NSMinX(audio)-4 : !NSIsEmptyRect(circle) ? NSMinX(circle)-4 : NSWidth(r)-12;
+    CGFloat titleWidth=titleRight-42;
     if (titleWidth>=14) {
         NSMutableParagraphStyle *style=[NSMutableParagraphStyle new];
         style.lineBreakMode=NSLineBreakByTruncatingTail;
@@ -249,11 +483,14 @@ static NSString *hoverTitle(NSString *title, NSString *site, NSString *localName
         [self.title drawInRect:NSMakeRect(42,9,titleWidth,18) withAttributes:text];
     }
     if (!active && self.groupColor) { [self.groupColor setFill]; NSRectFill(NSMakeRect(0,self.isFlipped ? NSHeight(r)-2 : 0,NSWidth(r),2)); }
-    if (self.closeHovered && !NSIsEmptyRect(self.closeRect)) {
+    NSAppearance *appearance=self.effectiveAppearance;
+    if (!NSIsEmptyRect(audio)) drawCentered(audioGlyph(active,appearance),NSMakePoint(NSMidX(audio),NSMidY(audio)));
+    if (self.closeHovered && !NSIsEmptyRect(circle)) {
+        // ThemePressed is translucent, so fill the circle as a path.
         [ThemeColor(ThemePressed) setFill];
-        [[NSBezierPath bezierPathWithOvalInRect:self.closeRect] fill];
+        [[NSBezierPath bezierPathWithOvalInRect:circle] fill];
     }
-    if (!NSIsEmptyRect(self.closeRect)) [@"×" drawAtPoint:NSMakePoint(r.size.width-26,9) withAttributes:attrs];
+    if (!NSIsEmptyRect(circle)) drawCentered(closeGlyph(active,appearance),self.closeCenter);
 }
 -(void)mouseDown:(NSEvent *)e {
     [self.shell dismissHover];
@@ -283,7 +520,7 @@ static NSString *hoverTitle(NSString *title, NSString *site, NSString *localName
                     } else emit(@[@"moveto",self.shell.wid,self.tid,dest.wid,@(index).stringValue]);
                     break;
                 }
-            } else if (NSPointInRect([self convertPoint:p fromView:nil],self.closeRect)) {
+            } else if ([self closeContains:[self convertPoint:p fromView:nil]]) {
                 emit(@[@"close",self.shell.wid,self.tid]);
             } else {
                 self.shell.stripFocus=YES; self.shell.focusedGroup=nil;
@@ -822,6 +1059,7 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
 @property(nonatomic,strong) NSPanel *hoverPanel;
 @property(nonatomic,weak) TabButton *hoverTab;
 @property(nonatomic) NSTimeInterval hoverShownAt;
+@property(nonatomic,copy) NSArray *lastSnapshot;
 @end
 @implementation ShellView
 -(void)fullscreenChanged:(NSNotification *)notification {
@@ -1113,9 +1351,18 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
             view.hidden=NSMinX(view.frame)<NSMinX(visible) || NSMaxX(view.frame)>NSMaxX(visible);
     }
 }
+// Reuse buttons by tab and group ID so a title change repaints one tab
+// instead of recreating the strip. Animation ghosts are dropped, as before.
 -(void)rebuild {
-    [self dismissHover];
-    for (NSView *v in self.strip.subviews.copy) [v removeFromSuperview];
+    NSMutableDictionary<NSString *, TabButton *> *oldTabs=[NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, GroupButton *> *oldGroups=[NSMutableDictionary dictionary];
+    for (NSView *v in self.strip.subviews) {
+        if ([v isKindOfClass:TabButton.class] && !((TabButton *)v).animationGhost) oldTabs[((TabButton *)v).tid]=(TabButton *)v;
+        else if ([v isKindOfClass:GroupButton.class]) oldGroups[((GroupButton *)v).gid]=(GroupButton *)v;
+    }
+    TabButton *hovered=self.hoverTab;
+    NSRect hoveredFrame=hovered.frame;
+    NSString *hoveredTitle=hovered.title, *hoveredURL=hovered.url;
     CGFloat available=NSWidth(self.viewport.bounds);
     NSUInteger visible=0; CGFloat headers=0;
     NSString *previous=@"";
@@ -1130,6 +1377,7 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
     self.previousWidth=available;
     [self.strip setFrameSize:NSMakeSize(MAX(available,length),40)];
     self.plus.frame=NSMakeRect(126+MIN(length,available),NSHeight(self.bounds)-40,36,34);
+    NSMutableArray<NSView *> *views=[NSMutableArray arrayWithCapacity:self.tabs.count+8];
     NSUInteger i=0;
     CGFloat x=0;
     NSView *selected=nil, *header=nil, *selectedHeader=nil;
@@ -1137,30 +1385,43 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
     for (NSArray *t in self.tabs) {
         if ([t[5] length] && ![t[5] isEqual:previous]) {
             CGFloat hw=chipWidth(t[3],available);
-            GroupButton *g=[[GroupButton alloc] initWithFrame:NSMakeRect(x,0,hw,34)];
+            GroupButton *g=oldGroups[t[5]];
+            if (g) [oldGroups removeObjectForKey:t[5]];
+            else {
+                g=[[GroupButton alloc] initWithFrame:NSMakeRect(x,0,hw,34)];
+                g.identifier=[@"group:" stringByAppendingString:t[5]];
+                g.shell=self; g.gid=t[5]; g.target=g; g.action=@selector(toggle:); g.bordered=NO;
+            }
             header=g;
-            g.identifier=[@"group:" stringByAppendingString:t[5]];
-            g.shell=self; g.gid=t[5]; g.label=t[3]; g.color=t[4]; g.collapsed=[t[6] boolValue];
-            g.toolTip=[t[3] length] ? t[3] : @"Unnamed group"; g.target=g; g.action=@selector(toggle:); g.bordered=NO; [self.strip addSubview:g]; x+=hw;
+            if (![g.label isEqual:t[3]] || ![g.color isEqual:t[4]] || g.collapsed!=[t[6] boolValue]) {
+                g.label=t[3]; g.color=t[4]; g.collapsed=[t[6] boolValue];
+                g.toolTip=[t[3] length] ? t[3] : @"Unnamed group";
+                [g setNeedsDisplay:YES];
+            }
+            g.frame=NSMakeRect(x,0,hw,34);
+            [views addObject:g]; x+=hw;
         }
         previous=t[5];
         if ([t[6] boolValue]) { i++; continue; }
-        TabButton *b=[[TabButton alloc] initWithFrame:NSMakeRect(x,0,width,34)];
-        b.shell=self; b.tid=t[0]; b.gid=t[5]; NSURL *url=[NSURL URLWithString:t[2]];
-        b.siteImage=siteIcon(url);
-        if (url.isFileURL) b.localName=url.lastPathComponent.length ? url.lastPathComponent : @"Local document";
-        b.siteLabel=([url.scheme.lowercaseString isEqual:@"https"] || [url.scheme.lowercaseString isEqual:@"http"]) && url.host.length ? url.host :
-            [url.scheme.lowercaseString isEqual:@"file"] ? @"Local document" : @"New tab";
-        b.separator=(i+1<self.tabs.count && ![self.tabs[i+1][0] isEqual:self.selected]); b.title=[t[1] length] ? t[1] : @"New Tab";
-        if ([t[5] length]) {
-            b.groupColor=groupColor(t[4]);
-            // Group names are available on the group chip; avoid a second tooltip on tabs.
+        TabButton *b=oldTabs[t[0]];
+        if (b) [oldTabs removeObjectForKey:t[0]];
+        else {
+            b=[[TabButton alloc] initWithFrame:NSMakeRect(x,0,width,34)];
+            b.shell=self; b.tid=t[0];
+            // Hover cards replace native tooltips for tabs. Group names are on the chip.
+            b.bordered=NO; b.lineBreakMode=NSLineBreakByTruncatingTail;
         }
-        // Hover cards replace native tooltips for tabs. Group tooltips remain available.
-        b.bordered=NO; b.lineBreakMode=NSLineBreakByTruncatingTail;
-        if ([b.tid isEqual:self.selected]) { b.state=NSControlStateValueOn; selected=b; if (b.gid.length) selectedHeader=header; }
-        [self.strip addSubview:b]; i++; x+=width;
+        BOOL active=[t[0] isEqual:self.selected];
+        [b configure:t active:active separator:(i+1<self.tabs.count && ![self.tabs[i+1][0] isEqual:self.selected])];
+        b.frame=NSMakeRect(x,0,width,34);
+        if (active) { selected=b; if (b.gid.length) selectedHeader=header; }
+        [views addObject:b]; i++; x+=width;
     }
+    if (![self.strip.subviews isEqualToArray:views]) self.strip.subviews=views;
+    // Keep an open hover card unless its tab moved, changed title or site, or went away.
+    if (hovered && (hovered.superview!=self.strip || !NSEqualRects(hovered.frame,hoveredFrame) ||
+                    ![hovered.title isEqual:hoveredTitle] || ![hovered.url isEqual:hoveredURL]))
+        [self dismissHover];
     if (selected && (resized || !NSEqualRects(selected.frame,self.previousSelection) || ![self.lastVisibleSelection isEqual:self.selected]))
     {
         NSRect target=selected.frame;
@@ -1172,7 +1433,18 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
     self.previousSelection=selected.frame;
     self.lastVisibleSelection=self.selected;
 }
+// The Tab groups menu lists grouped tabs' IDs and titles under each group's
+// name and color. Loading, audio, address and ungrouped-tab changes leave it open.
+static NSArray *groupMenuFields(NSArray *tabs) {
+    NSMutableArray *fields=[NSMutableArray arrayWithCapacity:tabs.count];
+    for (NSArray *t in tabs) if ([t[5] length]) [fields addObject:@[t[0],t[1],t[3],t[4],t[5]]];
+    return fields;
+}
 -(void)apply:(NSArray *)p {
+    // The host re-sends every window after any change. An identical snapshot
+    // changes nothing here, so skip the strip, address and bookmark work.
+    if ([p isEqualToArray:self.lastSnapshot]) return;
+    self.lastSnapshot=p;
     NSArray *oldTabs=self.tabs;
     NSMutableDictionary *oldFrames=[NSMutableDictionary dictionary];
     NSMutableArray<TabButton *> *oldViews=[NSMutableArray array];
@@ -1190,11 +1462,12 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
     NSMutableArray *tabs=[NSMutableArray array];
     for (NSUInteger i=3;i<p.count;i++) {
         NSArray *f=[p[i] componentsSeparatedByString:@"|"];
-        if (f.count==7) [tabs addObject:@[f[0],decode(f[1]),decode(f[2]),decode(f[3]),decode(f[4]),f[5],f[6]]];
+        if (f.count==8) [tabs addObject:@[f[0],decode(f[1]),decode(f[2]),decode(f[3]),decode(f[4]),f[5],f[6],f[7]]];
+        else if (f.count==7) [tabs addObject:@[f[0],decode(f[1]),decode(f[2]),decode(f[3]),decode(f[4]),f[5],f[6]]];
         else if (f.count==5) [tabs addObject:@[f[0],decode(f[1]),decode(f[2]),decode(f[3]),decode(f[4]),@"",@"0"]];
     }
     if (![old isEqual:self.selected]) { [self closeFind]; [self hideSuggestions]; }
-    if (self.dropdown.anchor.tag==35 && (![old isEqual:self.selected] || ![oldTabs isEqual:tabs]))
+    if (self.dropdown.anchor.tag==35 && (![old isEqual:self.selected] || ![groupMenuFields(oldTabs) isEqual:groupMenuFields(tabs)]))
         [self.dropdown removeFromSuperview];
     self.tabs=tabs;
     if ([old isEqual:self.selected]) {
