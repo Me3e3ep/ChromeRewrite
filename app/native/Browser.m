@@ -490,6 +490,11 @@ static BOOL endEditing(PDFView *pdf) {
 void pdf_park(uint64_t load, const ReadingPosition *pos) {
     BrowserPage *page = pages[@(load)];
     PDFView *pdf = attachedPDF(page);
+    // Parking precedes present_window's tab switch. Retire the old search
+    // before capturing the selection, while the PDF is still attached.
+    ShellView *shell = (ShellView *)pdf.window.contentView;
+    if (pdf && [shell isKindOfClass:ShellView.class] && pdf.superview == shell.content)
+        [shell closeFind];
     if (!pdf || pdf.document.isFinding || !sameFile(page.stamp, *pos) ||
         pos->page >= pdf.document.pageCount || !endEditing(pdf)) return;
     page.parkedDocument = pdf.document;

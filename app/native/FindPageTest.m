@@ -32,6 +32,21 @@ int main(void) {
     [finder search:@"needle" direction:-1 result:^(BOOL f){found=f;}]; assert(found);
     [finder clear];
     assert(!pdf.currentSelection && !doc.isFinding);
+    // A manual selection made after the match must survive Find retirement
+    // and be available to park with the document.
+    done=NO;
+    [finder search:@"needle" direction:0 result:^(BOOL f){done=f;}];
+    assert(waitFor(^BOOL{return done;}));
+    PDFSelection *manual=[[doc pageAtIndex:0] selectionForRange:NSMakeRange(0,9)];
+    [pdf setCurrentSelection:manual animate:NO];
+    [finder clear];
+    assert([pdf.currentSelection.string isEqual:@"Synthetic"]);
+    done=NO;
+    [finder search:@"needle" direction:0 result:^(BOOL f){done=f;}];
+    assert(waitFor(^BOOL{return done;}));
+    [pdf.currentSelection extendSelectionAtStart:1];
+    [finder clear];
+    assert([pdf.currentSelection.string isEqual:@" needle"]);
     [finder search:@"needle" direction:0 result:^(BOOL f){}];
     [finder clear]; // Retiring a view during an in-flight search must cancel it.
     pdf.document=nil;
