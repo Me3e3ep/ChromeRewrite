@@ -240,7 +240,7 @@ static void checkNavigation(BrowserPage *page) {
         REQUIRE(!error && web == navWeb && listIs(web, @"/a,/b,/new", @"/x", @"https://reader.invalid/read"), 50);
         puts("Original navigation and unload restoration checks passed");
         // Typed navigation replaced and unloaded pages without leaking observers.
-        REQUIRE(checkLoadingObservers(), 92);
+        REQUIRE(checkLoadingObservers(), 64);
         navTest = 0; finishSmoke(0);
         break;
     case 14:

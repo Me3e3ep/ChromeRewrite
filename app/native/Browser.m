@@ -1220,7 +1220,7 @@ static void checkMediaHints(BrowserPage *page, void (^next)(void)) {
     BrowserPage *background = nil;
     for (BrowserPage *candidate in pages.allValues)
         if ([candidate.view isKindOfClass:WKWebView.class] && !candidate.view.superview) background = candidate;
-    if (!background) { finishSmoke(93); return; }
+    if (!background) { finishSmoke(65); return; }
     // Smoke mode runs no activity timer, so only the hint can clear this flag.
     page.playing = YES;
     [web evaluateJavaScript:@"typeof window.webkit?.messageHandlers?.mediaHint" inFrame:nil
@@ -1228,14 +1228,14 @@ static void checkMediaHints(BrowserPage *page, void (^next)(void)) {
         [web evaluateJavaScript:@"window.webkit.messageHandlers.mediaHint.postMessage(0); typeof window.webkit.messageHandlers.mediaHint"
             inFrame:nil inContentWorld:mediaHintWorld() completionHandler:^(id hintType, NSError *e2) {
             // The page's own scripts cannot see the hint bridge.
-            if (e1 || e2 || ![pageType isEqual:@"undefined"] || ![hintType isEqual:@"object"]) { finishSmoke(94); return; }
+            if (e1 || e2 || ![pageType isEqual:@"undefined"] || ![hintType isEqual:@"object"]) { finishSmoke(66); return; }
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-                if (page.playing) { finishSmoke(95); return; }
+                if (page.playing) { finishSmoke(67); return; }
                 // A background tab that shows a speaker is re-sampled by the poll.
                 background.playing = YES;
                 pollActivity();
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-                    if (background.playing) { finishSmoke(96); return; }
+                    if (background.playing) { finishSmoke(68); return; }
                     puts("Media hint and background playback poll checks passed");
                     next();
                 });
@@ -1302,12 +1302,12 @@ static void checkWebIdle(BrowserPage *page) {
                     if (err || ![rejected boolValue]) { finishSmoke(26); return; }
                     puts("Web idle checks passed including stale probe, editor and media protection, release, scroll and zoom");
                     // Closed, released and replaced pages no longer observe loading.
-                    if (!checkLoadingObservers()) { finishSmoke(90); return; }
+                    if (!checkLoadingObservers()) { finishSmoke(62); return; }
                     // A burst of activity changes renders once.
                     NSUInteger before = refreshCount;
                     for (int i = 0; i < 3; i++) scheduleRefresh();
                     dispatch_async(dispatch_get_main_queue(), ^{
-                        if (refreshCount != before + 1) { finishSmoke(91); return; }
+                        if (refreshCount != before + 1) { finishSmoke(63); return; }
                         puts("Tab activity refresh checks passed: one coalesced render, loading observers balanced");
                         checkMediaHints(page, ^{ TransferSmoke(shell); });
                     });
@@ -1471,7 +1471,7 @@ static void checkPDF(ShellView *shell, NSView *original) {
                 BOOL quit = [lastNotice isEqual:@"positions pending=0 saved=1"];
                 if (!queued || !flushed || !quit) {
                     fprintf(stderr, "PDF position batching failed: %d %d %d\n", queued, flushed, quit);
-                    finishSmoke(45); return;
+                    finishSmoke(28); return;
                 }
                 puts("PDF positions are batched in memory, flushed on demand and written on quit");
                 [viewer goToDestination:before];
@@ -1582,7 +1582,7 @@ static void checkPDF(ShellView *shell, NSView *original) {
             if (windows.count != 2 || pages.count != 2 || original.superview != shell.content) {
                 finishSmoke(9); return;
             }
-            if (!checkQuitSession(shell, original)) { finishSmoke(36); return; }
+            if (!checkQuitSession(shell, original)) { finishSmoke(27); return; }
             puts("WebKit rules, thumbnail deferral, automatic prompt backup, activity detection, history, bookmark, library bridge, site-data clearing, idle PDF unloading and restoration, tab return, page focus, session restore and quit restore passed");
         }
         if (!opened || !resumed) { finishSmoke(4); return; }
