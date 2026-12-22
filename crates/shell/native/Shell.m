@@ -779,8 +779,8 @@ static NSUInteger dropIndex(ShellView *shell, CGFloat x, NSString *skipTab, NSSt
     }
     return index;
 }
-static CGFloat chipWidth(NSString *name) {
-    return MIN(110,MAX(30,ceil([name sizeWithAttributes:@{NSFontAttributeName:[NSFont systemFontOfSize:12]}].width)+20));
+static CGFloat chipWidth(NSString *name, CGFloat available) {
+    return MIN(MIN(110, floor(available/2)),MAX(30,ceil([name sizeWithAttributes:@{NSFontAttributeName:[NSFont systemFontOfSize:12]}].width)+20));
 }
 #import "TabSearch.h"
 #import "Dropdown.h"
@@ -884,6 +884,9 @@ static CGFloat chipWidth(NSString *name) {
     if ((self=[super initWithFrame:frame])) {
 
         self.viewport=[StripViewport new]; self.viewport.drawsBackground=NO;
+        self.viewport.postsBoundsChangedNotifications=YES;
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(updateChipVisibility:)
+            name:NSViewBoundsDidChangeNotification object:self.viewport];
         if (@available(macOS 14.0,*)) self.viewport.clipsToBounds=YES;
         self.strip=[TabStripView new]; self.viewport.documentView=self.strip; [self addSubview:self.viewport];
         self.tabSearch=[NSButton buttonWithTitle:@"⌄" target:self action:@selector(searchTabs:)];
@@ -1077,17 +1080,26 @@ static CGFloat chipWidth(NSString *name) {
     [self.window addChildWindow:panel ordered:NSWindowAbove]; [panel orderFront:nil];
 }
 -(void)windowLostKey:(NSNotification *)note { [self dismissHover]; [self.dropdown removeFromSuperview]; }
+// Keep the entire strip in document coordinates for scrolling, keyboard
+// traversal and drops. Do not expose fragments of chips as clickable labels.
+-(void)updateChipVisibility:(NSNotification *)note {
+    NSRect visible=self.viewport.bounds;
+    for (NSView *view in self.strip.subviews) {
+        if ([view isKindOfClass:GroupButton.class])
+            view.hidden=NSMinX(view.frame)<NSMinX(visible) || NSMaxX(view.frame)>NSMaxX(visible);
+    }
+}
 -(void)rebuild {
     [self dismissHover];
     for (NSView *v in self.strip.subviews.copy) [v removeFromSuperview];
+    CGFloat available=NSWidth(self.viewport.bounds);
     NSUInteger visible=0; CGFloat headers=0;
     NSString *previous=@"";
     for (NSArray *t in self.tabs) {
-        if ([t[5] length] && ![t[5] isEqual:previous]) headers+=chipWidth(t[3]);
+        if ([t[5] length] && ![t[5] isEqual:previous]) headers+=chipWidth(t[3],available);
         if (![t[6] boolValue]) visible++;
         previous=t[5];
     }
-    CGFloat available=NSWidth(self.viewport.bounds);
     CGFloat width=MIN(232,MAX(48,floor((available-headers)/MAX(1,visible))));
     CGFloat length=headers+width*visible;
     BOOL resized=self.previousWidth!=available;
@@ -1096,12 +1108,13 @@ static CGFloat chipWidth(NSString *name) {
     self.plus.frame=NSMakeRect(126+MIN(length,available),NSHeight(self.bounds)-40,36,34);
     NSUInteger i=0;
     CGFloat x=0;
-    NSView *selected=nil;
+    NSView *selected=nil, *header=nil, *selectedHeader=nil;
     previous=@"";
     for (NSArray *t in self.tabs) {
         if ([t[5] length] && ![t[5] isEqual:previous]) {
-            CGFloat hw=chipWidth(t[3]);
+            CGFloat hw=chipWidth(t[3],available);
             GroupButton *g=[[GroupButton alloc] initWithFrame:NSMakeRect(x,0,hw,34)];
+            header=g;
             g.identifier=[@"group:" stringByAppendingString:t[5]];
             g.shell=self; g.gid=t[5]; g.label=t[3]; g.color=t[4]; g.collapsed=[t[6] boolValue];
             g.toolTip=[t[3] length] ? t[3] : @"Unnamed group"; g.target=g; g.action=@selector(toggle:); g.bordered=NO; [self.strip addSubview:g]; x+=hw;
@@ -1121,11 +1134,17 @@ static CGFloat chipWidth(NSString *name) {
         }
         // Hover cards replace native tooltips for tabs. Group tooltips remain available.
         b.bordered=NO; b.lineBreakMode=NSLineBreakByTruncatingTail;
-        if ([b.tid isEqual:self.selected]) { b.state=NSControlStateValueOn; selected=b; }
+        if ([b.tid isEqual:self.selected]) { b.state=NSControlStateValueOn; selected=b; if (b.gid.length) selectedHeader=header; }
         [self.strip addSubview:b]; i++; x+=width;
     }
     if (selected && (resized || !NSEqualRects(selected.frame,self.previousSelection) || ![self.lastVisibleSelection isEqual:self.selected]))
-        [self.strip scrollRectToVisible:selected.frame];
+    {
+        NSRect target=selected.frame;
+        if (selectedHeader && NSWidth(NSUnionRect(target,selectedHeader.frame))<=available)
+            target=NSUnionRect(target,selectedHeader.frame);
+        [self.strip scrollRectToVisible:target];
+    }
+    [self updateChipVisibility:nil];
     self.previousSelection=selected.frame;
     self.lastVisibleSelection=self.selected;
 }

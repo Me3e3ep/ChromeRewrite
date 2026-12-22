@@ -75,6 +75,23 @@ int main(void) {
         assert(NSMinX(shell.viewport.frame)>=NSMaxX(shell.tabSearch.frame));
         assert(NSMinX(shell.plus.frame)>=NSMaxX([shell convertRect:last.bounds fromView:last]));
     }
+    // Sweep both edges over each chip. The model and drag coordinates stay
+    // intact while partial chips are suppressed and full chips become live.
+    for (NSView *chip in shell.strip.subviews) {
+        if (![chip isKindOfClass:GroupButton.class]) continue;
+        [shell.strip scrollRectToVisible:chip.frame];
+        assert(!chip.hidden);
+        [shell.strip scrollPoint:NSMakePoint(NSMidX(chip.frame),0)];
+        assert(chip.hidden);
+        [shell.strip scrollRectToVisible:chip.frame];
+        assert(!chip.hidden);
+        if (NSMidX(chip.frame)>NSWidth(shell.viewport.bounds)) {
+            [shell.strip scrollPoint:NSMakePoint(NSMidX(chip.frame)-NSWidth(shell.viewport.bounds),0)];
+            assert(chip.hidden);
+            [shell.strip scrollRectToVisible:chip.frame];
+            assert(!chip.hidden);
+        }
+    }
     [shell.strip scrollPoint:NSZeroPoint];
     assert(NSMinX(shell.strip.visibleRect)==0);
     drag(shell,1,NSMaxX(shell.strip.visibleRect)-4,16,@"drop\t1\t1\t3\t1");
