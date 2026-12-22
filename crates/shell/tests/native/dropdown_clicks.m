@@ -55,7 +55,7 @@ static void check(ShellView *s,NSView *page) {
     click(((QAHome *)page).shortcutDocument.subviews.lastObject,@"Add shortcut");
     NSTextField *field=(NSTextField *)[page viewWithTag:1];
     field.stringValue=@"Example";
-    [(QAHome *)page controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification object:field]];
+    [(id<NSControlTextEditingDelegate>)page controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification object:field]];
     click([page viewWithTag:5],nil);
     assert(!field.stringValue.length);
     click(s.plus,@"new");
