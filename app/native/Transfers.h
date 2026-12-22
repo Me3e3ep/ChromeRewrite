@@ -50,7 +50,7 @@ static NSString *originOf(NSURL *url) {
 // Keep a name WebKit suggested, but never a path, a hidden file or an empty name.
 static NSString *TransferSafeName(NSString *suggested) {
     NSMutableString *name = [NSMutableString string];
-    NSString *last = [suggested stringByReplacingOccurrencesOfString:@"\\" withString:@"/"].lastPathComponent ?: @"";
+    NSString *last = [LossyUnicode(suggested) stringByReplacingOccurrencesOfString:@"\\" withString:@"/"].lastPathComponent ?: @"";
     for (NSUInteger i = 0; i < last.length; i++) {
         unichar c = [last characterAtIndex:i];
         [name appendString:(c < 32 || c == 127 || c == '/' || c == ':') ? @"_" : [NSString stringWithCharacters:&c length:1]];
@@ -457,10 +457,10 @@ static NSData *transferFixture(NSString *path, int fd) {
     }
     return transferResponse(@"Content-Type: text/html\r\n",
         @"<!doctype html><title>Transfers</title><input type=file id=f multiple>"
-         "<a id=d download=notes.txt href='data:text/plain,hello'>data</a><a id=b>blob</a>"
+         "<a id=d download=notes.txt href='data:text/plain,hello'>data</a><a id=b>blob</a><a id=lone href='data:text/plain,lone'>lone</a>"
          "<a id=att href=/att>attachment</a><a id=zip href=/zip>zip</a><a id=slow href=/slow>slow</a>"
          "<script>b.href=URL.createObjectURL(new Blob(['blob body'],{type:'application/octet-stream'}));"
-         "b.download='blob.bin';f.onchange=async()=>{window.picked=f.files.length+':'+f.files[0].name+':'+await f.files[0].text()};"
+         "b.download='blob.bin';lone.download='x\\uD800y.txt';f.onchange=async()=>{window.picked=f.files.length+':'+f.files[0].name+':'+await f.files[0].text()};"
          "</script>");
 }
 
@@ -520,6 +520,9 @@ static void TransferSmoke(ShellView *shell) {
     if (![TransferSafeName(@"../../.hidden\x01name.pdf") isEqual:@"hidden_name.pdf"] ||
         ![TransferSafeName(@"  ") isEqual:@"download"] ||
         ![TransferSafeName(@"a\\b:c.txt") isEqual:@"b_c.txt"] ||
+        ![TransferSafeName([NSString stringWithFormat:@"x%Cy.txt", (unichar)0xD800]) isEqual:@"x\uFFFDy.txt"] ||
+        [TransferSafeName([@"" stringByPaddingToLength:400 withString:[NSString stringWithFormat:@"%C", (unichar)0xDC00]
+            startingAtIndex:0]) lengthOfBytesUsingEncoding:NSUTF8StringEncoding] != 240 ||
         ![TransferNumbered(@"data.tar.gz", 2) isEqual:@"data (2).tar.gz"] ||
         ![TransferNumbered(@"README", 1) isEqual:@"README (1)"] ||
         [TransferSafeName([@"" stringByPaddingToLength:400 withString:@"é" startingAtIndex:0]) lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 240) {
@@ -561,6 +564,8 @@ static void TransferSmoke(ShellView *shell) {
               transferWait(^BOOL { return transferNamed(@"notes.txt").state == DownloadDone; }, 3, 47, ^{
                 transferClick(web, @"['b']", ^{
                   transferWait(^BOOL { return transferNamed(@"blob.bin").state == DownloadDone; }, 3, 62, ^{
+                  // A page-supplied name with a lone surrogate saves with U+FFFD instead of crashing.
+                  transferClick(web, @"['lone']", ^{ transferWait(^BOOL { return transferNamed(@"x\uFFFDy.txt").state == DownloadDone; }, 3, 63, ^{
                     transferClick(web, @"['att']", ^{
                         transferWait(^BOOL { return transferNamed(@"notes (1).txt").state == DownloadDone; }, 3, 48, ^{
                             [web loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:[base stringByAppendingString:@"zip"]]]];
@@ -568,9 +573,9 @@ static void TransferSmoke(ShellView *shell) {
                                 NSDictionary *quarantine = nil;
                                 [transferNamed(@"notes (1).txt").file getResourceValue:&quarantine forKey:NSURLQuarantinePropertiesKey error:nil];
                                 if (![transferRead(@"notes.txt") isEqual:@"hello"] || ![transferRead(@"blob.bin") isEqual:@"blob body"] ||
-                                    ![transferRead(@"notes (1).txt") isEqual:@"attached"] ||
+                                    ![transferRead(@"notes (1).txt") isEqual:@"attached"] || ![transferRead(@"x\uFFFDy.txt") isEqual:@"lone"] ||
                                     ![quarantine[(__bridge NSString *)kLSQuarantineAgentNameKey] isEqual:@"ChromeRewrite"] ||
-                                    pages[@(load)] != page || page.view != web || center.list.items.count != 4) {
+                                    pages[@(load)] != page || page.view != web || center.list.items.count != 5) {
                                     transferFail(50); return;
                                 }
                                 // Cancel removes the partial file.
@@ -609,7 +614,7 @@ static void TransferSmoke(ShellView *shell) {
                                                                 transferFail(61); return;
                                                             }
                                                             transferCleanup();
-                                                            puts("Transfer checks passed: upload panel, data, blob, attachment and unshowable downloads, unique names, quarantine, cancel, upload origin, idle protection and download after tab close");
+                                                            puts("Transfer checks passed: upload panel, data, blob, attachment and unshowable downloads, unique and lone-surrogate names, quarantine, cancel, upload origin, idle protection and download after tab close");
                                                             finishSmoke(0);
                                                         });
                                                     });
@@ -621,7 +626,7 @@ static void TransferSmoke(ShellView *shell) {
                             });
                         });
                     });
-                  });
+                  }); }); });
                 });
               });
             });

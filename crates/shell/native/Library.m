@@ -2,6 +2,7 @@
 // Browsing Data. Included by Shell.m so every Shell build carries it.
 #import "Library.h"
 #import "Shell.h"
+#import "LossyUTF8.h"
 
 static LibraryCall libraryBridge;
 static void (^libraryOpener)(NSString *);

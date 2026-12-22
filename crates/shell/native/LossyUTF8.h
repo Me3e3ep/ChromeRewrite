@@ -4,9 +4,22 @@
 // empty data even when lossy, if a string holds an unpaired UTF-16 surrogate.
 // Any web page can produce one (document.title, editor text). These helpers
 // replace each unpaired surrogate with U+FFFD instead.
+static inline BOOL LossyHasSurrogate(NSString *s) {
+    CFStringRef cf = (__bridge CFStringRef)s;
+    CFIndex n = CFStringGetLength(cf);
+    CFStringInlineBuffer buffer;
+    CFStringInitInlineBuffer(cf, &buffer, CFRangeMake(0, n));
+    for (CFIndex i = 0; i < n; i++) {
+        UniChar c = CFStringGetCharacterFromInlineBuffer(&buffer, i);
+        if (c >= 0xD800 && c <= 0xDFFF) return YES;
+    }
+    return NO;
+}
+
 static inline NSString *LossyUnicode(NSString *s) {
     if (!s) return @"";
-    if (s.UTF8String) return s;
+    // One scan without allocating; only strings with surrogates are rebuilt.
+    if (!LossyHasSurrogate(s)) return s;
     NSUInteger n = s.length;
     NSMutableData *buffer = [NSMutableData dataWithLength:n * sizeof(unichar)];
     unichar *u = buffer.mutableBytes;
