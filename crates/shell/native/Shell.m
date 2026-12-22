@@ -1481,6 +1481,13 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
 -(void)openBookmark:(NSMenuItem *)item {
     if (self.selected.length) [self openBookmarkURL:item.representedObject];
 }
+// Differs from Chrome: Chromium opens bookmarks and History menu entries with
+// PAGE_TRANSITION_AUTO_BOOKMARK, which TabStripModel::AddTab places at the end
+// of the strip with no opener (chrome/browser/ui/tabs/tab_strip_model.cc
+// AddTab and DetermineInsertionIndex; ui/bookmarks/bookmark_utils_desktop.cc;
+// ui/cocoa/history_menu_cocoa_controller.mm; Chromium main, checked
+// 2026-12-22). Here they follow link opener rules from the selected tab until
+// the contract can say "not a link" (proposed Command::OpenUrl).
 -(void)openBookmarkURL:(NSString *)url {
     NSString *d=eventDisposition();
     if (d) emit(@[@"open",self.selected,encode(url),d]);

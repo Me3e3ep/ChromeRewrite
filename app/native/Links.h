@@ -33,6 +33,13 @@ static void LinkOpen(uint64_t tab, NSURL *url, NSString *disposition) {
 
 // A menu entry chosen with ⌘ or ⇧ (History menu) opens like a link from the
 // key window's selected tab. Returns NO to let the caller open it as usual.
+// Differs from Chrome: Chromium opens bookmarks and History menu entries with
+// PAGE_TRANSITION_AUTO_BOOKMARK, which TabStripModel::AddTab places at the end
+// of the strip with no opener (chrome/browser/ui/tabs/tab_strip_model.cc
+// AddTab and DetermineInsertionIndex; ui/bookmarks/bookmark_utils_desktop.cc;
+// ui/cocoa/history_menu_cocoa_controller.mm; Chromium main, checked
+// 2026-12-22). Here they follow link opener rules from the selected tab until
+// the contract can say "not a link" (proposed Command::OpenUrl).
 static BOOL LinkOpenFromMenu(NSString *url) {
     ShellView *shell = (ShellView *)NSApp.keyWindow.contentView;
     NSString *disposition = ShellLinkDisposition(NSApp.currentEvent.modifierFlags, NO);
