@@ -1,3 +1,4 @@
+#import "Theme.h"
 // Native error page shown over a kept WebKit view. It never runs page script,
 // so a failed address cannot inject content or count as a passive document.
 @interface ErrorPage : NSView
@@ -44,39 +45,44 @@ static NSString *errorDetail(NSString *code, NSString *host, NSError *error) {
 
 @implementation ErrorPage
 - (BOOL)isFlipped { return YES; }
+// Follows the window's appearance, like the new-tab page and Chrome's error page.
 - (void)drawRect:(NSRect)dirty {
-    [NSColor.whiteColor setFill];
+    [ThemeColor(ThemeToolbar) setFill];
     NSRectFill(dirty);
 }
-- (NSTextField *)text:(NSString *)value size:(CGFloat)size color:(CGFloat)white weight:(NSFontWeight)weight {
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    self.reloadButton.layer.backgroundColor=ThemeCGColor(ThemeAccent,self);
+    self.needsDisplay=YES;
+}
+- (NSTextField *)text:(NSString *)value size:(CGFloat)size color:(ThemeColorName)color weight:(NSFontWeight)weight {
     NSTextField *label=[NSTextField wrappingLabelWithString:value ?: @""];
     label.font=[NSFont systemFontOfSize:size weight:weight];
-    label.textColor=[NSColor colorWithWhite:white alpha:1];
+    label.textColor=ThemeColor(color);
     label.selectable=YES;
     [self addSubview:label];
     return label;
 }
 - (instancetype)initWithTitle:(NSString *)title detail:(NSString *)detail code:(NSString *)code symbol:(NSString *)symbol {
     self=[super initWithFrame:NSMakeRect(0,0,800,600)];
-    self.appearance=[NSAppearance appearanceNamed:NSAppearanceNameAqua];
     self.autoresizingMask=NSViewWidthSizable|NSViewHeightSizable;
     self.code=code;
     NSImageView *icon=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil]];
     icon.symbolConfiguration=[NSImageSymbolConfiguration configurationWithPointSize:52 weight:NSFontWeightLight];
-    icon.contentTintColor=[NSColor colorWithWhite:0.45 alpha:1];
+    icon.contentTintColor=ThemeColor(ThemeIcon);
     icon.identifier=@"icon";
     [self addSubview:icon];
-    [self text:title size:24 color:0.13 weight:NSFontWeightRegular].identifier=@"title";
-    [self text:detail size:14 color:0.37 weight:NSFontWeightRegular].identifier=@"detail";
-    [self text:code size:12 color:0.45 weight:NSFontWeightRegular].identifier=@"code";
+    [self text:title size:24 color:ThemeTitleActive weight:NSFontWeightRegular].identifier=@"title";
+    [self text:detail size:14 color:ThemePopupSecondary weight:NSFontWeightRegular].identifier=@"detail";
+    [self text:code size:12 color:ThemePopupSecondary weight:NSFontWeightRegular].identifier=@"code";
     // A filled pill keeps its colour in inactive and offscreen windows.
     self.reloadButton=[NSButton buttonWithTitle:@"Reload" target:self action:@selector(reload:)];
     self.reloadButton.bordered=NO;
     self.reloadButton.wantsLayer=YES;
-    self.reloadButton.layer.backgroundColor=[NSColor colorWithSRGBRed:0.04 green:0.34 blue:0.82 alpha:1].CGColor;
+    self.reloadButton.layer.backgroundColor=ThemeCGColor(ThemeAccent,self);
     self.reloadButton.layer.cornerRadius=16;
     self.reloadButton.attributedTitle=[[NSAttributedString alloc] initWithString:@"Reload" attributes:@{
-        NSForegroundColorAttributeName:NSColor.whiteColor,
+        NSForegroundColorAttributeName:ThemeColor(ThemeOnAccent),
         NSFontAttributeName:[NSFont systemFontOfSize:13 weight:NSFontWeightMedium]}];
     self.reloadButton.accessibilityLabel=@"Reload this page";
     [self addSubview:self.reloadButton];

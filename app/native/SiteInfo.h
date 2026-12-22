@@ -1,11 +1,23 @@
+#import "Theme.h"
 // Native site information for the currently displayed WebKit document.
 @interface SiteCard : NSView
 @end
 @implementation SiteCard
 - (BOOL)isFlipped { return YES; }
 - (void)drawRect:(NSRect)dirty {
-    [[NSColor colorWithSRGBRed:0.97 green:0.99 blue:0.99 alpha:1] setFill];
+    [ThemeColor(ThemePopup) setFill];
     NSRectFill(self.bounds);
+}
+// Outline buttons hold a resolved layer color; refresh it with the appearance.
+static void SiteOutlines(NSView *root) {
+    for (NSView *v in root.subviews) {
+        if ([v.identifier isEqual:@"outline"]) v.layer.borderColor=ThemeCGColor(ThemeAccent,v);
+        SiteOutlines(v);
+    }
+}
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    SiteOutlines(self);
 }
 @end
 
@@ -23,26 +35,25 @@
 @implementation SiteInfo
 - (void)loadView {
     self.view=[[SiteCard alloc] initWithFrame:NSMakeRect(0,0,320,444)];
-    self.view.appearance=[NSAppearance appearanceNamed:NSAppearanceNameAqua];
 }
 - (NSTextField *)label:(NSString *)text at:(NSRect)rect size:(CGFloat)size {
     NSTextField *label=[NSTextField labelWithString:text ?: @""];
     label.frame=rect;
     label.font=[NSFont systemFontOfSize:size weight:NSFontWeightMedium];
     label.lineBreakMode=NSLineBreakByTruncatingTail;
-    label.textColor=[NSColor colorWithWhite:0.12 alpha:1];
+    label.textColor=ThemeColor(ThemePopupText);
     [self.view addSubview:label];
     return label;
 }
 - (NSButton *)button:(NSString *)title frame:(NSRect)rect action:(SEL)action {
     NSButton *b=[NSButton buttonWithTitle:title target:self action:action];
-    b.bordered=NO; b.contentTintColor=[NSColor colorWithWhite:0.12 alpha:1]; b.frame=rect; b.font=[NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+    b.bordered=NO; b.contentTintColor=ThemeColor(ThemePopupText); b.frame=rect; b.font=[NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
     [self.view addSubview:b];
     return b;
 }
 - (void)row:(NSString *)title icon:(NSString *)name y:(CGFloat)y action:(SEL)action {
     NSImageView *icon=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:name accessibilityDescription:nil]];
-    icon.contentTintColor=[NSColor colorWithWhite:0.28 alpha:1];
+    icon.contentTintColor=ThemeColor(ThemeIcon);
     icon.frame=NSMakeRect(21,y+10,18,18);
     [self.view addSubview:icon];
     if (action) {
@@ -78,7 +89,7 @@
     [self.view addSubview:scroll];
     NSView *doc=scroll.documentView;
     NSImageView *icon=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:@"globe" accessibilityDescription:nil]];
-    icon.contentTintColor=[NSColor colorWithWhite:0.35 alpha:1]; icon.frame=NSMakeRect(0,4,18,18); [doc addSubview:icon];
+    icon.contentTintColor=ThemeColor(ThemeIcon); icon.frame=NSMakeRect(0,4,18,18); [doc addSubview:icon];
     NSTextField *host=[NSTextField labelWithString:self.web.URL.host ?: self.heading ?: @"Website"];
     host.font=[NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
     host.lineBreakMode=NSLineBreakByTruncatingMiddle; host.toolTip=host.stringValue;
@@ -90,7 +101,7 @@
     NSView *document=scroll.documentView;
     NSTextField *label=[NSTextField wrappingLabelWithString:text ?: @""];
     label.selectable=YES; label.font=[NSFont systemFontOfSize:14];
-    label.textColor=[NSColor colorWithWhite:0.16 alpha:1];
+    label.textColor=ThemeColor(ThemePopupText);
     CGFloat width=MAX(180,NSWidth(scroll.contentView.bounds)-8);
     label.preferredMaxLayoutWidth=width;
     CGFloat fit=[label cell] ? [label.cell cellSizeForBounds:NSMakeRect(0,0,width,CGFLOAT_MAX)].height : 30;
@@ -108,14 +119,14 @@
     NSTextField *label=[NSTextField wrappingLabelWithString:@""];
     NSMutableAttributedString *text=[[NSMutableAttributedString alloc] initWithString:title attributes:@{
         NSFontAttributeName:[NSFont systemFontOfSize:14 weight:NSFontWeightMedium],
-        NSForegroundColorAttributeName:[NSColor colorWithWhite:0.13 alpha:1]}];
+        NSForegroundColorAttributeName:ThemeColor(ThemePopupText)}];
     [text appendAttributedString:[[NSAttributedString alloc] initWithString:[@"\n" stringByAppendingString:value ?: @"Unavailable"] attributes:@{
-        NSFontAttributeName:[NSFont systemFontOfSize:13],NSForegroundColorAttributeName:[NSColor colorWithWhite:0.34 alpha:1]}]];
+        NSFontAttributeName:[NSFont systemFontOfSize:13],NSForegroundColorAttributeName:ThemeColor(ThemePopupSecondary)}]];
     label.attributedStringValue=text; label.selectable=YES; label.preferredMaxLayoutWidth=width;
     CGFloat height=MAX(38,[label.cell cellSizeForBounds:NSMakeRect(0,0,width,CGFLOAT_MAX)].height+8);
     label.frame=NSMakeRect(28,y,width,height); [doc addSubview:label];
     NSImageView *icon=[NSImageView imageViewWithImage:[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil]];
-    icon.contentTintColor=[NSColor colorWithWhite:0.35 alpha:1]; icon.frame=NSMakeRect(0,y,18,18); [doc addSubview:icon];
+    icon.contentTintColor=ThemeColor(ThemeIcon); icon.frame=NSMakeRect(0,y,18,18); [doc addSubview:icon];
     [doc setFrameSize:NSMakeSize(NSWidth(doc.bounds),MAX(332,y+height+12))];
 }
 - (void)bodyButton:(NSString *)title in:(NSScrollView *)scroll action:(SEL)action {
@@ -123,8 +134,8 @@
     for (NSView *v in doc.subviews) y=MAX(y,NSMaxY(v.frame)+12);
     NSButton *b=[NSButton buttonWithTitle:title target:self action:action];
     b.bordered=NO; b.wantsLayer=YES; b.layer.cornerRadius=16; b.layer.borderWidth=1;
-    b.layer.borderColor=[NSColor colorWithSRGBRed:0.20 green:0.65 blue:0.69 alpha:1].CGColor;
-    b.contentTintColor=[NSColor colorWithSRGBRed:0 green:0.36 blue:0.40 alpha:1];
+    b.identifier=@"outline"; b.layer.borderColor=ThemeCGColor(ThemeAccent,scroll);
+    b.contentTintColor=ThemeColor(ThemeAccent);
     CGFloat width=MIN(240,MAX(120,NSWidth(doc.bounds)-24));
     b.frame=NSMakeRect((NSWidth(doc.bounds)-width)/2,y,width,32); [doc addSubview:b];
     [doc setFrameSize:NSMakeSize(NSWidth(doc.bounds),MAX(332,y+44))];
@@ -285,9 +296,9 @@
     NSButton *reset=[self button:@"Reset playback" frame:NSMakeRect(52,218,152,36) action:@selector(reset:)];
     reset.wantsLayer=YES;
     reset.layer.cornerRadius=18; reset.layer.borderWidth=1;
-    reset.layer.borderColor=[NSColor colorWithSRGBRed:0.33 green:0.8 blue:0.9 alpha:1].CGColor;
+    reset.identifier=@"outline"; reset.layer.borderColor=ThemeCGColor(ThemeAccent,self.view);
     reset.toolTip=@"Restore default media playback for this page";
-    reset.contentTintColor=[NSColor colorWithSRGBRed:0 green:0.4 blue:0.44 alpha:1];
+    reset.contentTintColor=ThemeColor(ThemeAccent);
     [self row:@"Cookies and site data" icon:@"internaldrive" y:280 action:@selector(data:)];
     [self row:@"Site settings" icon:@"gearshape" y:321 action:@selector(settings:)];
     [self row:@"About this page" icon:@"info.circle" y:377 action:@selector(about:)];
