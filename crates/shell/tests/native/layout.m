@@ -73,6 +73,35 @@ static void checkToolbar(void) {
     }
     [shell apply:@[@"S",@"1",@"1",@"1|41||41|626c7565|10|0",
         @"2|42||41|726564|11|1",@"3|43||41|726564|11|1"]];
+    NSButton *anchor=(NSButton *)[shell viewWithTag:35];
+    [anchor performClick:nil];
+    ToolbarDropdown *dropdown=shell.dropdown;
+    assert(dropdown.rows.count==3);
+    assert(NSContainsRect(shell.bounds,dropdown.frame));
+    DropdownRow *create=dropdown.rows.firstObject;
+    NSDictionary *style=@{NSFontAttributeName:[NSFont systemFontOfSize:13]};
+    assert([create.title sizeWithAttributes:style].width+ceil([create.shortcut sizeWithAttributes:style].width)+77<=NSWidth(create.bounds));
+    [dropdown.rows.lastObject performClick:nil];
+    assert(dropdown.rows.count==3);
+    [dropdown.rows.lastObject performClick:nil];
+    assert([lastCommand isEqual:@"select\t1\t3"] && !shell.dropdown);
+    [anchor performClick:nil];
+    [shell.dropdown.rows.firstObject performClick:nil];
+    assert([lastCommand isEqual:@"groupnew\t1\t1\t\t626c7565"] && !shell.dropdown);
+    NSButton *more=(NSButton *)[shell viewWithTag:30];
+    [more performClick:nil];
+    assert(NSContainsRect(shell.bounds,shell.dropdown.frame));
+    NSMutableArray *many=[NSMutableArray array];
+    for (int i=0;i<30;i++) [many addObject:@{@"title":@"Test bookmark"}];
+    shell.bookmarkNodes=many;
+    [shell layoutSubtreeIfNeeded];
+    NSView *overflow=[shell viewWithTag:34];
+    assert(overflow);
+    NSPoint point=NSMakePoint(NSMidX(overflow.frame),NSMidY(overflow.frame));
+    NSView *hit=[shell hitTest:[shell convertPoint:point toView:shell.superview]];
+    assert(hit && [hit isDescendantOf:shell.dropdown]);
+    [shell.dropdown.rows.firstObject performClick:nil];
+    assert([lastCommand isEqual:@"new\t1"] && !shell.dropdown);
     NSMenu *groups=shell.tabGroupsMenu;
     assert(groups.numberOfItems==4);
     NSMenu *collapsed=groups.itemArray.lastObject.submenu;
@@ -81,6 +110,10 @@ static void checkToolbar(void) {
     assert([lastCommand isEqual:@"select\t1\t3"]);
     [groups performActionForItemAtIndex:0];
     assert([lastCommand isEqual:@"groupnew\t1\t1\t\t626c7565"]);
+    [anchor performClick:nil];
+    assert(shell.dropdown);
+    [shell apply:@[@"S",@"1",@"1",@"1|41|||||0"]];
+    assert(!shell.dropdown);
     ShellSetCommandSink(NULL);
 }
 
