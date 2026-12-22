@@ -61,6 +61,23 @@ static void save(NSBitmapImageRep *rep, NSString *name, BOOL dark) {
     assert([[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:[previewDir stringByAppendingPathComponent:file] atomically:YES]);
 }
 static CGColorRef layerColor(NSView *view) { return view.layer.backgroundColor; }
+// Draws one image instance in an appearance and returns its center color,
+// unpremultiplied. Drawing the same instance twice catches cached renders.
+static NSColor *imageCenter(NSImage *image, NSAppearance *look) {
+    NSBitmapImageRep *rep=[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:24 pixelsHigh:24
+        bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    [look performAsCurrentDrawingAppearance:^{
+        [NSGraphicsContext saveGraphicsState];
+        NSGraphicsContext.currentContext=[NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+        [image drawInRect:NSMakeRect(0,0,24,24)];
+        [NSGraphicsContext restoreGraphicsState];
+    }];
+    NSUInteger px[4]={0};
+    [rep getPixel:px atX:12 y:12];
+    CGFloat a=px[3]/255.0;
+    if (a<=0) return [NSColor colorWithSRGBRed:0 green:0 blue:0 alpha:0];
+    return [NSColor colorWithSRGBRed:px[0]/255.0/a green:px[1]/255.0/a blue:px[2]/255.0/a alpha:a];
+}
 static BOOL cgNear(CGColorRef c, ThemeColorName name, BOOL dark) {
     NSColor *got=[NSColor colorWithCGColor:c];
     return near(got,ThemeResolved(name,[NSAppearance appearanceNamed:dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua]));
@@ -179,6 +196,11 @@ static void checkWindow(BOOL dark, BOOL viaWindow) {
     assert(tabs.popover.shown);
     NSView *body=tabs.popover.contentViewController.view;
     assert(ThemeIsDark(body.effectiveAppearance)==dark);
+    // The open popover follows a live switch of its window.
+    window.appearance=other; spin(0.05);
+    assert(ThemeIsDark(body.effectiveAppearance)==!dark);
+    window.appearance=look; spin(0.05);
+    assert(ThemeIsDark(body.effectiveAppearance)==dark);
     rep=render(body);
     expectColor(sample(rep,body,4,NSHeight(body.bounds)-4),ThemePopup,dark,"tab search");
     save(rep,@"tabsearch",dark);
@@ -244,6 +266,28 @@ int main(void) {
             }];
             assert(fabs(fill-text)>0.3);
         }
+    }
+    {
+        // Cached images: the full-screen minimize dot and a group swatch in the
+        // tab-groups dropdown must redraw in each appearance.
+        NSWindow *window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,800,500) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+        window.releasedWhenClosed=NO;
+        ShellView *shell=[[ShellView alloc] initWithFrame:window.contentView.bounds];
+        window.contentView=shell;
+        [shell apply:@[@"S",@"1",@"1",[NSString stringWithFormat:@"1|%@|%@|%@|%@|g1|0",encode(@"Reading"),encode(@"https://example.test/"),encode(@"Study"),encode(@"blue")]]];
+        NSImage *dot=shell.fullscreenButtons[1].image;
+        // A fresh bitmap per draw bypasses NSImage caching, so guard the cache mode too.
+        assert(dot.cacheMode==NSImageCacheNever);
+        NSColor *dotLight=imageCenter(dot,aqua), *dotDark=imageCenter(dot,darkAqua), *dotAgain=imageCenter(dot,aqua);
+        assert(luma(dotLight)<0.3 && luma(dotDark)>0.7 && near(dotLight,dotAgain));
+        assert(dotLight.alphaComponent<0.6);
+        NSImage *swatch=nil;
+        for (NSMenuItem *item in shell.tabGroupsMenu.itemArray) if (item.submenu) swatch=item.image;
+        assert(swatch && swatch.cacheMode==NSImageCacheNever);
+        NSColor *blueLight=imageCenter(swatch,aqua), *blueDark=imageCenter(swatch,darkAqua);
+        assert(near(blueLight,ThemeHex(0x1A73E8FF)) && near(blueDark,ThemeHex(0x8AB4F8FF)));
+        assert(near(imageCenter(swatch,aqua),blueLight));
+        [window close];
     }
     for (NSNumber *dark in @[@NO,@YES]) {
         checkWindow(dark.boolValue,NO);

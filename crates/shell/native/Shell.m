@@ -921,7 +921,7 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
         }
         // AppKit retracts the native title bar in full screen.
         NSMutableArray *controls=[NSMutableArray array];
-        NSArray *colors=@[shade(255,95,87),shade(37,37,37),shade(40,200,64)];
+        NSArray *colors=@[shade(255,95,87),ThemeColor(ThemeIconDisabled),shade(40,200,64)];
         for (NSUInteger i=0;i<3;i++) {
             NSButton *button=[NSButton buttonWithTitle:@"" target:self action:@selector(fullscreenAction:)];
             button.bordered=NO; button.hidden=YES; button.enabled=i!=1;
@@ -931,6 +931,7 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
             button.image=[NSImage imageWithSize:NSMakeSize(12,12) flipped:NO drawingHandler:^BOOL(NSRect r) {
                 [color setFill]; [[NSBezierPath bezierPathWithOvalInRect:r] fill]; return YES;
             }];
+            button.image.cacheMode=NSImageCacheNever;
             button.imagePosition=NSImageOnly;
             [self addSubview:button]; [controls addObject:button];
         }
@@ -1293,6 +1294,8 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
             item.image=[NSImage imageWithSize:NSMakeSize(12,12) flipped:NO drawingHandler:^BOOL(NSRect r) {
                 [color setFill]; [[NSBezierPath bezierPathWithOvalInRect:r] fill]; return YES;
             }];
+            // Redraw per appearance instead of keeping the first render.
+            item.image.cacheMode=NSImageCacheNever;
             list=[[NSMenu alloc] initWithTitle:name];
             item.submenu=list;
             groups[gid]=list;

@@ -92,6 +92,7 @@ static NSImage *dropdownIcon(NSString *name) {
 -(void)viewDidChangeEffectiveAppearance {
     [super viewDidChangeEffectiveAppearance];
     if (self.layer.borderWidth>0) self.layer.borderColor=ThemeCGColor(ThemePopupEdge,self);
+    for (DropdownRow *row in self.rows) row.needsDisplay=YES;
 }
 -(void)viewDidMoveToSuperview {
     [super viewDidMoveToSuperview];

@@ -159,8 +159,7 @@ static NSTextField *searchLabel(NSString *value, CGFloat size, NSColor *color, B
     self.empty.frame=NSMakeRect(10,110,width-36,24);
     [self.document addSubview:self.empty];
     self.popover=[NSPopover new];
-    // Match the browser window; a nil appearance would follow only the app.
-    self.popover.appearance=anchor.effectiveAppearance;
+    // No fixed appearance: the popover follows its anchor's window, live.
     self.popover.behavior=NSPopoverBehaviorTransient;
     self.popover.delegate=self;
     self.popover.contentViewController=vc;
