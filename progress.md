@@ -1,6 +1,6 @@
 # ChromeRewrite progress
 
-Updated 2026-12-21 · macOS prototype · Latest reviewed browser build [404dc09](https://github.com/Me3e3ep/ChromeRewrite/commit/404dc09d97ed003c0d023a9319923eec2be49990)
+Updated 2026-12-22 · macOS prototype · [Tested build 476530f](https://github.com/Me3e3ep/ChromeRewrite/commit/476530fc7b752b1f491363bcc28b9b3df7825837) · [Apple silicon download](https://github.com/Me3e3ep/ChromeRewrite/releases/tag/macos-preview-476530f)
 
 Our goal is to use less memory than Chrome during study sessions while keeping familiar tab controls and protecting work in progress.
 
@@ -8,8 +8,8 @@ Our goal is to use less memory than Chrome during study sessions while keeping f
 
 | Owner | Status | Next handoff |
 | --- | --- | --- |
-| Dropdown UI | `codex/dropdown-ui` reviewed locally at `ea97bab`. Workspace tests, formatting, Clippy and smoke passed. | Pending merge. When integrating Find in Page, keep both Find cleanup and group dropdown dismissal in Shell.m. Combined local preview passed smoke. |
-| Interaction QA | `codex/dropdown-qa` at `bd70942` adds a standalone click fixture. 139 simulated clicks on `ea97bab`, including 440 and 1100 point windows and 31 groups. | A partial chip can appear at the scrolling tab strip edge. Physical keyboard and accessibility follow-ups are assigned below. |
+| Dropdown UI | Merged through `4197241`. Custom tab group and three-dot menus. Group chips at either edge reappear when fully scrolled into view. | Native drag and layout checks passed at 440, 640 and 1100 points. Check physical input and outside-click dismissal. |
+| Interaction QA | Merged `cb29adf`. The Cargo suite now includes the macOS click fixture. All 139 synthetic clicks passed, including reaching group 31 in a 440 × 340 window. | All 80 workspace tests, formatting, Clippy, native layout, hover, grouping, drag, Find and browser smoke checks passed. |
 | Claude follow-ups | See [Claude UI assignments](CLAUDE_UI.md) for independent keyboard and visual QA tasks. | Use separate worktrees and report findings. |
 | UI worker · CG12 | Site information panels merged in `6a28728` after independent review. Native fixtures and browser smoke passed. | Test the four detail panels on live sites. Notifications remain read-only. |
 | UI worker · CG07 | Navigation controls merged in `0275ae5`. All 76 Rust tests, formatting, Clippy, native layout, WebKit navigation and browser smoke passed. | Live hover and remote network timing remain unverified. |
@@ -17,7 +17,7 @@ Our goal is to use less memory than Chrome during study sessions while keeping f
 | UI worker · Tab Search | Merged in `2faea57`. All 77 workspace tests, native search, hover, layout, group and drag checks, formatting, Clippy and browser smoke passed. | Physical keyboard behavior still needs a manual check. |
 | UI worker · CG08 | New-tab shortcuts merged in `e5ed752`. All 78 workspace tests, native shortcut, search, hover, layout, group and drag checks, formatting, Clippy and browser smoke passed. | Two-window refresh and stale actions were tested with synthetic preferences. |
 | UI worker · Address bar | Merged in `404dc09` after independent approval of `0125501`. All 79 workspace tests, formatting, Clippy and browser smoke passed. | Native focus loss, refocus, switching tabs, Command-L and Escape passed. Physical keyboard testing remains open. |
-| UI worker · Find in page | [Find in page](https://github.com/Me3e3ep/ChromeRewrite/tree/codex/find-in-page) approved at `3e8ab6f`, pending merge. Native WebKit and PDFKit checks passed after compact layout and cleanup fixes. | PDF navigation covers the first 2,000 matches. Full tab-switch and physical keyboard testing remain open. |
+| UI worker · Find in page | Merged `3e8ab6f`. WebKit and PDFKit checks passed. Regression test in `476530f` verifies ⌘F, Globe+F and Find cleanup on tab changes. | PDF navigation covers the first 2,000 matches. Physical keyboard testing remains open. |
 | Browser shortcuts and suggestions worker | Independently reviewed and merged in `ff5b500`. All 53 Rust tests, formatting, Clippy, native layout and offline smoke checks passed. | Verify physical Globe-F delivery on macOS. The synthetic Fn-F test passed. |
 | Claude study research | [CG01–CG05 report](https://github.com/Me3e3ep/ChromeRewrite/blob/e966a24/research/study-gaps.md) pushed on `claude/study-gaps` | Separate documentation review pending. |
 | Claude desktop research | [CG06–CG16 report](https://github.com/Me3e3ep/ChromeRewrite/blob/8f973d5/research/desktop-gaps.md) pushed on `claude/desktop-gaps` | Separate documentation review pending. |
