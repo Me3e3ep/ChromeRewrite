@@ -154,3 +154,82 @@ fn simulated_save_and_release_races() {
     ));
     assert!(!coordinated_release(&mut live.clone(), saved, |l| l.key = page(2)));
 }
+
+mod pressure {
+    use super::*;
+    use memory::{Pressure, URGENT_INTERVAL};
+
+    fn tab(id: u64) -> PageKey {
+        PageKey {
+            tab: TabId(id),
+            load: LoadId(id * 10),
+        }
+    }
+
+    #[test]
+    fn thresholds_shorten_only_under_pressure() {
+        assert_eq!(Pressure::Normal.threshold(), memory::IDLE_THRESHOLD);
+        assert_eq!(Pressure::Warn.threshold(), time(60));
+        assert_eq!(Pressure::Critical.threshold(), time(10));
+        assert_eq!(Pressure::parse("critical"), Some(Pressure::Critical));
+        assert_eq!(Pressure::parse("warn"), Some(Pressure::Warn));
+        assert_eq!(Pressure::parse("normal"), Some(Pressure::Normal));
+        assert_eq!(Pressure::parse("high"), None);
+    }
+
+    #[test]
+    fn one_release_per_event_then_one_per_interval() {
+        let mut policy = MemoryPolicy::new();
+        let idle = Activity::default();
+        // Tab 3 was hidden first, so it is released first.
+        for (id, since) in [(1, 20), (2, 15), (3, 10)] {
+            policy.observe(time(since), &tab(id), false, &idle);
+        }
+        assert_eq!(policy.urgent_candidate(time(40), &[]), None);
+        policy.set_pressure(Pressure::Critical, time(40));
+        assert_eq!(policy.urgent_candidate(time(40), &[]), Some(tab(3)));
+        assert_eq!(policy.urgent_candidate(time(41), &[]), None);
+        assert_eq!(policy.urgent_candidate(time(44), &[]), None);
+        // The next idle tick after the interval releases one more.
+        assert_eq!(
+            policy.urgent_candidate(time(40) + URGENT_INTERVAL, &[]),
+            Some(tab(2))
+        );
+        // A new event allows one immediately.
+        policy.set_pressure(Pressure::Critical, time(46));
+        assert_eq!(policy.urgent_candidate(time(46), &[]), Some(tab(1)));
+        // Each page is offered once per episode, even if it stayed loaded.
+        assert_eq!(policy.urgent_candidate(time(60), &[]), None);
+        policy.set_pressure(Pressure::Normal, time(61));
+        assert_eq!(policy.urgent_candidate(time(61), &[]), None);
+        policy.set_pressure(Pressure::Warn, time(62));
+        // Warn waits 60 s: tab 3 has been away 52 s.
+        assert_eq!(policy.urgent_candidate(time(62), &[]), None);
+        assert_eq!(policy.urgent_candidate(time(71), &[]), Some(tab(3)));
+    }
+
+    #[test]
+    fn busy_visible_recent_and_excluded_pages_never_qualify() {
+        let mut policy = MemoryPolicy::new();
+        let idle = Activity::default();
+        let busy = Activity {
+            playing: true,
+            ..Activity::default()
+        };
+        policy.observe(time(0), &tab(1), false, &busy);
+        policy.observe(time(0), &tab(2), true, &idle);
+        policy.observe(time(25), &tab(3), false, &idle);
+        policy.observe(time(0), &tab(4), false, &idle);
+        policy.set_pressure(Pressure::Critical, time(30));
+        assert_eq!(policy.urgent_candidate(time(30), &[tab(4)]), None);
+        assert_eq!(
+            policy.candidates_after(time(30), Pressure::Critical.threshold()),
+            vec![tab(4)]
+        );
+        // Forgetting a page also clears it from this episode's tried set.
+        assert_eq!(policy.urgent_candidate(time(30), &[]), Some(tab(4)));
+        policy.forget(&tab(4));
+        assert!(policy.candidates(time(1000)).len() == 1);
+        assert_eq!(policy.urgent_candidate(time(36), &[]), Some(tab(3)));
+    }
+}

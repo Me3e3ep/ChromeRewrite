@@ -91,6 +91,12 @@ struct Session {
     reading: BTreeMap<String, ReadingPosition>,
     #[serde(default)]
     composers: BTreeMap<String, String>,
+    /// Save order of `reading` entries, for least-recently-saved eviction.
+    /// Files written before the cap have no entries here and evict first.
+    #[serde(default)]
+    reading_seq: BTreeMap<String, u64>,
+    #[serde(default)]
+    reading_clock: u64,
 }
 
 /// PDFKit page coordinates, zero-based page number and the original file identity.
@@ -118,6 +124,10 @@ impl ReadingPosition {
             && self.size > 0
     }
 }
+
+/// Saved PDF positions kept in `live.enc`. Older entries are evicted
+/// least recently saved first, so the file and every rewrite stay bounded.
+pub const MAX_READING_ENTRIES: usize = 500;
 
 /// Session history kept per checkpoint. Chrome keeps 50 entries per tab.
 pub const MAX_HISTORY_ENTRIES: usize = 100;
@@ -416,14 +426,69 @@ impl<K: KeyProvider> RecoveryStore<K> {
     }
 
     pub fn save_reading(&mut self, url: &str, position: ReadingPosition) -> Result<(), Error> {
-        if !url.starts_with("file:///") || !position.valid() {
+        self.save_readings(&[(url.into(), position)], |_| true)
+    }
+
+    /// Save several PDF positions with one decrypt and at most one atomic
+    /// write. Nothing is written when every position is already stored and
+    /// no entry was compacted. `keep` is asked about each stored entry that
+    /// is not in this batch; returning false drops it, for example when its
+    /// file no longer exists. One invalid entry rejects the whole batch.
+    pub fn save_readings(
+        &mut self,
+        entries: &[(String, ReadingPosition)],
+        mut keep: impl FnMut(&str) -> bool,
+    ) -> Result<(), Error> {
+        if entries
+            .iter()
+            .any(|(url, position)| !url.starts_with("file:///") || !position.valid())
+        {
             return Err(Error::Invalid);
         }
         let mut session = self.read()?;
-        if session.reading.get(url) == Some(&position) {
+        let before = session.reading.len();
+        session
+            .reading
+            .retain(|url, _| entries.iter().any(|(saved, _)| saved == url) || keep(url));
+        let mut changed = session.reading.len() != before;
+        for (url, position) in entries {
+            if session.reading.get(url) != Some(position) {
+                session.reading_clock += 1;
+                session.reading.insert(url.clone(), *position);
+                session
+                    .reading_seq
+                    .insert(url.clone(), session.reading_clock);
+                changed = true;
+            }
+        }
+        if session.reading.len() > MAX_READING_ENTRIES {
+            let mut order: Vec<(u64, String)> = session
+                .reading
+                .keys()
+                .map(|url| {
+                    (
+                        session.reading_seq.get(url).copied().unwrap_or(0),
+                        url.clone(),
+                    )
+                })
+                .collect();
+            order.sort();
+            for (_, url) in order
+                .iter()
+                .take(session.reading.len() - MAX_READING_ENTRIES)
+            {
+                session.reading.remove(url);
+            }
+            changed = true;
+        }
+        let seq = session.reading_seq.len();
+        let reading = &session.reading;
+        session
+            .reading_seq
+            .retain(|url, _| reading.contains_key(url));
+        if !changed && session.reading_seq.len() == seq {
             return Ok(());
         }
-        session.reading.insert(url.into(), position);
         self.write(&session)
     }
 
