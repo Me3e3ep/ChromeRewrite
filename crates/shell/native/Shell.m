@@ -260,9 +260,8 @@ static NSString *hoverTitle(NSString *title, NSString *site, NSString *localName
             } else if (NSPointInRect([self convertPoint:p fromView:nil],self.closeRect)) {
                 emit(@[@"close",self.shell.wid,self.tid]);
             } else {
-                self.shell.stripFocus=YES; self.shell.focusedGroup=nil;
-                [self.window makeFirstResponder:self.shell];
-                emit(@[@"select",self.shell.wid,self.tid]);
+                // Like Chrome, a clicked tab gives keyboard focus to its page.
+                [self.shell selectTabID:self.tid];
             }
             return;
         }
@@ -788,6 +787,7 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
 @property(nonatomic,weak) ToolbarDropdown *activeDropdown;
 @property(nonatomic,strong) TabSearchController *tabSearchController;
 @property(nonatomic,strong) NSMutableDictionary *addressDrafts;
+@property(nonatomic,strong) NSMutableSet<NSString *> *addressFocusTabs;
 @property(nonatomic,strong) NSView *findBar;
 @property(nonatomic,strong) NSTextField *findField, *findStatus;
 @property(nonatomic) NSUInteger findGeneration;
@@ -1162,6 +1162,7 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
     if (!self.addressDrafts) self.addressDrafts=[NSMutableDictionary dictionary];
     if (old.length && ![old isEqual:p[2]] && self.address.currentEditor)
         self.addressDrafts[old]=@{@"text":self.address.stringValue,@"url":previousURL};
+    if (old.length && ![old isEqual:p[2]]) [self noteAddressFocusForTab:old];
     self.wid=p[1]; self.selected=p[2];
     NSMutableArray *tabs=[NSMutableArray array];
     for (NSUInteger i=3;i<p.count;i++) {
@@ -1183,6 +1184,7 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
             [self.addressDrafts removeObjectForKey:t[0]];
     }
     for (NSString *key in self.addressDrafts.allKeys) if (![live containsObject:key]) [self.addressDrafts removeObjectForKey:key];
+    [self.addressFocusTabs intersectSet:live];
     if (self.tabSearchController.popover.shown) [self.tabSearchController refresh];
     NSString *url=@"";
     for (NSArray *t in tabs) if ([t[0] isEqual:self.selected]) url=t[2];
@@ -1324,8 +1326,7 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
     [self.tabSearchController show:self.tabSearch];
 }
 -(void)chooseTab:(NSMenuItem *)item {
-    self.stripFocus=YES; self.focusedGroup=nil; [self.window makeFirstResponder:self];
-    emit(@[@"select",self.wid,item.representedObject]);
+    [self selectTabID:item.representedObject];
 }
 -(void)setNavigationBack:(BOOL)back forward:(BOOL)forward loading:(BOOL)loading reload:(BOOL)reload {
     NSButton *backButton=(NSButton *)[self viewWithTag:21];
@@ -1608,7 +1609,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
 }
 -(BOOL)control:(NSControl *)control textView:(NSTextView *)view doCommandBySelector:(SEL)selector {
     if (control==self.findField) {
-        if (selector==@selector(cancelOperation:)) { [self closeFind]; [self.window makeFirstResponder:self.content]; return YES; }
+        if (selector==@selector(cancelOperation:)) { [self closeFind]; [self.window makeFirstResponder:self.content.subviews.firstObject ?: self]; return YES; }
         if (selector==@selector(insertNewline:)) { [self runFind:(NSApp.currentEvent.modifierFlags & NSEventModifierFlagShift) ? -1 : 1]; return YES; }
     }
     if (control==self.address && selector==@selector(cancelOperation:)) {
@@ -1641,7 +1642,13 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
         [self.sessionSearches insertObject:query atIndex:0];
         if (self.sessionSearches.count>20) [self.sessionSearches removeLastObject];
     }
-    if (self.selected.length) emit(@[@"nav",self.wid,self.selected,encode(self.address.stringValue)]);
+    if (!self.selected.length) return;
+    emit(@[@"nav",self.wid,self.selected,encode(self.address.stringValue)]);
+    // The page takes keyboard focus after Return, so Space and the arrow keys scroll it.
+    [self.addressFocusTabs removeObject:self.selected];
+    self.stripFocus=NO;
+    NSView *page=self.content.subviews.firstObject;
+    if (page) [self.window makeFirstResponder:page];
 }
 -(void)styleAddress {
     if (self.address.currentEditor) return;
@@ -1753,7 +1760,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     [self.window makeFirstResponder:self.findField]; [self.findField selectText:nil];
 }
 -(void)findButton:(NSButton *)button {
-    if (button.tag==2) { [self closeFind]; [self.window makeFirstResponder:self.content]; }
+    if (button.tag==2) { [self closeFind]; [self.window makeFirstResponder:self.content.subviews.firstObject ?: self]; }
     else [self runFind:button.tag==0 ? -1 : 1];
 }
 -(void)findNext:(id)sender { [self runFind:1]; }
@@ -1764,6 +1771,11 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
         if (!f || (f==NSEventModifierFlagShift && e.keyCode==48)) {
             if ([self.dropdown handleKey:e]) return YES;
         } else [self.dropdown removeFromSuperview];
+    }
+    // Esc stops a page load unless a text field needs it to cancel editing.
+    if (!f && e.keyCode==53 && self.navigationLoading && self.stopNavigation &&
+        ![self.window.firstResponder isKindOfClass:NSText.class]) {
+        self.stopNavigation(); return YES;
     }
     if (!f && (e.keyCode==36 || e.keyCode==76 || e.keyCode==49) &&
         [self.window.firstResponder isKindOfClass:DropdownAnchor.class]) {
@@ -1779,9 +1791,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
         for (NSArray *tab in self.tabs) { if ([tab[0] isEqual:self.selected]) break; index++; }
         if (count>1 && index<count) {
             NSInteger next=(index+(f & NSEventModifierFlagShift ? count-1 : 1))%count;
-            [self hideSuggestions];
-            [self.window makeFirstResponder:nil];
-            emit(@[@"select",self.wid,self.tabs[next][0]]);
+            [self selectTabID:self.tabs[next][0]];
         }
         return YES;
     }
@@ -1902,6 +1912,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
 }
 -(BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { return YES; }
 @end
+#import "ShellKeyboard.h"
 #import "DownloadList.m"
 #import "Library.m"
 #ifndef SHELL_EMBEDDED

@@ -145,6 +145,8 @@ pub enum PageControl {
     Back,
     Forward,
     Reload,
+    /// ⇧⌘R: reload without validating cached responses.
+    ReloadIgnoringCache,
 }
 
 pub fn parse_page_control(line: &str) -> Option<(WindowId, TabId, PageControl)> {
@@ -156,6 +158,7 @@ pub fn parse_page_control(line: &str) -> Option<(WindowId, TabId, PageControl)> 
         "back" => PageControl::Back,
         "forward" => PageControl::Forward,
         "reload" => PageControl::Reload,
+        "reload-hard" => PageControl::ReloadIgnoringCache,
         _ => return None,
     };
     Some((

@@ -21,6 +21,12 @@ use std::{
 use url::Url;
 use zeroize::Zeroizing;
 
+/// Encrypted files that share the Keychain session key.
+const RECOVERY_FILES: [&str; 3] = ["windows.enc", "live.enc", LAST_SESSION];
+/// Windows saved on quit and offered at the next launch. Separate from the
+/// manual "Save Tab Session" snapshot in `windows.enc`, which it never replaces.
+const LAST_SESSION: &str = "last-session.enc";
+
 struct SessionKey(Zeroizing<[u8; 32]>);
 impl KeyProvider for SessionKey {
     fn key(&self) -> Result<Zeroizing<[u8; 32]>, recovery::Error> {
@@ -55,6 +61,26 @@ fn folder(b: &Bookmark) -> Value {
             json!({"title":b.title,"children":b.children.iter().map(folder).collect::<Vec<_>>()})
         }
     }
+}
+
+/// Keeps only restorable tabs and the windows that still have some.
+fn quit_snapshot(windows: Vec<WindowSnapshot>) -> Vec<WindowSnapshot> {
+    windows
+        .into_iter()
+        .filter_map(|mut w| {
+            w.tabs
+                .retain(|t| t.url == "about:blank" || safe_url(&t.url).is_some());
+            for tab in &mut w.tabs {
+                tab.state = PageState::Unloaded;
+            }
+            let live: HashSet<_> = w.tabs.iter().filter_map(|t| t.group).collect();
+            w.groups.retain(|g| live.contains(&g.id));
+            if !w.tabs.iter().any(|t| Some(t.id) == w.selected) {
+                w.selected = w.tabs.first().map(|t| t.id);
+            }
+            (!w.tabs.is_empty()).then_some(w)
+        })
+        .collect()
 }
 
 fn safe_url(raw: &str) -> Option<Url> {
@@ -254,16 +280,16 @@ impl Services {
         }
         let mut key = Zeroizing::new([0; 32]);
         if !self.smoke {
-            let other = path.with_file_name(if name == "windows.enc" {
-                "live.enc"
-            } else {
-                "windows.enc"
-            });
-            let provision = create
-                && !exists
-                && !other
+            // Create a key only for a profile with no encrypted files. A missing
+            // key next to existing files must fail rather than replace it.
+            let mut others = false;
+            for other in RECOVERY_FILES.iter().filter(|other| **other != name) {
+                others |= path
+                    .with_file_name(other)
                     .try_exists()
                     .map_err(|_| "Unable to check recovery state.")?;
+            }
+            let provision = create && !exists && !others;
             identity::keychain::session_key(provision, &mut key)
                 .map_err(|_| "Session key unavailable. Check Keychain access.")?;
         }
@@ -289,6 +315,59 @@ impl Services {
             .store("windows.enc", false)?
             .restore_windows()
             .map_err(|_| "Unable to read the saved session.")?;
+        if windows
+            .iter()
+            .flat_map(|w| &w.tabs)
+            .any(|t| t.url != "about:blank" && safe_url(&t.url).is_none())
+        {
+            return Err("Session contains an unsupported address.");
+        }
+        Ok(windows)
+    }
+    /// Best-effort save on quit. Tabs still loading or showing an unsupported
+    /// address are left out instead of failing the whole save.
+    pub fn save_last(&self, windows: Vec<WindowSnapshot>) -> Result<(), &'static str> {
+        let windows = quit_snapshot(windows);
+        if windows.is_empty() {
+            return self.forget_last();
+        }
+        self.store(LAST_SESSION, true)?
+            .save_windows(&windows)
+            .map_err(|_| "Unable to save the session.")
+    }
+    /// Window and tab counts of the session saved on quit, if any.
+    pub fn last_summary(&self) -> Option<(usize, usize)> {
+        let path = self.dir.as_ref()?.join(LAST_SESSION);
+        if !path.try_exists().unwrap_or(false) {
+            return None;
+        }
+        let windows = self.read_last().ok()?;
+        let tabs = windows.iter().map(|w| w.tabs.len()).sum();
+        (!windows.is_empty()).then_some((windows.len(), tabs))
+    }
+    /// Reads and deletes the session saved on quit, so it is offered once.
+    pub fn restore_last(&self) -> Result<Vec<WindowSnapshot>, &'static str> {
+        let windows = self.read_last()?;
+        self.forget_last()?;
+        Ok(windows)
+    }
+    pub fn forget_last(&self) -> Result<(), &'static str> {
+        let path = self
+            .dir
+            .as_ref()
+            .ok_or("Private profile unavailable.")?
+            .join(LAST_SESSION);
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err("Unable to remove the last session."),
+        }
+    }
+    fn read_last(&self) -> Result<Vec<WindowSnapshot>, &'static str> {
+        let windows = self
+            .store(LAST_SESSION, false)?
+            .restore_windows()
+            .map_err(|_| "Unable to read the last session.")?;
         if windows
             .iter()
             .flat_map(|w| &w.tabs)
@@ -768,5 +847,51 @@ mod tests {
         assert_eq!(s.restore().unwrap()[0].selected, windows[0].selected);
         s.observe_activity(&windows, |_| Activity::default());
         assert!(s.diagnostics(&windows).contains("Loaded tabs: 1"));
+    }
+
+    #[test]
+    fn quit_session_is_separate_lenient_and_offered_once() {
+        use contracts::Command;
+        let s = Services::new(true);
+        let mut tabs = tabs::Tabs::default();
+        tabs.command(Command::NewWindow);
+        let w = tabs.windows()[0].id;
+        let first = tabs.windows()[0].tabs[0].id;
+        tabs.command(Command::Navigate(first, "https://example.org/a".into()));
+        tabs.command(Command::NewTab(w));
+        let loading = tabs.windows()[0].selected.unwrap();
+        tabs.command(Command::Navigate(loading, "not a url".into()));
+        tabs.command(Command::SetGroup(
+            w,
+            vec![loading],
+            "Gone".into(),
+            "blue".into(),
+        ));
+        tabs.command(Command::NewWindow);
+        let empty = tabs.windows()[1].id;
+        let blank = tabs.windows()[1].tabs[0].id;
+        tabs.command(Command::Navigate(blank, "javascript:alert(1)".into()));
+        // The manual snapshot stays untouched by the quit save.
+        s.save(vec![tabs.windows()[0].clone()]).unwrap_err();
+        assert!(s.last_summary().is_none());
+        s.save_last(tabs.windows()).unwrap();
+        assert_eq!(s.last_summary(), Some((1, 1)));
+        assert!(s.restore().is_err());
+        let bytes = std::fs::read(s.dir.as_ref().unwrap().join(LAST_SESSION)).unwrap();
+        assert!(!bytes.windows(11).any(|b| b == b"example.org"));
+        let restored = s.restore_last().unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].id, w);
+        assert_ne!(restored[0].id, empty);
+        assert_eq!(restored[0].selected, Some(first));
+        assert!(restored[0].groups.is_empty());
+        assert_eq!(restored[0].tabs[0].url, "https://example.org/a");
+        assert_eq!(restored[0].tabs[0].state, PageState::Unloaded);
+        assert!(s.last_summary().is_none() && s.restore_last().is_err());
+        // Nothing restorable removes an older quit session.
+        s.save_last(tabs.windows()).unwrap();
+        s.save_last(vec![]).unwrap();
+        assert!(s.last_summary().is_none());
+        s.forget_last().unwrap();
     }
 }

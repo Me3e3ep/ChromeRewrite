@@ -117,9 +117,14 @@ int main(void) {
         [s.content addSubview:content];
         exercise(s,35,content,other);
         exercise(s,30,content,other);
+        // A click on a webpage tab focuses its page, where ⇧⌘→ moves the tab.
+        // A blank tab would focus the address field instead.
+        [s apply:@[@"S",@"1",@"1",@"1|41|687474703a2f2f61||||0",@"2|42|687474703a2f2f62||||0",@"3|43|687474703a2f2f63||||0"]];
+        [s layoutSubtreeIfNeeded];
         click(s.strip.subviews.firstObject);
+        assert(!s.stripFocus && s.window.firstResponder==content);
         key(s,124,@"\uF703",NSEventModifierFlagCommand|NSEventModifierFlagShift|NSEventModifierFlagFunction,NO,@"move\t1\t1\t1");
-        [s apply:@[@"S",@"1",@"2",@"1|41|||||0",@"2|42|||||0",@"3|43|||||0"]];
+        [s apply:@[@"S",@"1",@"2",@"1|41|687474703a2f2f61||||0",@"2|42|687474703a2f2f62||||0",@"3|43|687474703a2f2f63||||0"]];
         [s layoutSubtreeIfNeeded];
         click(s.strip.subviews[1]);
         key(s,123,@"\uF702",NSEventModifierFlagCommand|NSEventModifierFlagShift|NSEventModifierFlagFunction,NO,@"move\t1\t2\t0");

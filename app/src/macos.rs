@@ -65,6 +65,7 @@ unsafe extern "C" {
     fn page_control(load: u64, action: i32);
     fn present_window(snapshot: *const c_char, load: u64);
     fn dismiss_window(id: u64);
+    fn offer_restore(windows: u32, tabs: u32);
 }
 
 fn activity(key: &PageKey) -> Activity {
@@ -414,6 +415,35 @@ impl Browser {
                 self.services.save(self.tabs.windows())?;
                 notice("Saved tab addresses and groups. Unsent text is not included.");
             }
+            // At launch, offer the windows saved at the last quit.
+            "launch" => match self.services.last_summary() {
+                Some((windows, tabs)) => unsafe {
+                    offer_restore(
+                        windows.min(u32::MAX as usize) as u32,
+                        tabs.min(u32::MAX as usize) as u32,
+                    )
+                },
+                None => self.dispatch(Command::NewWindow),
+            },
+            // Quitting never waits for Keychain errors or unfinished pages.
+            "session-quit-save" => {
+                self.save_positions(self.tabs.windows(), false);
+                if let Err(message) = self.services.save_last(self.tabs.windows()) {
+                    eprintln!("{message}");
+                }
+            }
+            "session-restore-last" => {
+                // Only each window's selected tab loads; the rest wait for a click.
+                let result = self.services.restore_last().map(|windows| {
+                    let effects = self.tabs.append_session(windows);
+                    self.process(effects);
+                });
+                if self.tabs.windows().is_empty() {
+                    self.dispatch(Command::NewWindow);
+                }
+                result?;
+            }
+            "session-forget-last" => self.services.forget_last()?,
             "session-restore" => {
                 let windows = self.services.restore()?;
                 let effects = self.tabs.append_session(windows);
@@ -535,6 +565,7 @@ extern "C" fn command(input: *const c_char) {
                     PageControl::Back => -1,
                     PageControl::Forward => 1,
                     PageControl::Reload => 0,
+                    PageControl::ReloadIgnoringCache => 2,
                 };
                 unsafe { page_control(tab.load.0, code) };
             }

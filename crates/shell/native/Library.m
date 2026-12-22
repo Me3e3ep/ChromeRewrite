@@ -194,13 +194,20 @@ NSPopover *LibraryShowEditor(ShellView *shell) {
 
 #pragma mark - Shared list views
 
+// Delete and ⌘Delete remove rows. ⇧⌘Delete belongs to Clear Browsing Data.
+static BOOL LibraryPlainDelete(NSEvent *event) {
+    NSEventModifierFlags f=event.modifierFlags & (NSEventModifierFlagCommand|NSEventModifierFlagShift|
+        NSEventModifierFlagOption|NSEventModifierFlagControl);
+    return !f || f==NSEventModifierFlagCommand;
+}
+
 @interface LibraryOutline : NSOutlineView
 @property(nonatomic,copy) void (^onDelete)(void);
 @end
 @implementation LibraryOutline
 -(void)keyDown:(NSEvent *)event {
     unichar c=event.charactersIgnoringModifiers.length ? [event.charactersIgnoringModifiers characterAtIndex:0] : 0;
-    if ((c==NSDeleteCharacter || c==NSDeleteFunctionKey || c==NSBackspaceCharacter) && self.onDelete) self.onDelete();
+    if ((c==NSDeleteCharacter || c==NSDeleteFunctionKey || c==NSBackspaceCharacter) && LibraryPlainDelete(event) && self.onDelete) self.onDelete();
     else [super keyDown:event];
 }
 @end
@@ -211,7 +218,7 @@ NSPopover *LibraryShowEditor(ShellView *shell) {
 @implementation LibraryTable
 -(void)keyDown:(NSEvent *)event {
     unichar c=event.charactersIgnoringModifiers.length ? [event.charactersIgnoringModifiers characterAtIndex:0] : 0;
-    if ((c==NSDeleteCharacter || c==NSDeleteFunctionKey || c==NSBackspaceCharacter) && self.onDelete) self.onDelete();
+    if ((c==NSDeleteCharacter || c==NSDeleteFunctionKey || c==NSBackspaceCharacter) && LibraryPlainDelete(event) && self.onDelete) self.onDelete();
     else [super keyDown:event];
 }
 @end
