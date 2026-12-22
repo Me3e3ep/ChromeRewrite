@@ -948,7 +948,8 @@ static CGFloat chipWidth(NSString *name) {
         profile.image=[NSImage imageWithSystemSymbolName:@"person.crop.circle" accessibilityDescription:@"Local profile"];
         profile.imagePosition=NSImageOnly; profile.contentTintColor=NSColor.whiteColor;
         profile.toolTip=@"Local profile"; [self addSubview:profile];
-        NSButton *groups=[NSButton buttonWithTitle:@"" target:self action:@selector(showGroups:)];
+        DropdownAnchor *groups=[DropdownAnchor new];
+        groups.title=@""; groups.target=self; groups.action=@selector(showGroups:);
         groups.tag=35; groups.bordered=NO; groups.contentTintColor=NSColor.whiteColor;
         groups.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
         groups.image=[NSImage imageWithSystemSymbolName:@"square.grid.2x2" accessibilityDescription:@"Tab groups"];
@@ -959,7 +960,8 @@ static CGFloat chipWidth(NSString *name) {
         book.image=bookmarkFolderIcon(); book.imagePosition=NSImageLeft; book.alignment=NSTextAlignmentLeft;
         book.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
         book.bordered=NO; book.contentTintColor=NSColor.whiteColor; book.frame=NSMakeRect(16,0,130,20); book.tag=10; [self addSubview:book];
-        NSButton *menu=[NSButton buttonWithTitle:@"⋮" target:self action:@selector(browserMenu:)];
+        DropdownAnchor *menu=[DropdownAnchor new];
+        menu.title=@"⋮"; menu.target=self; menu.action=@selector(browserMenu:);
         menu.tag=30; menu.bordered=NO; menu.contentTintColor=NSColor.whiteColor;
         menu.font=[NSFont systemFontOfSize:22]; menu.toolTip=@"Browser menu"; menu.accessibilityLabel=menu.toolTip; [self addSubview:menu];
         self.content=[NSView new];
@@ -1253,7 +1255,7 @@ static CGFloat chipWidth(NSString *name) {
     }
     return menu;
 }
--(void)showGroups:(NSButton *)sender {
+-(void)showGroups:(DropdownAnchor *)sender {
     [self displayDropdown:self.tabGroupsMenu anchor:sender];
 }
 // Detached views may survive until the event autorelease pool drains.
@@ -1261,7 +1263,7 @@ static CGFloat chipWidth(NSString *name) {
     ToolbarDropdown *menu=self.activeDropdown;
     return menu.superview==self ? menu : nil;
 }
--(void)displayDropdown:(NSMenu *)menu anchor:(NSButton *)sender {
+-(void)displayDropdown:(NSMenu *)menu anchor:(DropdownAnchor *)sender {
     BOOL toggle=self.dropdown.anchor==sender;
     [self.dropdown removeFromSuperview];
     if (toggle) return;
@@ -1460,7 +1462,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     if (LibraryAvailable()) LibraryShowEditor(self);
     else emit(@[@"bookmark",self.wid]);
 }
--(void)browserMenu:(NSButton *)sender {
+-(void)browserMenu:(DropdownAnchor *)sender {
     NSMenu *menu=[NSMenu new];
     NSArray *titles=@[@"New Tab",@"New Window",@"Reopen Closed Tab",@"",@"Downloads",@"Search Tabs"];
     NSArray *icons=@[@"plus.square",@"macwindow",@"arrow.uturn.backward",@"",@"arrow.down.to.line",@"magnifyingglass"];

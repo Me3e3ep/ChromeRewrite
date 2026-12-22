@@ -10,6 +10,27 @@ static NSImage *dropdownIcon(NSString *name) {
         return YES;
     }];
 }
+@interface DropdownAnchor : NSButton
+@property(nonatomic) BOOL hovered, menuOpen;
+@end
+@implementation DropdownAnchor
+-(instancetype)initWithFrame:(NSRect)frame {
+    if ((self=[super initWithFrame:frame])) {
+        [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseEnteredAndExited|NSTrackingActiveInKeyWindow|NSTrackingInVisibleRect owner:self userInfo:nil]];
+    }
+    return self;
+}
+-(void)mouseEntered:(NSEvent *)event { self.hovered=YES; self.needsDisplay=YES; }
+-(void)mouseExited:(NSEvent *)event { self.hovered=NO; self.needsDisplay=YES; }
+-(void)drawRect:(NSRect)dirty {
+    if (self.hovered || self.menuOpen || self.highlighted) {
+        [shade(79,79,79) setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(NSMidX(self.bounds)-14,NSMidY(self.bounds)-14,28,28)] fill];
+    }
+    [super drawRect:dirty];
+}
+@end
+
 @class ToolbarDropdown;
 @interface DropdownRow : NSButton
 @property(nonatomic,strong) NSMenuItem *item;
@@ -26,7 +47,7 @@ static NSImage *dropdownIcon(NSString *name) {
 @interface ToolbarDropdown : NSScrollView
 @property(nonatomic,strong) NSMenu *root;
 @property(nonatomic,strong) NSMenu *page;
-@property(nonatomic,weak) NSButton *anchor;
+@property(nonatomic,weak) DropdownAnchor *anchor;
 @property(nonatomic,strong) NSArray<DropdownRow *> *rows;
 @property(nonatomic,weak) DropdownRow *highlight;
 -(BOOL)handleKey:(NSEvent *)event;
@@ -66,6 +87,11 @@ static NSImage *dropdownIcon(NSString *name) {
 @end
 
 @implementation ToolbarDropdown
+-(void)viewDidMoveToSuperview {
+    [super viewDidMoveToSuperview];
+    self.anchor.menuOpen=self.superview!=nil;
+    self.anchor.needsDisplay=YES;
+}
 -(void)setHighlight:(DropdownRow *)row {
     [_highlight setNeedsDisplay:YES];
     _highlight=row;
