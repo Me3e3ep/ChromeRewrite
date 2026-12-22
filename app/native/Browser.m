@@ -5,6 +5,7 @@
 
 #include <sys/stat.h>
 #import "SiteInfo.h"
+#import "TabMove.h"
 #import "ErrorPage.h"
 #import "Library.h"
 
@@ -325,6 +326,7 @@ void page_open(uint64_t tab, uint64_t load, const char *raw) {
     WKWebViewConfiguration *config = [WKWebViewConfiguration new];
     if (smoke) config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
     [config.userContentController addUserScript:passiveScript];
+    installTabMove(config.userContentController);
     [config.userContentController addUserScript:youtubeScript];
     if (activeRules) [config.userContentController addContentRuleList:activeRules];
     WKWebView *web = [[WKWebView alloc] initWithFrame:NSMakeRect(0,0,800,600) configuration:config];

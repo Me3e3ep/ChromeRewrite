@@ -73,3 +73,13 @@ The application routes commands to B. Route window effects to A and visits to E.
 G observes visibility and activity. Before passing an idle candidate to B, verify both the tab and load IDs. C must recheck the matching page and revision before releasing. Keep the original checkpoint key for restore even though reopening allocates a new load ID.
 
 The shared interfaces are a first version. Engine-specific checkpoint encoding, Keychain interaction, filtering backends and macOS process accounting belong in their respective modules. Never include URLs, credentials or draft contents in measurements.
+
+## Check tab movement in WebKit
+
+From a logged-in Mac desktop, run the isolated keyboard fixture from the project root. It checks ⇧⌘← and ⇧⌘→ in the page and an embedded frame, text selection in editors, and rejection of script-generated keyboard events.
+
+```sh
+mkdir -p target
+xcrun clang -fobjc-arc -fblocks -DSHELL_EMBEDDED -Icrates/shell/native -framework AppKit -framework WebKit crates/shell/native/Shell.m app/native/TabMoveTest.m -o target/tabmove
+target/tabmove
+```
