@@ -468,3 +468,138 @@ fn clearing_navigation_preserves_other_recovery_data() {
         Some("synthetic draft")
     );
 }
+
+fn reading(n: u64) -> ReadingPosition {
+    ReadingPosition {
+        page: n % 60,
+        x: 1.5,
+        y: 700.25,
+        zoom: 1.25,
+        device: 1,
+        inode: n + 1,
+        size: 4096,
+        modified: 1_700_000_000,
+        nanos: 5,
+    }
+}
+fn reading_url(n: u64) -> String {
+    format!("file:///synthetic/reading-{n:04}.pdf")
+}
+
+#[test]
+fn batched_reading_writes_once_and_skips_unchanged() {
+    let tmp = Temp::new();
+    let mut store = RecoveryStore::new(tmp.file(), Keys(Some(7)));
+    store.update_composer(draft("kept draft")).unwrap();
+    let batch: Vec<_> = (0..3).map(|n| (reading_url(n), reading(n))).collect();
+    store.save_readings(&batch, |_| true).unwrap();
+    let written = fs::read(tmp.file()).unwrap();
+    // A fresh nonce on every write means identical bytes prove no rewrite.
+    store.save_readings(&batch, |_| true).unwrap();
+    store.save_reading(&reading_url(1), reading(1)).unwrap();
+    store.save_readings(&[], |_| true).unwrap();
+    assert_eq!(fs::read(tmp.file()).unwrap(), written);
+    // One invalid entry rejects the batch without writing any of it.
+    let mut bad = batch.clone();
+    bad[0].1 = reading(40);
+    bad.push(("https://example.test/a.pdf".into(), reading(9)));
+    assert_eq!(store.save_readings(&bad, |_| true), Err(Error::Invalid));
+    assert_eq!(fs::read(tmp.file()).unwrap(), written);
+    // A simulated crash: no shutdown path runs, a temporary file is left
+    // behind, and a new process reads what the last write committed.
+    fs::write(tmp.0.join(".recovery-crash.tmp"), b"partial").unwrap();
+    drop(store);
+    let store = RecoveryStore::new(tmp.file(), Keys(Some(7)));
+    for (url, position) in &batch {
+        assert_eq!(store.reading(url).unwrap(), Some(*position));
+    }
+    assert_eq!(
+        store.review_composer(&identity()).unwrap().as_deref(),
+        Some("kept draft")
+    );
+}
+
+#[test]
+fn reading_entries_are_capped_least_recently_saved_first() {
+    let tmp = Temp::new();
+    let mut store = RecoveryStore::new(tmp.file(), Keys(Some(7)));
+    let total = MAX_READING_ENTRIES as u64 + 5;
+    let batch: Vec<_> = (0..total).map(|n| (reading_url(n), reading(n))).collect();
+    // Save in two batches so entries 0..100 are the least recently saved.
+    store.save_readings(&batch[..100], |_| true).unwrap();
+    // Re-saving entry 0 with a new position makes it the most recent of the first batch.
+    store
+        .save_reading(&reading_url(0), reading(total + 1))
+        .unwrap();
+    store.save_readings(&batch[100..], |_| true).unwrap();
+    for n in 1..6 {
+        assert_eq!(store.reading(&reading_url(n)).unwrap(), None, "{n}");
+    }
+    for n in [0, 6, 99, 100, total - 1] {
+        assert!(store.reading(&reading_url(n)).unwrap().is_some(), "{n}");
+    }
+}
+
+#[test]
+fn compaction_drops_missing_files_but_keeps_the_batch() {
+    let tmp = Temp::new();
+    let mut store = RecoveryStore::new(tmp.file(), Keys(Some(7)));
+    let batch: Vec<_> = (0..4).map(|n| (reading_url(n), reading(n))).collect();
+    store.save_readings(&batch, |_| true).unwrap();
+    let mut asked = vec![];
+    store
+        .save_readings(&batch[3..], |url| {
+            asked.push(url.to_owned());
+            url != reading_url(1) && url != reading_url(3)
+        })
+        .unwrap();
+    let mut urls = store.reading_urls().unwrap();
+    urls.sort();
+    assert_eq!(urls, vec![reading_url(0), reading_url(2), reading_url(3)]);
+    // Entries in the batch are never offered for removal.
+    assert_eq!(asked, vec![reading_url(0), reading_url(1), reading_url(2)]);
+    assert_eq!(store.reading(&reading_url(1)).unwrap(), None);
+    for n in [0, 2, 3] {
+        assert_eq!(store.reading(&reading_url(n)).unwrap(), Some(reading(n)));
+    }
+}
+
+#[test]
+fn files_written_before_the_cap_still_load_and_evict_first() {
+    use aes_gcm::{
+        aead::{Aead, KeyInit, Payload},
+        Aes256Gcm, Nonce,
+    };
+    let tmp = Temp::new();
+    // The format before reading_seq existed: one map of positions.
+    let legacy: std::collections::BTreeMap<_, _> = (0..MAX_READING_ENTRIES as u64)
+        .map(|n| (reading_url(n), reading(n)))
+        .collect();
+    let plain = serde_json::to_vec(&serde_json::json!({
+        "windows": [], "pages": {}, "reading": legacy,
+    }))
+    .unwrap();
+    let nonce = [3u8; 12];
+    let cipher = Aes256Gcm::new_from_slice(&[7; 32]).unwrap();
+    let sealed = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: &plain,
+                aad: b"CRF1",
+            },
+        )
+        .unwrap();
+    fs::write(tmp.file(), [b"CRF1".as_slice(), &nonce, &sealed].concat()).unwrap();
+    let mut store = RecoveryStore::new(tmp.file(), Keys(Some(7)));
+    assert_eq!(store.reading(&reading_url(7)).unwrap(), Some(reading(7)));
+    let fresh = 10_000;
+    store
+        .save_reading(&reading_url(fresh), reading(fresh))
+        .unwrap();
+    assert!(store.reading(&reading_url(fresh)).unwrap().is_some());
+    let kept = (0..MAX_READING_ENTRIES as u64)
+        .filter(|n| store.reading(&reading_url(*n)).unwrap().is_some())
+        .count();
+    assert_eq!(kept, MAX_READING_ENTRIES - 1);
+}

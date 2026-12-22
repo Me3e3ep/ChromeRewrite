@@ -63,6 +63,7 @@ unsafe extern "C" {
     fn pdf_capture(load: u64, pos: *mut ReadingPosition) -> *const c_char;
     fn pdf_park(load: u64, pos: *const ReadingPosition);
     fn pdf_pending(load: u64) -> *const c_char;
+    fn schedule_flush();
     fn pdf_restore(load: u64, pos: *const ReadingPosition);
     fn page_close(load: u64);
     fn page_control(load: u64, action: i32);
@@ -80,6 +81,17 @@ fn activity(key: &PageKey) -> Activity {
         transferring: flags & 16 != 0,
         ..Default::default()
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Release {
+    Released,
+    // A web page's asynchronous check was started.
+    Probing,
+    // This page cannot be released now.
+    Refused,
+    // live.enc could not be written.
+    Blocked,
 }
 
 struct Native;
@@ -110,6 +122,8 @@ struct Browser {
     // Keep a tiny per-tab checkpoint even when multiple tabs read the same URL.
     web: std::collections::HashMap<TabId, (PageKey, NavigationState)>,
     positions: std::collections::HashMap<TabId, (LoadId, String, ReadingPosition)>,
+    // Show a failed live.enc write once until a later write succeeds.
+    flush_warned: bool,
 }
 
 impl Browser {
@@ -129,10 +143,12 @@ impl Browser {
                 let mut pos = ReadingPosition::default();
                 let raw = unsafe { pdf_capture(t.load.0, &mut pos) };
                 if let Some(url) = unsafe { native_text(raw) } {
-                    if !self.services.save_pdf(&url, pos) {
-                        notice("Could not save PDF reading position. Check Keychain and profile access.");
+                    // Keep the position in memory and write it shortly after,
+                    // in one batch. Parking needs only the in-memory position.
+                    if !self.services.queue_pdf(&url, pos) {
                         continue;
                     }
+                    unsafe { schedule_flush() };
                     self.positions.insert(t.id, (t.load, url, pos));
                     if park {
                         unsafe { pdf_park(t.load.0, &pos) };
@@ -141,72 +157,121 @@ impl Browser {
             }
         }
     }
+    /// Write queued PDF positions to live.enc. Required before any release.
+    fn flush(&mut self) -> bool {
+        match self.services.flush_pdf() {
+            Ok(()) => {
+                self.flush_warned = false;
+                true
+            }
+            Err(message) => {
+                if !std::mem::replace(&mut self.flush_warned, true) {
+                    notice(message);
+                }
+                false
+            }
+        }
+    }
     fn sweep(&mut self, simulate: bool) {
+        self.sweep_with(simulate, std::time::Duration::ZERO);
+    }
+    // Under memory pressure, one more page than the normal deadline allows
+    // may be released per event or per 5 s. Every check below still applies.
+    fn sweep_with(&mut self, simulate: bool, advance: std::time::Duration) {
         let windows = self.tabs.windows();
         self.services.observe_activity(&windows, activity);
-        for key in self.services.candidates(simulate) {
-            let Some((load, url, pos)) = self.positions.get(&key.tab) else {
-                if windows
-                    .iter()
-                    .flat_map(|w| &w.tabs)
-                    .any(|t| t.id == key.tab && t.load == key.load && web_candidate(&t.url))
-                {
-                    unsafe { web_probe(key.load.0, simulate, web_ready) };
-                }
-                continue;
-            };
-            if *load != key.load || !unsafe { pdf_eligible(load.0) } {
-                continue;
-            }
-            let Some(tab) = windows
-                .iter()
-                .filter(|w| w.selected != Some(key.tab))
-                .flat_map(|w| &w.tabs)
-                .find(|t| {
-                    t.id == key.tab
-                        && t.load == key.load
-                        && t.url == *url
-                        && t.state == contracts::PageState::Ready
-                })
-            else {
-                continue;
-            };
-            for event in self.engine.observe(
-                &key,
-                false,
-                activity(&key),
-                tab.revision,
-                Some(engine::PdfPosition {
-                    page: pos.page as usize,
-                    scale_milli: (pos.zoom * 1000.).round() as u32,
-                }),
-            ) {
-                self.tabs.event(event);
-            }
-            let requests = self.tabs.request_save(key.tab);
-            let [Effect::Page(PageRequest::Save(request, revision))] = requests.as_slice() else {
-                continue;
-            };
-            // Read the encrypted record back. A newer position for the same file,
-            // a failed write or a changed source must leave the view alive.
-            if request != &key
-                || self.services.pdf(url) != Some(*pos)
-                || !self.engine.confirm_saved(&key, *revision)
-            {
-                self.tabs.saved(SaveResult::Failed(key));
-                continue;
-            }
-            let effects = self.tabs.saved(SaveResult::Saved(key, *revision));
-            self.process(effects);
+        let keys = self.services.candidates(simulate);
+        for key in keys.clone() {
+            self.release(key, &windows, simulate);
         }
+        // A page the native side refuses, such as a parked form PDF, passes
+        // the urgent slot to the next candidate in the same tick.
+        while let Some(key) = self.services.urgent_candidate(advance, &keys) {
+            if self.release(key, &windows, simulate) != Release::Refused {
+                break;
+            }
+            self.services.urgent_refused(advance);
+        }
+    }
+    fn release(
+        &mut self,
+        key: PageKey,
+        windows: &[contracts::WindowSnapshot],
+        simulate: bool,
+    ) -> Release {
+        let Some((load, url, pos)) = self.positions.get(&key.tab) else {
+            if windows
+                .iter()
+                .flat_map(|w| &w.tabs)
+                .any(|t| t.id == key.tab && t.load == key.load && web_candidate(&t.url))
+            {
+                unsafe { web_probe(key.load.0, simulate, web_ready) };
+                return Release::Probing;
+            }
+            return Release::Refused;
+        };
+        if *load != key.load || !unsafe { pdf_eligible(load.0) } {
+            return Release::Refused;
+        }
+        let Some(tab) = windows
+            .iter()
+            .filter(|w| w.selected != Some(key.tab))
+            .flat_map(|w| &w.tabs)
+            .find(|t| {
+                t.id == key.tab
+                    && t.load == key.load
+                    && t.url == *url
+                    && t.state == contracts::PageState::Ready
+            })
+        else {
+            return Release::Refused;
+        };
+        let (url, pos) = (url.clone(), *pos);
+        for event in self.engine.observe(
+            &key,
+            false,
+            activity(&key),
+            tab.revision,
+            Some(engine::PdfPosition {
+                page: pos.page as usize,
+                scale_milli: (pos.zoom * 1000.).round() as u32,
+            }),
+        ) {
+            self.tabs.event(event);
+        }
+        let requests = self.tabs.request_save(key.tab);
+        let [Effect::Page(PageRequest::Save(request, revision))] = requests.as_slice() else {
+            return Release::Refused;
+        };
+        let revision = *revision;
+        if request != &key {
+            self.tabs.saved(SaveResult::Failed(key));
+            return Release::Refused;
+        }
+        // A failed write stops urgent releases for this tick.
+        if !self.flush() {
+            self.tabs.saved(SaveResult::Failed(key));
+            return Release::Blocked;
+        }
+        // Read the encrypted record back. A newer position for the same file
+        // or a changed source must leave the view alive.
+        if self.services.saved_pdf(&url) != Some(pos) || !self.engine.confirm_saved(&key, revision)
+        {
+            self.tabs.saved(SaveResult::Failed(key));
+            return Release::Refused;
+        }
+        let effects = self.tabs.saved(SaveResult::Saved(key, revision));
+        self.process(effects);
+        Release::Released
     }
     // A WebKit probe can finish after selection, navigation, or close. Recheck
     // the current load, full idle interval and activity before writing anything.
     fn release_web(&mut self, key: PageKey, state: NavigationState, simulate: bool) {
         let windows = self.tabs.windows();
         self.services.observe_activity(&windows, activity);
-        if !self.services.candidates(simulate).contains(&key)
+        if !self.services.releasable(&key, simulate)
             || !unsafe { web_certified(key.load.0) }
+            || !self.flush()
         {
             return;
         }
@@ -409,7 +474,47 @@ impl Browser {
                 self.services.bookmark(&t.url, &t.title)?;
                 self.menus();
             }
-            "idle" => self.sweep(false),
+            "idle" => {
+                // Retry a failed write with backoff. The notice is not repeated.
+                if self.services.retry_due() {
+                    self.flush();
+                }
+                self.services.prune_tick();
+                self.sweep(false);
+            }
+            "flush-positions" => {
+                self.flush();
+            }
+            "pressure" => {
+                let level = fields
+                    .next()
+                    .and_then(memory::Pressure::parse)
+                    .ok_or("Unknown memory pressure level.")?;
+                self.services.pressure(level);
+                if level != memory::Pressure::Normal {
+                    self.sweep(false);
+                }
+            }
+            // Advance the clock past the critical deadline, not the normal one.
+            "smoke-pressure" if smoke_mode() => {
+                self.services.pressure(memory::Pressure::Critical);
+                self.sweep_with(false, std::time::Duration::from_secs(11));
+                self.services.pressure(memory::Pressure::Normal);
+            }
+            "smoke-positions" if smoke_mode() => {
+                let saved = self
+                    .positions
+                    .values()
+                    .map(|(_, url, pos)| (url.clone(), *pos))
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .filter(|(url, pos)| self.services.saved_pdf(url) == Some(*pos))
+                    .count();
+                notice(&format!(
+                    "positions pending={} saved={saved}",
+                    self.services.pending_pdfs()
+                ));
+            }
             "simulate-idle" if smoke_mode() => self.sweep(true),
             "smoke-clear-history" if smoke_mode() => {
                 let reply = self.library(serde_json::json!({"op":"history-delete-range"}));
@@ -417,9 +522,14 @@ impl Browser {
                     return Err("Smoke history clear failed.");
                 }
             }
-            "save-positions" => self.save_positions(self.tabs.windows(), false),
+            // Sent synchronously on quit: capture and write before exit.
+            "save-positions" => {
+                self.save_positions(self.tabs.windows(), false);
+                self.flush();
+            }
             "session-save" => {
                 self.save_positions(self.tabs.windows(), false);
+                self.flush();
                 self.services.save(self.tabs.windows())?;
                 notice("Saved tab addresses and groups. Unsent text is not included.");
             }
@@ -489,6 +599,7 @@ thread_local! {
         engine: Engine::new(Native),
         web: Default::default(),
         positions: Default::default(),
+        flush_warned: false,
     });
 }
 

@@ -19,5 +19,12 @@ before B marks it unloaded. Preserve the checkpoint key for restoration.
 These tests simulate the coordinator and engine boundary. Real engine
 playback, draft capture and memory savings remain unverified.
 
+Under memory pressure, call `set_pressure` with each level the system
+reports and `urgent_candidate` on every timer tick. Pressure only shortens
+the wait (60 s at Warn, 10 s at Critical). It allows one release per event,
+then one every 5 seconds while pressure lasts, as Chrome does on macOS.
+Busy and visible pages never qualify, each page is offered once per episode,
+and Normal ends the episode. The same save and release checks apply.
+
 Run `cargo test -p memory` and
 `cargo clippy -p memory --all-targets -- -D warnings`.

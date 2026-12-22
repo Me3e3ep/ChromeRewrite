@@ -4,6 +4,8 @@ RecoveryStore persists a versioned AES-256-GCM authenticated session file. Each 
 
 Window snapshots preserve order, selection, groups and IDs. NavigationState carries back and forward entries, current URL, scroll, zoom, PDF page and optional opaque engine session history (`interaction`, hex-encoded, at most 1 MiB, fewer than 100 entries). Records written before that field existed still load. The engine must supply sanitized URLs without credentials or sensitive query data and validate file access on restore. Store windows on every structural change and navigation and supported edits as they change. Recovery is limited to the last successful write. The whole file is encrypted, including URLs and titles. This implementation rewrites the full file per change and is intended for the prototype.
 
+PDF reading positions are keyed by `file:///` URL. `save_readings` stores a batch with one decrypt and at most one write, and writes nothing when every position is already stored. At most 500 positions are kept (`MAX_READING_ENTRIES`), evicting the least recently saved. Files written before this cap still load, and their entries evict first. Its `keep` callback drops stored entries the caller reports as gone, such as files that no longer exist. Entries in the batch are never dropped. Callers that batch writes must flush before releasing anything that depends on the saved position and before quitting.
+
 ## Handoff
 
 * B owns live window state and calls save_windows after structural changes. On startup, restore_windows returns snapshots for B to validate and reopen. Preserve the original PageKey to retrieve saved data before assigning a fresh load ID. Reopen and crash restore require B to maintain its own closed-entry ordering.
