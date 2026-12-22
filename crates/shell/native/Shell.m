@@ -783,7 +783,9 @@ static CGFloat chipWidth(NSString *name) {
     return MIN(110,MAX(30,ceil([name sizeWithAttributes:@{NSFontAttributeName:[NSFont systemFontOfSize:12]}].width)+20));
 }
 #import "TabSearch.h"
+#import "Dropdown.h"
 @interface ShellView ()
+@property(nonatomic,weak) ToolbarDropdown *dropdown;
 @property(nonatomic,strong) TabSearchController *tabSearchController;
 @property(nonatomic,strong) NSMutableDictionary *addressDrafts;
 @property(nonatomic,strong) StripViewport *viewport;
@@ -818,6 +820,7 @@ static CGFloat chipWidth(NSString *name) {
 -(void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
     [NSNotificationCenter.defaultCenter removeObserver:self name:NSWindowDidResignKeyNotification object:nil];
+    [self.dropdown removeFromSuperview];
     [self dismissHover];
     if (self.window) [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(windowLostKey:) name:NSWindowDidResignKeyNotification object:self.window];
     if (self.keyMonitor) { [NSEvent removeMonitor:self.keyMonitor]; self.keyMonitor=nil; }
@@ -837,8 +840,17 @@ static CGFloat chipWidth(NSString *name) {
     __weak ShellView *positionedView=self;
     dispatch_async(dispatch_get_main_queue(), ^{ [positionedView positionWindowButtons]; });
     __weak ShellView *weakSelf=self;
-    self.keyMonitor=[NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
+    self.keyMonitor=[NSEvent addLocalMonitorForEventsMatchingMask:(NSEventMaskKeyDown|NSEventMaskLeftMouseDown|NSEventMaskRightMouseDown|NSEventMaskOtherMouseDown) handler:^NSEvent *(NSEvent *event) {
         ShellView *view=weakSelf;
+        if (event.type!=NSEventTypeKeyDown) {
+            ToolbarDropdown *menu=view.dropdown;
+            if (menu && (event.window!=view.window || !NSPointInRect([menu convertPoint:event.locationInWindow fromView:nil],menu.bounds))) {
+                NSButton *anchor=menu.anchor;
+                [menu removeFromSuperview];
+                if (event.window==view.window && NSPointInRect([anchor convertPoint:event.locationInWindow fromView:nil],anchor.bounds)) return nil;
+            }
+            return event;
+        }
         if (view && event.window==view.window && [view key:event]) return nil;
         return event;
     }];
@@ -1058,7 +1070,7 @@ static CGFloat chipWidth(NSString *name) {
     self.hoverPanel=panel;
     [self.window addChildWindow:panel ordered:NSWindowAbove]; [panel orderFront:nil];
 }
--(void)windowLostKey:(NSNotification *)note { [self dismissHover]; }
+-(void)windowLostKey:(NSNotification *)note { [self dismissHover]; [self.dropdown removeFromSuperview]; }
 -(void)rebuild {
     [self dismissHover];
     for (NSView *v in self.strip.subviews.copy) [v removeFromSuperview];
@@ -1213,8 +1225,9 @@ static CGFloat chipWidth(NSString *name) {
 }
 -(NSMenu *)tabGroupsMenu {
     NSMenu *menu=[[NSMenu alloc] initWithTitle:@"Tab groups"];
-    NSMenuItem *create=[menu addItemWithTitle:@"New group with current tab" action:@selector(groupCurrentTab:) keyEquivalent:@""];
-    create.target=self;
+    NSMenuItem *create=[menu addItemWithTitle:@"Create new tab group" action:@selector(groupCurrentTab:) keyEquivalent:@""];
+    create.target=self; create.toolTip=@"⌃⌘P";
+    create.image=[NSImage imageWithSystemSymbolName:@"plus.square.on.square" accessibilityDescription:nil];
     NSMutableDictionary<NSString *,NSMenu *> *groups=[NSMutableDictionary dictionary];
     for (NSArray *tab in self.tabs) {
         NSString *gid=tab[5];
@@ -1239,7 +1252,29 @@ static CGFloat chipWidth(NSString *name) {
     return menu;
 }
 -(void)showGroups:(NSButton *)sender {
-    [self.tabGroupsMenu popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:sender];
+    [self displayDropdown:self.tabGroupsMenu anchor:sender];
+}
+-(void)displayDropdown:(NSMenu *)menu anchor:(NSButton *)sender {
+    BOOL toggle=self.dropdown.anchor==sender;
+    [self.dropdown removeFromSuperview];
+    if (toggle) return;
+    [self hideSuggestions];
+    [self dismissHover];
+    ToolbarDropdown *panel=[ToolbarDropdown new];
+    panel.root=menu; panel.anchor=sender;
+    panel.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    panel.hasVerticalScroller=YES;
+    panel.scrollerStyle=NSScrollerStyleOverlay;
+    panel.autohidesScrollers=YES;
+    panel.backgroundColor=shade(25,29,30);
+    panel.wantsLayer=YES; panel.layer.cornerRadius=12; panel.layer.masksToBounds=YES;
+    [self addSubview:panel];
+    self.dropdown=panel;
+    [panel show:menu];
+}
+-(void)setFrameSize:(NSSize)size {
+    if (!NSEqualSizes(self.frame.size,size)) [self.dropdown removeFromSuperview];
+    [super setFrameSize:size];
 }
 -(void)releaseTabSearch:(TabSearchController *)controller {
     if (self.tabSearchController==controller) self.tabSearchController=nil;
@@ -1419,16 +1454,25 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
 }
 -(void)browserMenu:(NSButton *)sender {
     NSMenu *menu=[NSMenu new];
-    for (NSString *title in @[@"New Tab",@"New Window",@"Reopen Closed Tab"]) {
-        NSMenuItem *item=[[NSMenuItem alloc] initWithTitle:title action:@selector(menuCommand:) keyEquivalent:@""];
-        item.target=self; [menu addItem:item];
+    NSArray *titles=@[@"New Tab",@"New Window",@"Reopen Closed Tab",@"",@"Downloads",@"Search Tabs"];
+    NSArray *icons=@[@"plus.square",@"macwindow",@"arrow.uturn.backward",@"",@"arrow.down.to.line",@"magnifyingglass"];
+    NSArray *shortcuts=@[@"⌘T",@"⌘N",@"⇧⌘T",@"",@"",@"⇧⌘A"];
+    for (NSUInteger i=0;i<titles.count;i++) {
+        if (![titles[i] length]) { [menu addItem:NSMenuItem.separatorItem]; continue; }
+        NSMenuItem *item=[menu addItemWithTitle:titles[i] action:@selector(menuCommand:) keyEquivalent:@""];
+        item.image=[NSImage imageWithSystemSymbolName:icons[i] accessibilityDescription:nil];
+        item.target=self; item.tag=i; item.toolTip=shortcuts[i];
     }
-    [menu popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:sender];
+    [self displayDropdown:menu anchor:sender];
 }
 -(void)menuCommand:(NSMenuItem *)item {
-    if ([item.title isEqual:@"New Tab"]) [self newTab:item];
-    else if ([item.title isEqual:@"New Window"]) emit(@[@"window"]);
-    else emit(@[@"reopen"]);
+    switch (item.tag) {
+        case 0: [self newTab:item]; break;
+        case 1: emit(@[@"window"]); break;
+        case 2: emit(@[@"reopen"]); break;
+        case 4: [self openDownloadsFolder:[self viewWithTag:33]]; break;
+        case 5: [self searchTabs:nil]; break;
+    }
 }
 -(void)newTab:(id)sender { emit(@[@"new",self.wid]); }
 // Suggestions live only while editing. The first row always submits the typed value.
@@ -1615,6 +1659,15 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
 -(BOOL)key:(NSEvent *)e {
     NSEventModifierFlags f=e.modifierFlags & (NSEventModifierFlagCommand|NSEventModifierFlagShift|NSEventModifierFlagOption|NSEventModifierFlagControl);
     NSString *c=e.charactersIgnoringModifiers.lowercaseString;
+    if (self.dropdown) {
+        if (!f || (f==NSEventModifierFlagShift && e.keyCode==48)) {
+            if ([self.dropdown handleKey:e]) return YES;
+        } else [self.dropdown removeFromSuperview];
+    }
+    if (f==(NSEventModifierFlagControl|NSEventModifierFlagCommand) && [c isEqual:@"p"]) {
+        if (!e.isARepeat) [self groupCurrentTab:nil];
+        return YES;
+    }
     if ((f==NSEventModifierFlagControl || f==(NSEventModifierFlagControl|NSEventModifierFlagShift)) && e.keyCode==48) {
         NSInteger index=0, count=self.tabs.count;
         for (NSArray *tab in self.tabs) { if ([tab[0] isEqual:self.selected]) break; index++; }
