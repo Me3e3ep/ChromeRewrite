@@ -961,7 +961,7 @@ static CGFloat chipWidth(NSString *name) {
         book.bordered=NO; book.contentTintColor=NSColor.whiteColor; book.frame=NSMakeRect(16,0,130,20); book.tag=10; [self addSubview:book];
         NSButton *menu=[NSButton buttonWithTitle:@"⋮" target:self action:@selector(browserMenu:)];
         menu.tag=30; menu.bordered=NO; menu.contentTintColor=NSColor.whiteColor;
-        menu.font=[NSFont systemFontOfSize:22]; menu.toolTip=@"Browser menu"; [self addSubview:menu];
+        menu.font=[NSFont systemFontOfSize:22]; menu.toolTip=@"Browser menu"; menu.accessibilityLabel=menu.toolTip; [self addSubview:menu];
         self.content=[NSView new];
         // A page can receive a dirty rect extending into the toolbar on macOS 14+.
         if (@available(macOS 14.0, *)) self.content.clipsToBounds=YES;
@@ -1229,7 +1229,7 @@ static CGFloat chipWidth(NSString *name) {
     NSMenu *menu=[[NSMenu alloc] initWithTitle:@"Tab groups"];
     NSMenuItem *create=[menu addItemWithTitle:@"Create new tab group" action:@selector(groupCurrentTab:) keyEquivalent:@""];
     create.target=self; create.toolTip=@"⌃⌘P";
-    create.image=[NSImage imageWithSystemSymbolName:@"plus.square.on.square" accessibilityDescription:nil];
+    create.image=dropdownIcon(@"plus.square.on.square");
     NSMutableDictionary<NSString *,NSMenu *> *groups=[NSMutableDictionary dictionary];
     for (NSArray *tab in self.tabs) {
         NSString *gid=tab[5];
@@ -1468,7 +1468,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     for (NSUInteger i=0;i<titles.count;i++) {
         if (![titles[i] length]) { [menu addItem:NSMenuItem.separatorItem]; continue; }
         NSMenuItem *item=[menu addItemWithTitle:titles[i] action:@selector(menuCommand:) keyEquivalent:@""];
-        item.image=[NSImage imageWithSystemSymbolName:icons[i] accessibilityDescription:nil];
+        item.image=dropdownIcon(icons[i]);
         item.target=self; item.tag=i; item.toolTip=shortcuts[i];
     }
     [self displayDropdown:menu anchor:sender];

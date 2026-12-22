@@ -1,5 +1,15 @@
 // Custom presentation of the shell's menu models. Keep action targets and
 // represented tab IDs on the original items, including duplicate titles.
+// Template symbols drawn directly into a custom button receive no automatic tint.
+static NSImage *dropdownIcon(NSString *name) {
+    NSImage *symbol=[NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
+    return [NSImage imageWithSize:NSMakeSize(16,16) flipped:NO drawingHandler:^BOOL(NSRect rect) {
+        [symbol drawInRect:rect];
+        [shade(193,199,200) setFill];
+        NSRectFillUsingOperation(rect,NSCompositingOperationSourceIn);
+        return YES;
+    }];
+}
 @class ToolbarDropdown;
 @interface DropdownRow : NSButton
 @property(nonatomic,strong) NSMenuItem *item;
@@ -36,7 +46,8 @@
     NSColor *ink=shade(222,224,225);
     NSDictionary *style=@{NSFontAttributeName:[NSFont systemFontOfSize:13],NSForegroundColorAttributeName:ink};
     if (self.item.image) {
-        [self.item.image drawInRect:NSMakeRect(21.5,center-6.5,13,13)];
+        CGFloat size=self.item.submenu ? 13 : 16;
+        [self.item.image drawInRect:NSMakeRect(28-size/2,center-size/2,size,size)];
     } else if (self.item.state==NSControlStateValueOn) {
         [@"✓" drawAtPoint:NSMakePoint(22,center-8) withAttributes:style];
     }
