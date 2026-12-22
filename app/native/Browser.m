@@ -104,6 +104,7 @@ static NSMutableDictionary<NSString *, NSWindow *> *windows;
 static void checkSmoke(BrowserPage *page, NSString *title);
 static BOOL ignoredFailure(NSError *error);
 #import "Transfers.h"
+#import "Links.h"
 
 @implementation BrowserPage
 - (void)popoverDidClose:(NSNotification *)note {
@@ -267,6 +268,7 @@ static BOOL ignoredFailure(NSError *error) {
         action.request.HTTPBody || action.request.HTTPBodyStream || action.shouldPerformDownload ||
         self.finished) self.unsafeNavigation = YES;
     if (TransferDecideAction(self, action, decide)) return;
+    if (LinkDecideAction(self, action, decide)) return;
     NSString *scheme = action.request.URL.scheme.lowercaseString;
     BOOL ok = [@[@"http", @"https", @"about"] containsObject:scheme];
     if (ok && !action.targetFrame) {
@@ -342,6 +344,12 @@ static void sampleMedia(BrowserPage *page, dispatch_group_t checks);
 @end
 static WKContentWorld *mediaHintWorld(void) { return [WKContentWorld worldWithName:@"ChromeRewrite.MediaHint"]; }
 static void installMediaHint(WKUserContentController *controller) {
+    // A window.open child shares its opener's controller. Adding the handler
+    // twice would throw, so install once per controller.
+    static NSHashTable<WKUserContentController *> *installed;
+    if (!installed) installed = [NSHashTable weakObjectsHashTable];
+    if ([installed containsObject:controller]) return;
+    [installed addObject:controller];
     [controller addScriptMessageHandler:[MediaHintHandler new] contentWorld:mediaHintWorld() name:@"mediaHint"];
     NSString *source = @"for (const type of ['playing', 'pause', 'ended', 'emptied'])"
         " addEventListener(type, e => { if (e.isTrusted) window.webkit.messageHandlers.mediaHint.postMessage(0); }, true);";
@@ -374,27 +382,40 @@ void page_open(uint64_t tab, uint64_t load, const char *raw) {
         [page publish:file.lastPathComponent failed:NO visit:YES];
         return;
     }
-    if ([text isEqual:@"about:blank"] || !text.length) {
+    if (([text isEqual:@"about:blank"] || !text.length) && !linkPending) {
         page.view = ShellCreateNewTabView();
         [page publish:@"New Tab" failed:NO];
         return;
     }
-    WKWebViewConfiguration *config = [WKWebViewConfiguration new];
-    if (smoke) config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
-    [config.userContentController addUserScript:passiveScript];
-    installTabMove(config.userContentController);
+    // A window.open child must use WebKit's configuration. It already carries
+    // the opener's scripts, rules and data store.
+    WKWebViewConfiguration *config = linkPending;
+    if (!config) {
+        config = [WKWebViewConfiguration new];
+        if (smoke) config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
+        [config.userContentController addUserScript:passiveScript];
+        installTabMove(config.userContentController);
+        [config.userContentController addUserScript:youtubeScript];
+        if (activeRules) [config.userContentController addContentRuleList:activeRules];
+        // Pop-ups need a user gesture. The macOS default allows any script.
+        config.preferences.javaScriptCanOpenWindowsAutomatically = NO;
+    }
+    // Adopted children share the opener's controller, which normally has the
+    // hint already. installMediaHint skips a controller it has seen.
     installMediaHint(config.userContentController);
-    [config.userContentController addUserScript:youtubeScript];
-    if (activeRules) [config.userContentController addContentRuleList:activeRules];
-    WKWebView *web = [[WKWebView alloc] initWithFrame:NSMakeRect(0,0,800,600) configuration:config];
+    WKWebView *web = [[BrowserWebView alloc] initWithFrame:NSMakeRect(0,0,800,600) configuration:config];
     web.navigationDelegate = page;
     TransferAttach(page, web);
     page.view = web;
     [web addObserver:page forKeyPath:@"URL" options:0 context:nil];
     [web addObserver:page forKeyPath:@"title" options:0 context:nil];
+    // Observe loading before any early return, so adopted window.open
+    // children show the throbber too. detachWebView removes it.
     [web addObserver:page forKeyPath:@"loading" options:0 context:PageLoadingContext];
     page.observingLoading = YES;
     loadingObservers++;
+    // WebKit loads the window.open request into the view it receives.
+    if (LinkAdopt(page, web)) return;
     if (restoreHistory(page, web, text)) return;
     if (smoke && [text hasPrefix:@"https://reader.invalid/"]) {
         NSString *body = [text hasSuffix:@"edit"] ? @"<textarea>unfinished</textarea>" : @"<article style='height:5000px'>Study</article>";
@@ -516,7 +537,7 @@ static BOOL canProbe(BrowserPage *page, uint64_t generation) {
     if (!page || page.historyCleared || pages[@(page.load)] != page || page.generation != generation ||
         ![page.view isKindOfClass:WKWebView.class] || page.view.superview || page.errorPage ||
         page.unsafeNavigation || !page.finished || page.saving || page.backupChat ||
-        page_activity(page.load)) return NO;
+        page_activity(page.load) || LinkRelated(page)) return NO;
     WKWebView *web = (WKWebView *)page.view;
     return [web.URL.absoluteString isEqual:page.address] && [web.URL.scheme isEqual:@"https"];
 }
@@ -1124,6 +1145,7 @@ static BOOL startNavigationOnce(void);
 static void finishSmoke(int code) {
     // The address navigation stage runs after every earlier stage has passed.
     if (!code && startNavigationOnce()) return;
+    if (!code && LinkSmokeOnce()) return;
     result = code;
     [NSApp stop:nil];
     [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
@@ -1241,7 +1263,7 @@ static void checkWebIdle(BrowserPage *page) {
 // without external network access, credentials or a visible window. Address
 // navigation uses only a loopback server owned by this process.
 static void checkSmoke(BrowserPage *page, NSString *title) {
-    if (![page.view isKindOfClass:WKWebView.class]) return;
+    if (![page.view isKindOfClass:WKWebView.class] || linkTest) return;
     if (navTest) { checkNavigation(page); return; }
     if (webTest) { checkWebIdle(page); return; }
     if (!activeRules) { finishSmoke(5); return; }
@@ -1550,6 +1572,7 @@ static void checkPDF(ShellView *shell, NSView *original) {
     }
 }
 - (void)openRecent:(NSMenuItem *)item {
+    if (LinkOpenFromMenu(item.representedObject)) return;
     ShellView *shell = (ShellView *)NSApp.keyWindow.contentView;
     if (![shell isKindOfClass:ShellView.class]) {
         command(@"window");

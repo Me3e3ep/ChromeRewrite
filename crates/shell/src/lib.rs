@@ -1,6 +1,6 @@
 //! Snapshot-driven macOS browser chrome. The native view owns no tab state.
 pub use contracts::{Activity, Command, WindowSnapshot};
-use contracts::{GroupId, PageState, TabId, TabSnapshot, WindowId};
+use contracts::{Disposition, GroupId, PageState, TabId, TabSnapshot, WindowId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
@@ -161,6 +161,17 @@ pub fn parse_command(line: &str) -> Option<Command> {
             p.get(3)?.parse().ok()?,
         )),
         "nav" => Some(Command::Navigate(t()?, unhex(p.get(3)?)?)),
+        // open <opener tab> <hex url> <bg|fg|win>
+        "open" => Some(Command::OpenLink(
+            TabId(p.get(1)?.parse().ok()?),
+            unhex(p.get(2)?)?,
+            match *p.get(3)? {
+                "bg" => Disposition::BackgroundTab,
+                "fg" => Disposition::ForegroundTab,
+                "win" => Disposition::Window,
+                _ => return None,
+            },
+        )),
         _ => None,
     }
 }

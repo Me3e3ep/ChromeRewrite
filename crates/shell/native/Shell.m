@@ -112,8 +112,31 @@ static NSImage *siteIcon(NSURL *url) {
 @interface BookmarkButton : NSButton
 @property(nonatomic,strong) id payload;
 @end
+// The middle-button event a bookmark action is handling, if any.
+static NSEvent *bookmarkMiddleClick;
 @implementation BookmarkButton
+// NSButton ignores the middle button. A middle click opens a background tab.
+-(void)otherMouseDown:(NSEvent *)e { if (e.buttonNumber!=2) [super otherMouseDown:e]; }
+-(void)otherMouseUp:(NSEvent *)e {
+    if (e.buttonNumber!=2 || !NSPointInRect([self convertPoint:e.locationInWindow fromView:nil],self.bounds)) {
+        [super otherMouseUp:e];
+        return;
+    }
+    bookmarkMiddleClick=e;
+    [self sendAction:self.action to:self.target];
+    bookmarkMiddleClick=nil;
+}
 @end
+NSString *ShellLinkDisposition(NSEventModifierFlags flags, BOOL middle) {
+    BOOL shift=(flags & NSEventModifierFlagShift)!=0;
+    if (middle || (flags & NSEventModifierFlagCommand)) return shift ? @"fg" : @"bg";
+    return shift ? @"win" : nil;
+}
+// ⌘-, ⇧- and middle-clicked bookmarks open like links from the selected tab.
+static NSString *eventDisposition(void) {
+    NSEvent *e=bookmarkMiddleClick ?: NSApp.currentEvent;
+    return ShellLinkDisposition(e.modifierFlags, e==bookmarkMiddleClick && e);
+}
 static NSImage *bookmarkFolderIcon(void) {
     static NSImage *icon;
     static dispatch_once_t once;
@@ -1702,7 +1725,7 @@ static NSArray *groupMenuFields(NSArray *tabs) {
         NSMenu *menu=[self bookmarkMenu:node[@"children"]];
         [menu popUpMenuPositioningItem:nil atLocation:NSZeroPoint inView:sender];
     } else if ([node[@"url"] isKindOfClass:NSString.class] && self.selected.length)
-        emit(@[@"nav",self.wid,self.selected,encode(node[@"url"])]);
+        [self openBookmarkURL:node[@"url"]];
 }
 -(void)setBookmarkNodes:(NSArray *)nodes {
     _bookmarkNodes=[nodes copy];
@@ -1753,7 +1776,19 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0,0) inView:sender];
 }
 -(void)openBookmark:(NSMenuItem *)item {
-    if (self.selected.length) emit(@[@"nav",self.wid,self.selected,encode(item.representedObject)]);
+    if (self.selected.length) [self openBookmarkURL:item.representedObject];
+}
+// Differs from Chrome: Chromium opens bookmarks and History menu entries with
+// PAGE_TRANSITION_AUTO_BOOKMARK, which TabStripModel::AddTab places at the end
+// of the strip with no opener (chrome/browser/ui/tabs/tab_strip_model.cc
+// AddTab and DetermineInsertionIndex; ui/bookmarks/bookmark_utils_desktop.cc;
+// ui/cocoa/history_menu_cocoa_controller.mm; Chromium main, checked
+// 2026-12-22). Here they follow link opener rules from the selected tab until
+// the contract can say "not a link" (proposed Command::OpenUrl).
+-(void)openBookmarkURL:(NSString *)url {
+    NSString *d=eventDisposition();
+    if (d) emit(@[@"open",self.selected,encode(url),d]);
+    else emit(@[@"nav",self.wid,self.selected,encode(url)]);
 }
 -(void)setDownloadsActive:(BOOL)active {
     _downloadsActive=active;

@@ -284,3 +284,31 @@ fn native_strip_bench() {
     print!("{}", String::from_utf8_lossy(&output.stdout));
     assert!(output.status.success());
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_bookmark_link_clicks() {
+    let _appkit_guard = APPKIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("shell-bookmark-links-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("bookmark-links");
+    assert!(std::process::Command::new("xcrun")
+        .args(["clang", "-fobjc-arc", "-fblocks", "-framework", "AppKit"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native/bookmark_links.m"
+        ))
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .unwrap()
+        .success());
+    let output = std::process::Command::new(exe).output().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

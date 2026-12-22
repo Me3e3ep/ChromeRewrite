@@ -67,6 +67,15 @@ pub struct WindowSnapshot {
     pub selected: Option<TabId>,
     pub groups: Vec<Group>,
 }
+/// Where a page opened from another page goes. Mirrors Chrome's dispositions:
+/// ⌘-click and middle-click open a background tab, ⇧⌘-click and
+/// `target=_blank` a foreground tab, ⇧-click a new window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Disposition {
+    BackgroundTab,
+    ForegroundTab,
+    Window,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     NewWindow,
@@ -87,6 +96,9 @@ pub enum Command {
     Ungroup(WindowId, GroupId),
     CloseGroup(WindowId, GroupId),
     GroupTab(WindowId, GroupId),
+    /// Open a URL from the page in `TabId` (the opener). New tabs follow
+    /// Chrome's opener order and join the opener's group.
+    OpenLink(TabId, String, Disposition),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PageRequest {

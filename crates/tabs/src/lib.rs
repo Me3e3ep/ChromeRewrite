@@ -17,6 +17,8 @@ pub struct Tabs {
     activity: HashMap<TabId, Activity>,
     pending: HashMap<TabId, Revision>,
     releasing: HashMap<TabId, Revision>,
+    /// Child → opener for tabs opened from a link, in Chrome's opener order.
+    openers: HashMap<TabId, TabId>,
 }
 
 impl Tabs {
@@ -108,23 +110,133 @@ impl Tabs {
             "about:blank".into(),
         )));
     }
+    /// The user started a different task in this window: forget its openers.
+    fn forget_openers(&mut self, w: WindowId) {
+        if let Some(win) = self.windows.get(&w) {
+            for t in &win.tabs {
+                self.openers.remove(&t.id);
+            }
+        }
+    }
+    /// Insert a loading page for `url` and request it from the engine.
+    fn insert_page(
+        &mut self,
+        w: WindowId,
+        pos: usize,
+        url: String,
+        group: Option<GroupId>,
+        effects: &mut Vec<Effect>,
+    ) -> TabId {
+        let tab = TabId(self.id());
+        let load = LoadId(self.id());
+        let win = self.windows.get_mut(&w).unwrap();
+        win.tabs.insert(
+            pos.min(win.tabs.len()),
+            TabSnapshot {
+                id: tab,
+                load,
+                url: url.clone(),
+                title: url.clone(),
+                group,
+                state: PageState::Loading,
+                revision: Revision(0),
+            },
+        );
+        effects.push(Effect::Page(PageRequest::Open(PageKey { tab, load }, url)));
+        tab
+    }
+    fn open_link(&mut self, opener: TabId, url: String, d: Disposition, e: &mut Vec<Effect>) {
+        if d == Disposition::Window {
+            let w = self.new_window();
+            let tab = self.insert_page(w, 0, url, None, e);
+            self.windows.get_mut(&w).unwrap().selected = Some(tab);
+            return;
+        }
+        let Some((w, i)) = self.locate(opener) else {
+            return;
+        };
+        let win = &self.windows[&w];
+        let group = win.tabs[i].group;
+        // Chromium TabStripModel::DetermineInsertionIndex: a foreground tab
+        // goes right after the opener. A background tab goes after the run of
+        // tabs the opener opened, directly or through them
+        // (GetIndexOfLastWebContentsOpenedBy), but before the first tab in
+        // that run from a different group (crbug.com/40789226).
+        let pos = match d {
+            Disposition::BackgroundTab => {
+                let mut family = std::collections::HashSet::from([opener]);
+                let mut last = None;
+                for (j, t) in win.tabs.iter().enumerate().skip(i + 1) {
+                    match self.openers.get(&t.id) {
+                        Some(o) if family.contains(o) => {
+                            family.insert(t.id);
+                            last = Some(j);
+                        }
+                        _ => break,
+                    }
+                }
+                last.map_or(i + 1, |end| {
+                    (i + 1..=end)
+                        .find(|&k| win.tabs[k].group != group)
+                        .unwrap_or(end + 1)
+                })
+            }
+            _ => i + 1,
+        };
+        let tab = self.insert_page(w, pos, url, group, e);
+        self.openers.insert(tab, opener);
+        if d == Disposition::ForegroundTab {
+            self.windows.get_mut(&w).unwrap().selected = Some(tab);
+        }
+    }
     fn remove_tab(
         &mut self,
         w: WindowId,
         tab: TabId,
         effects: &mut Vec<Effect>,
     ) -> Option<TabSnapshot> {
+        let opener = self.openers.get(&tab).copied();
         let win = self.windows.get_mut(&w)?;
         let i = win.tabs.iter().position(|t| t.id == tab)?;
         let t = win.tabs.remove(i);
         let next = if win.selected == Some(tab) {
             win.selected = None;
-            win.tabs
-                .get(i.min(win.tabs.len().saturating_sub(1)))
-                .map(|t| t.id)
+            // Chromium TabStripModel::DetermineNewSelectedIndex: prefer a tab
+            // this one opened, then one its opener opened (each to the right,
+            // then to the left), then the opener. Collapsed tabs are skipped.
+            let openers = &self.openers;
+            let visible = |t: &TabSnapshot| {
+                !win.groups
+                    .iter()
+                    .any(|g| g.collapsed && Some(g.id) == t.group)
+            };
+            let opened_by = |by: TabId| {
+                let f = |t: &&TabSnapshot| openers.get(&t.id) == Some(&by) && visible(t);
+                win.tabs[i..]
+                    .iter()
+                    .find(f)
+                    .or_else(|| win.tabs[..i].iter().rev().find(f))
+                    .map(|t| t.id)
+            };
+            opened_by(tab)
+                .or_else(|| opener.and_then(opened_by))
+                .or_else(|| opener.filter(|o| win.tabs.iter().any(|t| t.id == *o && visible(t))))
+                .or_else(|| {
+                    win.tabs
+                        .get(i.min(win.tabs.len().saturating_sub(1)))
+                        .map(|t| t.id)
+                })
         } else {
             None
         };
+        // Chromium FixOpeners: the tabs it opened now belong to its opener.
+        self.openers.remove(&tab);
+        for (child, o) in self.openers.iter_mut() {
+            if *o == tab {
+                *o = opener.filter(|x| x != child).unwrap_or(*child);
+            }
+        }
+        self.openers.retain(|child, o| child != o);
         win.groups
             .retain(|g| win.tabs.iter().any(|t| t.group == Some(g.id)));
         self.invalidate(tab);
@@ -178,7 +290,24 @@ impl Tabs {
                 self.insert_blank(w, &mut e);
             }
             Command::NewTab(w) => self.insert_blank(w, &mut e),
-            Command::Select(w, t) => self.select(w, t, &mut e),
+            Command::Select(w, t) => {
+                // Chromium TabStripModel::OnActiveTabChanged: a user switch
+                // between unrelated tabs starts a new task. Moving between a
+                // tab and its opener, or between siblings, keeps the openers.
+                if let Some(old) = self.windows.get(&w).map(|x| x.selected) {
+                    let old_opener = old.and_then(|o| self.openers.get(&o).copied());
+                    let new_opener = self.openers.get(&t).copied();
+                    if old != Some(t)
+                        && new_opener != old_opener
+                        && !(old.is_some() && new_opener == old)
+                        && old_opener != Some(t)
+                    {
+                        self.forget_openers(w);
+                    }
+                }
+                self.select(w, t, &mut e)
+            }
+            Command::OpenLink(opener, url, d) => self.open_link(opener, url, d, &mut e),
             Command::CloseTab(w, t) => {
                 let info = self.windows.get(&w).and_then(|win| {
                     win.tabs.iter().position(|x| x.id == t).map(|i| {
@@ -207,6 +336,8 @@ impl Tabs {
             Command::CloseWindow(w) => {
                 if let Some(win) = self.windows.remove(&w) {
                     for t in &win.tabs {
+                        self.openers.remove(&t.id);
+                        self.openers.retain(|_, o| *o != t.id);
                         self.invalidate(t.id);
                         self.activity.remove(&t.id);
                         if t.state != PageState::Unloaded {
@@ -300,6 +431,8 @@ impl Tabs {
             }
             Command::Navigate(t, url) => {
                 if let Some((w, i)) = self.locate(t) {
+                    // A typed address starts a new task, as in Chrome.
+                    self.forget_openers(w);
                     let old = self.key(t).unwrap();
                     self.invalidate(t);
                     self.activity.remove(&t);
