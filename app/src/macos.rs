@@ -60,6 +60,7 @@ unsafe extern "C" {
     fn pdf_capture(load: u64, pos: *mut ReadingPosition) -> *const c_char;
     fn pdf_park(load: u64, pos: *const ReadingPosition);
     fn pdf_pending(load: u64) -> *const c_char;
+    fn schedule_flush();
     fn pdf_restore(load: u64, pos: *const ReadingPosition);
     fn page_close(load: u64);
     fn page_control(load: u64, action: i32);
@@ -107,6 +108,8 @@ struct Browser {
     // Keep a tiny per-tab checkpoint even when multiple tabs read the same URL.
     web: std::collections::HashMap<TabId, (PageKey, NavigationState)>,
     positions: std::collections::HashMap<TabId, (LoadId, String, ReadingPosition)>,
+    // Show a failed live.enc write once until a later write succeeds.
+    flush_warned: bool,
 }
 
 impl Browser {
@@ -127,10 +130,12 @@ impl Browser {
                 let raw = unsafe { pdf_capture(t.load.0, &mut pos) };
                 if !raw.is_null() {
                     let url = unsafe { CStr::from_ptr(raw) }.to_string_lossy();
-                    if !self.services.save_pdf(&url, pos) {
-                        notice("Could not save PDF reading position. Check Keychain and profile access.");
+                    // Keep the position in memory and write it shortly after,
+                    // in one batch. Parking needs only the in-memory position.
+                    if !self.services.queue_pdf(&url, pos) {
                         continue;
                     }
+                    unsafe { schedule_flush() };
                     self.positions.insert(t.id, (t.load, url.into_owned(), pos));
                     if park {
                         unsafe { pdf_park(t.load.0, &pos) };
@@ -139,10 +144,34 @@ impl Browser {
             }
         }
     }
+    /// Write queued PDF positions to live.enc. Required before any release.
+    fn flush(&mut self) -> bool {
+        match self.services.flush_pdf() {
+            Ok(()) => {
+                self.flush_warned = false;
+                true
+            }
+            Err(message) => {
+                if !std::mem::replace(&mut self.flush_warned, true) {
+                    notice(message);
+                }
+                false
+            }
+        }
+    }
     fn sweep(&mut self, simulate: bool) {
+        self.sweep_with(simulate, std::time::Duration::ZERO);
+    }
+    // Under memory pressure, one more page than the normal deadline allows
+    // may be released per event or per 5 s. Every check below still applies.
+    fn sweep_with(&mut self, simulate: bool, advance: std::time::Duration) {
         let windows = self.tabs.windows();
         self.services.observe_activity(&windows, activity);
-        for key in self.services.candidates(simulate) {
+        let mut keys = self.services.candidates(simulate);
+        if let Some(key) = self.services.urgent_candidate(advance, &keys) {
+            keys.push(key);
+        }
+        for key in keys {
             let Some((load, url, pos)) = self.positions.get(&key.tab) else {
                 if windows
                     .iter()
@@ -187,8 +216,11 @@ impl Browser {
             };
             // Read the encrypted record back. A newer position for the same file,
             // a failed write or a changed source must leave the view alive.
+            let url = url.clone();
+            let pos = *pos;
             if request != &key
-                || self.services.pdf(url) != Some(*pos)
+                || !self.flush()
+                || self.services.saved_pdf(&url) != Some(pos)
                 || !self.engine.confirm_saved(&key, *revision)
             {
                 self.tabs.saved(SaveResult::Failed(key));
@@ -203,8 +235,9 @@ impl Browser {
     fn release_web(&mut self, key: PageKey, state: NavigationState, simulate: bool) {
         let windows = self.tabs.windows();
         self.services.observe_activity(&windows, activity);
-        if !self.services.candidates(simulate).contains(&key)
+        if !self.services.releasable(&key, simulate)
             || !unsafe { web_certified(key.load.0) }
+            || !self.flush()
         {
             return;
         }
@@ -401,6 +434,39 @@ impl Browser {
                 self.menus();
             }
             "idle" => self.sweep(false),
+            "flush-positions" => {
+                self.flush();
+            }
+            "pressure" => {
+                let level = fields
+                    .next()
+                    .and_then(memory::Pressure::parse)
+                    .ok_or("Unknown memory pressure level.")?;
+                self.services.pressure(level);
+                if level != memory::Pressure::Normal {
+                    self.sweep(false);
+                }
+            }
+            // Advance the clock past the critical deadline, not the normal one.
+            "smoke-pressure" if smoke_mode() => {
+                self.services.pressure(memory::Pressure::Critical);
+                self.sweep_with(false, std::time::Duration::from_secs(11));
+                self.services.pressure(memory::Pressure::Normal);
+            }
+            "smoke-positions" if smoke_mode() => {
+                let saved = self
+                    .positions
+                    .values()
+                    .map(|(_, url, pos)| (url.clone(), *pos))
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .filter(|(url, pos)| self.services.saved_pdf(url) == Some(*pos))
+                    .count();
+                notice(&format!(
+                    "positions pending={} saved={saved}",
+                    self.services.pending_pdfs()
+                ));
+            }
             "simulate-idle" if smoke_mode() => self.sweep(true),
             "smoke-clear-history" if smoke_mode() => {
                 let reply = self.library(serde_json::json!({"op":"history-delete-range"}));
@@ -408,9 +474,14 @@ impl Browser {
                     return Err("Smoke history clear failed.");
                 }
             }
-            "save-positions" => self.save_positions(self.tabs.windows(), false),
+            // Sent synchronously on quit: capture and write before exit.
+            "save-positions" => {
+                self.save_positions(self.tabs.windows(), false);
+                self.flush();
+            }
             "session-save" => {
                 self.save_positions(self.tabs.windows(), false);
+                self.flush();
                 self.services.save(self.tabs.windows())?;
                 notice("Saved tab addresses and groups. Unsent text is not included.");
             }
@@ -457,6 +528,7 @@ thread_local! {
         engine: Engine::new(Native),
         web: Default::default(),
         positions: Default::default(),
+        flush_warned: false,
     });
 }
 

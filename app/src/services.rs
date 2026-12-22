@@ -6,13 +6,13 @@ use contracts::{
     Activity, PageKey, PageState, Visit, WindowSnapshot,
 };
 use library::{Bookmark, Library};
-use memory::MemoryPolicy;
+use memory::{MemoryPolicy, Pressure};
 use recovery::{
     Draft, DraftIdentity, FieldKind, KeyProvider, NavigationState, ReadingPosition, RecoveryStore,
 };
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::PathBuf,
@@ -46,6 +46,18 @@ pub struct Services {
     filter_bytes: u64,
     live: Option<RecoveryStore<SessionKey>>,
     library_ui: library::api::Session,
+    // PDF positions not yet written to live.enc, latest per file URL.
+    pending: HashMap<String, ReadingPosition>,
+    compacted: bool,
+}
+
+// Keep a saved position unless its file is known to be gone. A missing
+// folder, such as an unmounted volume, keeps it.
+fn reading_file_exists(raw: &str) -> bool {
+    let Some(path) = Url::parse(raw).ok().and_then(|u| u.to_file_path().ok()) else {
+        return true;
+    };
+    !(path.parent().is_some_and(|dir| dir.is_dir()) && matches!(path.try_exists(), Ok(false)))
 }
 
 fn folder(b: &Bookmark) -> Value {
@@ -143,6 +155,8 @@ impl Services {
             filter_bytes: 0,
             live: None,
             library_ui: Default::default(),
+            pending: HashMap::new(),
+            compacted: false,
         }
     }
     pub fn rules(&mut self) -> String {
@@ -304,13 +318,47 @@ impl Services {
         }
         self.live.as_mut().ok_or("Recovery unavailable.")
     }
-    pub fn save_pdf(&mut self, url: &str, pos: ReadingPosition) -> bool {
-        let Ok(store) = self.live(true) else {
+    /// Keep a PDF position in memory. Nothing is written until `flush_pdf`.
+    pub fn queue_pdf(&mut self, url: &str, pos: ReadingPosition) -> bool {
+        if !url.starts_with("file:///") || !pos.valid() {
             return false;
-        };
-        store.save_reading(url, pos).is_ok()
+        }
+        self.pending.insert(url.into(), pos);
+        true
     }
+    pub fn pending_pdfs(&self) -> usize {
+        self.pending.len()
+    }
+    /// Write every queued position with one atomic update of live.enc. The
+    /// first flush of a run also drops positions for files that are gone.
+    /// On failure the positions stay queued for the next flush.
+    pub fn flush_pdf(&mut self) -> Result<(), &'static str> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let failed = "Could not save PDF reading position. Check Keychain and profile access.";
+        let entries: Vec<_> = self.pending.iter().map(|(u, p)| (u.clone(), *p)).collect();
+        let compact = !self.compacted;
+        self.live(true)
+            .map_err(|_| failed)?
+            .save_readings(&entries, |url| !compact || reading_file_exists(url))
+            .map_err(|_| failed)?;
+        self.compacted = true;
+        self.pending.clear();
+        Ok(())
+    }
+    /// The latest known position, queued or saved. Use for restoring a view.
     pub fn pdf(&mut self, url: &str) -> Option<ReadingPosition> {
+        if !url.starts_with("file:///") {
+            return None;
+        }
+        if let Some(pos) = self.pending.get(url) {
+            return Some(*pos);
+        }
+        self.saved_pdf(url)
+    }
+    /// Only what live.enc holds. Use to verify a save before release.
+    pub fn saved_pdf(&mut self, url: &str) -> Option<ReadingPosition> {
         if !url.starts_with("file:///") {
             return None;
         }
@@ -400,13 +448,45 @@ impl Services {
             let _ = store.discard(key);
         }
     }
-    pub fn candidates(&self, simulate: bool) -> Vec<PageKey> {
+    fn now(&self, simulate: bool) -> std::time::Duration {
         let extra = if self.smoke && simulate {
             memory::IDLE_THRESHOLD + std::time::Duration::from_secs(1)
         } else {
             std::time::Duration::ZERO
         };
-        self.policy.candidates(self.start.elapsed() + extra)
+        self.start.elapsed() + extra
+    }
+    pub fn candidates(&self, simulate: bool) -> Vec<PageKey> {
+        self.policy.candidates(self.now(simulate))
+    }
+    pub fn pressure(&mut self, level: Pressure) {
+        self.policy.set_pressure(level, self.start.elapsed());
+    }
+    /// One extra page to release under memory pressure, if one is due.
+    /// `advance` moves the smoke test's clock and is ignored otherwise.
+    pub fn urgent_candidate(
+        &mut self,
+        advance: std::time::Duration,
+        exclude: &[PageKey],
+    ) -> Option<PageKey> {
+        let advance = if self.smoke {
+            advance
+        } else {
+            std::time::Duration::ZERO
+        };
+        self.policy
+            .urgent_candidate(self.start.elapsed() + advance, exclude)
+    }
+    /// Whether a page may still be released when an asynchronous check
+    /// returns: past the normal deadline, or past the current pressure one.
+    pub fn releasable(&self, key: &PageKey, simulate: bool) -> bool {
+        let now = self.now(simulate);
+        self.policy.candidates(now).contains(key)
+            || (self.policy.pressure() != Pressure::Normal
+                && self
+                    .policy
+                    .candidates_after(now, self.policy.pressure().threshold())
+                    .contains(key))
     }
     pub fn observe_activity(
         &mut self,
@@ -537,10 +617,11 @@ mod tests {
             inode: 33,
             ..Default::default()
         };
-        assert!(s.save_pdf(url, pos));
+        assert!(s.queue_pdf(url, pos));
+        s.flush_pdf().unwrap();
         s.draft(chat(), Some("backup")).unwrap();
-        assert!(!s.save_pdf("https://example.org/book.pdf", pos));
-        assert!(!s.save_pdf(
+        assert!(!s.queue_pdf("https://example.org/book.pdf", pos));
+        assert!(!s.queue_pdf(
             url,
             ReadingPosition {
                 zoom: f64::NAN,
@@ -555,7 +636,11 @@ mod tests {
         data[20] ^= 1;
         std::fs::write(&path, &data).unwrap();
         assert_eq!(s.pdf(url), None);
-        assert!(!s.save_pdf(url, pos));
+        assert!(s.queue_pdf(url, pos));
+        assert!(s.flush_pdf().is_err());
+        // The position stays queued and restorable, but not verified on disk.
+        assert_eq!(s.pdf(url), Some(pos));
+        assert_eq!(s.saved_pdf(url), None);
         assert!(s.draft(chat(), None).is_err());
         assert!(s.draft(chat(), Some("")).is_err());
         assert_eq!(std::fs::read(path).unwrap(), data);
@@ -768,5 +853,102 @@ mod tests {
         assert_eq!(s.restore().unwrap()[0].selected, windows[0].selected);
         s.observe_activity(&windows, |_| Activity::default());
         assert!(s.diagnostics(&windows).contains("Loaded tabs: 1"));
+    }
+
+    fn position(page: u64) -> ReadingPosition {
+        ReadingPosition {
+            page,
+            x: 10.,
+            y: 600.,
+            zoom: 1.25,
+            size: 2048,
+            inode: 9,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pdf_positions_batch_in_memory_and_survive_a_crash_once_flushed() {
+        let mut s = Services::new(true);
+        let path = s.dir.as_ref().unwrap().join("live.enc");
+        let (a, b) = ("file:///tmp/a.pdf", "file:///tmp/b.pdf");
+        // Switching away only queues: no file is created or rewritten.
+        for page in 0..20 {
+            assert!(s.queue_pdf(a, position(page)));
+        }
+        assert!(s.queue_pdf(b, position(3)));
+        assert!(!path.exists());
+        assert_eq!(s.pending_pdfs(), 2);
+        assert_eq!(s.pdf(a), Some(position(19)));
+        assert_eq!(s.saved_pdf(a), None);
+        s.flush_pdf().unwrap();
+        assert_eq!(s.pending_pdfs(), 0);
+        let written = std::fs::read(&path).unwrap();
+        // Nothing queued: no write at all.
+        s.flush_pdf().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), written);
+        // Queued but never flushed: lost by a crash, by design.
+        assert!(s.queue_pdf(a, position(40)));
+        // A crash keeps nothing in memory. A new store reads only the disk.
+        s.live = None;
+        s.pending.clear();
+        assert_eq!(s.pdf(a), Some(position(19)));
+        assert_eq!(s.pdf(b), Some(position(3)));
+    }
+
+    #[test]
+    fn first_flush_drops_positions_of_deleted_files_only() {
+        let mut s = Services::new(true);
+        let dir = s.dir.clone().unwrap();
+        let kept = dir.join("kept.pdf");
+        std::fs::write(&kept, b"%PDF").unwrap();
+        let url = |name: &std::path::Path| Url::from_file_path(name).unwrap().to_string();
+        let gone = url(&dir.join("gone.pdf"));
+        let unmounted = "file:///Volumes/missing-synthetic-volume/book.pdf";
+        for (i, u) in [url(&kept), gone.clone(), unmounted.into()]
+            .iter()
+            .enumerate()
+        {
+            assert!(s.queue_pdf(u, position(i as u64)));
+        }
+        s.flush_pdf().unwrap();
+        // The next run compacts once, keeping entries it cannot disprove.
+        s.compacted = false;
+        assert!(s.queue_pdf("file:///tmp/new.pdf", position(5)));
+        s.flush_pdf().unwrap();
+        assert!(s.saved_pdf(&url(&kept)).is_some());
+        assert!(s.saved_pdf(unmounted).is_some());
+        assert_eq!(s.saved_pdf(&gone), None);
+    }
+
+    #[test]
+    fn pressure_releases_hidden_idle_pages_early_but_never_visible_ones() {
+        let mut s = Services::new(true);
+        let mut tabs = tabs::Tabs::default();
+        tabs.command(contracts::Command::NewWindow);
+        tabs.command(contracts::Command::NewTab(tabs.windows()[0].id));
+        let mut windows = tabs.windows();
+        for t in &mut windows[0].tabs {
+            t.state = PageState::Ready;
+        }
+        let hidden = windows[0]
+            .tabs
+            .iter()
+            .find(|t| Some(t.id) != windows[0].selected)
+            .map(|t| PageKey {
+                tab: t.id,
+                load: t.load,
+            })
+            .unwrap();
+        s.observe_activity(&windows, |_| Activity::default());
+        let soon = std::time::Duration::from_secs(11);
+        assert_eq!(s.urgent_candidate(soon, &[]), None);
+        assert!(!s.releasable(&hidden, false));
+        s.pressure(Pressure::Critical);
+        assert_eq!(s.urgent_candidate(soon, &[]), Some(hidden.clone()));
+        // Rate limited: the next one waits for the 5 s interval.
+        assert_eq!(s.urgent_candidate(soon, &[]), None);
+        s.pressure(Pressure::Normal);
+        assert!(!s.releasable(&hidden, false));
     }
 }

@@ -45,9 +45,10 @@ static NSArray *bookmarkTree;
 static NSArray *recentPages;
 static NSMenu *historyMenu;
 
+static NSString *lastNotice;
 void user_notice(const char *message) {
     NSString *text = @(message);
-    if (smoke) { fprintf(stderr,"%s\n",message); return; }
+    if (smoke) { lastNotice = text; fprintf(stderr,"%s\n",message); return; }
     dispatch_async(dispatch_get_main_queue(), ^{
         NSAlert *alert = [NSAlert new];
         alert.messageText = text;
@@ -61,6 +62,7 @@ void user_notice(const char *message) {
 @property BOOL historyCleared;
 @property ReadingPosition stamp, parkedPosition;
 @property(nonatomic, strong) PDFDocument *parkedDocument;
+@property(nonatomic, strong) PDFSelection *parkedSelection;
 @property BOOL parkedAutoScales;
 @property(nonatomic, strong) NSNumber *passiveDocument;
 @property(nonatomic, copy) NSString *backupChat, *backupAccount, *lastBackup;
@@ -386,14 +388,26 @@ bool pdf_eligible(uint64_t load) {
     return !page.view.superview && passivePage(page);
 }
 
+// Commit an active form field before its view leaves the window. Refuse to
+// park if the editor will not give up focus.
+static BOOL endEditing(PDFView *pdf) {
+    NSWindow *w = pdf.window;
+    NSResponder *focus = w.firstResponder;
+    if (![focus isKindOfClass:NSView.class] || focus == pdf || ![(NSView *)focus isDescendantOf:pdf]) return YES;
+    return [w makeFirstResponder:pdf];
+}
+
 // PDFKit keeps large display surfaces even after removeFromSuperview. Keep
 // the document alive until the ordinary idle deadline, dropping only tiles.
+// The PDFDocument object stays, so unsaved form values, annotations and the
+// selection survive. Only passive documents can later be released.
 void pdf_park(uint64_t load, const ReadingPosition *pos) {
     BrowserPage *page = pages[@(load)];
     PDFView *pdf = attachedPDF(page);
-    if (!pdf || pdf.currentSelection || !sameFile(page.stamp, *pos) ||
-        pos->page >= pdf.document.pageCount || !passivePage(page)) return;
+    if (!pdf || pdf.document.isFinding || !sameFile(page.stamp, *pos) ||
+        pos->page >= pdf.document.pageCount || !endEditing(pdf)) return;
     page.parkedDocument = pdf.document;
+    page.parkedSelection = pdf.currentSelection;
     page.parkedPosition = *pos;
     page.parkedAutoScales = pdf.autoScales;
     pdf.document = nil;
@@ -535,6 +549,18 @@ static void applyReadingPosition(PDFView *pdf, const ReadingPosition *pos, BOOL 
     [pdf layoutDocumentView];
     PDFPage *target = [pdf.document pageAtIndex:pos->page];
     [pdf goToDestination:[[PDFDestination alloc] initWithPage:target atPoint:NSMakePoint(pos->x,pos->y)]];
+}
+
+// Write queued PDF positions once, about 2.5 s after the first change.
+static BOOL flushScheduled;
+static void command(NSString *line);
+void schedule_flush(void) {
+    if (flushScheduled) return;
+    flushScheduled = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        flushScheduled = NO;
+        command(@"flush-positions");
+    });
 }
 
 void pdf_restore(uint64_t load, const ReadingPosition *pos) {
@@ -734,6 +760,8 @@ void present_window(const char *snapshot, uint64_t load) {
             PDFView *pdf = (PDFView *)view;
             pdf.document = page.parkedDocument;
             page.parkedDocument = nil;
+            if (page.parkedSelection) [pdf setCurrentSelection:page.parkedSelection animate:NO];
+            page.parkedSelection = nil;
             ReadingPosition pos = page.parkedPosition;
             applyReadingPosition(pdf, &pos, page.parkedAutoScales);
         }
@@ -1138,6 +1166,49 @@ static void checkPDF(ShellView *shell, NSView *original) {
                 atPoint:NSMakePoint(0,700)]];
             PDFDestination *before = viewer.currentDestination;
             NSString *pdfID = shell.selected;
+            {
+                // Switching away from a moved PDF only queues its position.
+                // Print the cost of the switch and of the one deferred write.
+                NSString *toWeb = [NSString stringWithFormat:@"select\t%@\t%@", shell.wid,webID];
+                NSString *toPDF = [NSString stringWithFormat:@"select\t%@\t%@", shell.wid,pdfID];
+                double total = 0, worst = 0; int n = 20;
+                for (int i = 0; i < n; i++) {
+                    [viewer goToDestination:[[PDFDestination alloc] initWithPage:[viewer.document pageAtIndex:i%2]
+                        atPoint:NSMakePoint(0, 300 + i*10)]];
+                    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+                    command(toWeb);
+                    double dt = (CFAbsoluteTimeGetCurrent()-t0)*1000;
+                    total += dt; worst = MAX(worst, dt);
+                    command(toPDF);
+                }
+                CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+                command(@"flush-positions");
+                printf("MEASURE pdf-switch-away mean=%.2f ms max=%.2f ms n=%d; flush-positions=%.2f ms\n",
+                       total/n, worst, n, (CFAbsoluteTimeGetCurrent()-t0)*1000);
+                // live.enc is written by the flush, not by the switch.
+                [viewer goToDestination:[[PDFDestination alloc] initWithPage:[viewer.document pageAtIndex:0]
+                    atPoint:NSMakePoint(0, 640)]];
+                command(toWeb);
+                command(@"smoke-positions");
+                BOOL queued = [lastNotice isEqual:@"positions pending=1 saved=0"];
+                command(@"flush-positions");
+                command(@"smoke-positions");
+                BOOL flushed = [lastNotice isEqual:@"positions pending=0 saved=1"];
+                // Quitting writes the visible PDF's position before exit.
+                command(toPDF);
+                [viewer goToDestination:[[PDFDestination alloc] initWithPage:[viewer.document pageAtIndex:1]
+                    atPoint:NSMakePoint(0, 520)]];
+                [(id<NSApplicationDelegate>)NSApp.delegate applicationWillTerminate:
+                    [NSNotification notificationWithName:NSApplicationWillTerminateNotification object:NSApp]];
+                command(@"smoke-positions");
+                BOOL quit = [lastNotice isEqual:@"positions pending=0 saved=1"];
+                if (!queued || !flushed || !quit) {
+                    fprintf(stderr, "PDF position batching failed: %d %d %d\n", queued, flushed, quit);
+                    finishSmoke(45); return;
+                }
+                puts("PDF positions are batched in memory, flushed on demand and written on quit");
+                [viewer goToDestination:before];
+            }
             command(@"simulate-idle");
             BOOL protected = pages.count == 2 && viewer.superview == shell.content;
             command([NSString stringWithFormat:@"select\t%@\t%@", shell.wid,webID]);
@@ -1149,8 +1220,11 @@ static void checkPDF(ShellView *shell, NSView *original) {
                 fabs(viewer.scaleFactor - 1.5) < 0.01 &&
                 fabs(before.point.y - viewer.currentDestination.point.y) < 2;
             command([NSString stringWithFormat:@"select\t%@\t%@", shell.wid,webID]);
-            command(@"simulate-idle");
-            BOOL released = pages.count == 1 && shell.tabs.count == 2 && original.superview == shell.content;
+            // Memory pressure releases it 11 simulated seconds later, not 5 minutes.
+            command(@"idle");
+            BOOL early = pages.count == 2;
+            command(@"smoke-pressure");
+            BOOL released = early && pages.count == 1 && shell.tabs.count == 2 && original.superview == shell.content;
             command([NSString stringWithFormat:@"select\t%@\t%@", shell.wid,pdfID]);
             PDFView *restored = (PDFView *)shell.content.subviews.firstObject;
             opened = protected && released && [restored isKindOfClass:PDFView.class] && restored != viewer &&
@@ -1170,11 +1244,30 @@ static void checkPDF(ShellView *shell, NSView *original) {
             opened = opened && [replacement isKindOfClass:PDFView.class] && replacement.autoScales &&
                 [replacement.document indexForPage:replacement.currentDestination.page] == 0;
             NSString *formID = shell.selected;
+            // An unsaved field value and a text selection, as a student would leave them.
+            PDFDocument *formDoc = replacement.document;
+            PDFAnnotation *widget = nil;
+            for (PDFAnnotation *candidate in [formDoc pageAtIndex:0].annotations)
+                if ([candidate.widgetFieldType isEqual:PDFAnnotationWidgetSubtypeText]) widget = candidate;
+            widget.widgetStringValue = @"unsaved synthetic answer";
+            PDFSelection *chosen = [[formDoc pageAtIndex:0] selectionForRange:NSMakeRange(0, 4)];
+            replacement.currentSelection = chosen;
             command([NSString stringWithFormat:@"select\t%@\t%@", shell.wid,webID]);
             BrowserPage *form = nil;
             for (BrowserPage *candidate in pages.allValues)
                 if (candidate.view == replacement) form = candidate;
-            opened = opened && form && replacement.document && !pdf_eligible(form.load);
+            // Parked: rendering surfaces dropped, the document and its edits kept.
+            opened = opened && widget && chosen.string.length && form && !replacement.document &&
+                form.parkedDocument == formDoc && !pdf_eligible(form.load);
+            // Never released, by the idle deadline or under memory pressure.
+            command(@"simulate-idle");
+            command(@"smoke-pressure");
+            opened = opened && pages[@(form.load)] == form;
+            command([NSString stringWithFormat:@"select\t%@\t%@", shell.wid,formID]);
+            opened = opened && replacement.document == formDoc &&
+                [widget.widgetStringValue isEqual:@"unsaved synthetic answer"] &&
+                [replacement.currentSelection.string isEqual:chosen.string];
+            if (opened) puts("Form PDF parked and restored with its unsaved value and selection");
             command([NSString stringWithFormat:@"close\t%@\t%@", shell.wid,formID]);
         }
         [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
@@ -1280,6 +1373,18 @@ static void checkPDF(ShellView *shell, NSView *original) {
         [NSTimer scheduledTimerWithTimeInterval:2 repeats:YES block:^(NSTimer *timer) {
             for (BrowserPage *page in pages.allValues) backupTick(page, nil);
         }];
+        // Release eligible tabs early under memory pressure: one per event, then
+        // one per idle tick while it lasts. Busy and selected tabs never qualify.
+        static dispatch_source_t pressure;
+        pressure = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+            DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+            dispatch_get_main_queue());
+        dispatch_source_set_event_handler(pressure, ^{
+            unsigned long level = dispatch_source_get_data(pressure);
+            command(level & DISPATCH_MEMORYPRESSURE_CRITICAL ? @"pressure\tcritical" :
+                    level & DISPATCH_MEMORYPRESSURE_WARN ? @"pressure\twarn" : @"pressure\tnormal");
+        });
+        dispatch_resume(pressure);
         [NSTimer scheduledTimerWithTimeInterval:5 repeats:YES block:^(NSTimer *timer) {
             // Let detached WebKit processes idle. Only PDFs are release candidates.
             for (BrowserPage *page in pages.allValues)
