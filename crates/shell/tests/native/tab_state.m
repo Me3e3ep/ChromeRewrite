@@ -163,7 +163,7 @@ int main(void) {
     TabButton *reading=button(shell,@"1"), *problems=button(shell,@"4");
     assert(reading.loading && reading.throbber && reading.throbber.superview==reading);
     assert(NSEqualRects(reading.throbber.frame,reading.iconRect));
-    assert([liveThrobbers containsObject:reading.throbber] && throbberTimer.valid);
+    assert([liveThrobbers containsObject:reading.throbber]);
     assert([reading.accessibilityLabel isEqual:@"Reading, loading"]);
     assert(notes.unloaded && !notes.throbber);
     assert([notes.accessibilityLabel isEqual:@"Timer 2, unloaded to save memory"]);
@@ -172,6 +172,8 @@ int main(void) {
     NSRect audio=problems.audioRect;
     assert(NSWidth(audio)==16 && NSMaxX(audio)==NSMinX(problems.closeCircle)-4);
     spin(0.3);
+    // The timer runs exactly while the window is on screen.
+    assert(!!throbberTimer==!!(window.occlusionState & NSWindowOcclusionStateVisible));
     rep=render(reading);
     NSRect icon=reading.iconRect;
     BOOL (^blue)(NSColor *)=^BOOL(NSColor *c) { return c.blueComponent>0.75 && c.redComponent<0.7; };
@@ -219,6 +221,68 @@ int main(void) {
     assert(NSEqualRects(button(shell,@"2").throbber.frame,button(shell,@"2").iconRect));
     spin(0.4);
     save(shell,@"tab-states-narrow.png");
+
+    // Group chips keep their button through collapse and expand.
+    NSString *(^member)(int,NSString *,NSString *)=^NSString *(int id, NSString *collapsed, NSString *state) {
+        return [NSString stringWithFormat:@"%d|%@|%@|%@|%@|77|%@|%@",id,encode([NSString stringWithFormat:@"Member %d",id]),
+            encode(@"https://group.example.test/"),encode(@"Study"),encode(@"blue"),collapsed,state];
+    };
+    [shell apply:@[@"S",@"1",@"9",member(5,@"0",@"r"),member(6,@"0",@"r"),tab(9,@"Outside",@"r")]];
+    GroupButton *chip=nil;
+    for (NSView *v in shell.strip.subviews) if ([v isKindOfClass:GroupButton.class]) chip=(GroupButton *)v;
+    assert(chip && !chip.collapsed);
+    TabButton *outside=button(shell,@"9");
+    [shell apply:@[@"S",@"1",@"9",member(5,@"1",@"r"),member(6,@"1",@"r"),tab(9,@"Outside",@"r")]];
+    assert([shell.strip.subviews containsObject:chip] && chip.collapsed && !button(shell,@"5") && button(shell,@"9")==outside);
+    [shell apply:@[@"S",@"1",@"9",member(5,@"0",@"r"),member(6,@"0",@"r"),tab(9,@"Outside",@"r")]];
+    assert([shell.strip.subviews containsObject:chip] && !chip.collapsed && button(shell,@"5") && button(shell,@"9")==outside);
+
+    // The Tab groups menu stays open through loading and audio changes and
+    // closes when a title it lists changes.
+    [shell showGroups:(DropdownAnchor *)[shell viewWithTag:35]];
+    assert(shell.dropdown);
+    [shell apply:@[@"S",@"1",@"9",member(5,@"0",@"l"),member(6,@"0",@"ra"),tab(9,@"Outside",@"l")]];
+    assert(shell.dropdown);
+    [shell apply:@[@"S",@"1",@"9",member(5,@"0",@"l"),member(6,@"0",@"ra"),tab(9,@"Renamed",@"l")]];
+    assert(shell.dropdown);  // Tab 9 is not in a group, so the menu does not list it.
+    NSString *renamed=[member(6,@"0",@"ra") stringByReplacingOccurrencesOfString:encode(@"Member 6") withString:encode(@"Member six")];
+    [shell apply:@[@"S",@"1",@"9",member(5,@"0",@"l"),renamed,tab(9,@"Renamed",@"l")]];
+    assert(!shell.dropdown);
+
+    // The throbber timer stops while no visible window shows a throbber and
+    // resumes when the window returns.
+    assert(button(shell,@"5").throbber);
+    [window orderFront:nil]; spin(0.3);
+    if (window.occlusionState & NSWindowOcclusionStateVisible) {
+        fprintf(stderr,"throbber timer: checked pause and resume through window visibility\n");
+        assert(throbberTimer);
+        [window orderOut:nil]; spin(0.5);
+        assert(!(window.occlusionState & NSWindowOcclusionStateVisible) && !throbberTimer);
+        [window orderFront:nil]; spin(0.5);
+        assert(throbberTimer);
+    } else {
+        // Without window server visibility no timer may run at all.
+        fprintf(stderr,"throbber timer: window not visible to the window server, checked it stays off\n");
+        assert(!throbberTimer);
+    }
+
+    // Moving a tab to another window creates its button there, owned by that
+    // window, and leaves the source window's other buttons in place.
+    NSWindow *second=[[NSWindow alloc] initWithContentRect:NSMakeRect(40,40,900,400) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
+    second.releasedWhenClosed=NO;
+    ShellView *other=[[ShellView alloc] initWithFrame:second.contentView.bounds]; second.contentView=other;
+    [other layout];
+    [shell apply:@[@"S",@"1",@"1",tab(1,@"Reading",@"r"),tab(2,@"Notes",@"l"),tab(3,@"Lecture",@"r")]];
+    [other apply:@[@"S",@"2",@"4",tab(4,@"Problems",@"r")]];
+    TabButton *source=button(shell,@"2"), *stay=button(shell,@"3"), *dest=button(other,@"4");
+    [shell apply:@[@"S",@"1",@"1",tab(1,@"Reading",@"r"),tab(3,@"Lecture",@"r")]];
+    [other apply:@[@"S",@"2",@"2",tab(4,@"Problems",@"r"),tab(2,@"Notes",@"l")]];
+    TabButton *moved2=button(other,@"2");
+    assert(moved2 && moved2!=source && moved2.shell==other && moved2.active && moved2.loading && moved2.throbber);
+    assert(button(shell,@"3")==stay && button(other,@"4")==dest && !button(shell,@"2"));
+    action=moved2.accessibilityCustomActions.firstObject;
+    result=nil; assert(action.handler()); assert([result isEqual:@"close\t2\t2"]);
+    [second close];
 
     method_exchangeImplementations(original,replacement);
     [window close];

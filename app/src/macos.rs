@@ -39,7 +39,7 @@ unsafe extern "C" {
     fn browser_run(
         command: extern "C" fn(*const c_char),
         report: Report,
-        refresh: extern "C" fn(),
+        refresh: extern "C" fn() -> bool,
         draft: DraftAction,
         smoke: bool,
         rules: *const c_char,
@@ -653,8 +653,15 @@ extern "C" fn report(
 
 /// The native host coalesces page loading and playback changes into one call
 /// per run-loop turn. The shell redraws only the tabs whose state changed.
-extern "C" fn refresh() {
-    APP.with_borrow_mut(|app| app.render());
+/// Returns false while the coordinator is busy, and the host retries shortly.
+extern "C" fn refresh() -> bool {
+    APP.with(|app| match app.try_borrow_mut() {
+        Ok(mut app) => {
+            app.render();
+            true
+        }
+        Err(_) => false,
+    })
 }
 
 pub fn run() {

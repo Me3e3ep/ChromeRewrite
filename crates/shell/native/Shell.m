@@ -159,8 +159,9 @@ static void throbberArc(NSTimeInterval elapsed, CGFloat *start, CGFloat *end) {
     if (cycle%2==0) { *start=rotation; *end=rotation+minArc+travel*progress; }
     else { *start=rotation+travel*progress; *end=rotation+maxArc; }
 }
-// One 30 fps timer repaints only the throbber views of visible windows and
-// stops once no tab is loading.
+// One 30 fps timer repaints the throbbers of visible windows. It stops when
+// no visible window has one, including minimized, hidden and covered windows,
+// and restarts when a window with a throbber becomes visible again.
 @interface TabThrobber : NSView
 @property(nonatomic) NSTimeInterval startedAt;
 @end
@@ -170,22 +171,36 @@ static BOOL reduceMotion(void) { return NSWorkspace.sharedWorkspace.accessibilit
 @implementation TabThrobber
 -(BOOL)isFlipped { return YES; }
 -(NSView *)hitTest:(NSPoint)point { return nil; }
-+(void)tick:(NSTimer *)timer {
-    NSArray<TabThrobber *> *all=liveThrobbers.allObjects;
-    for (TabThrobber *t in all)
-        if (t.window.occlusionState & NSWindowOcclusionStateVisible && !t.hiddenOrHasHiddenAncestor) [t setNeedsDisplay:YES];
-    if (!all.count) { [throbberTimer invalidate]; throbberTimer=nil; }
+-(BOOL)onScreen {
+    return self.window && (self.window.occlusionState & NSWindowOcclusionStateVisible) && !self.hiddenOrHasHiddenAncestor;
 }
--(void)viewDidMoveToWindow {
-    [super viewDidMoveToWindow];
-    if (!self.window || reduceMotion()) { [liveThrobbers removeObject:self]; return; }
-    if (!liveThrobbers) liveThrobbers=[NSHashTable weakObjectsHashTable];
-    [liveThrobbers addObject:self];
-    if (!throbberTimer) {
++(void)updateTimer {
+    BOOL visible=NO;
+    for (TabThrobber *t in liveThrobbers.allObjects) if (t.onScreen) { visible=YES; break; }
+    if (visible && !throbberTimer) {
         throbberTimer=[NSTimer timerWithTimeInterval:1.0/30 target:TabThrobber.class selector:@selector(tick:) userInfo:nil repeats:YES];
         throbberTimer.tolerance=1.0/120;
         [NSRunLoop.mainRunLoop addTimer:throbberTimer forMode:NSRunLoopCommonModes];
+    } else if (!visible && throbberTimer) { [throbberTimer invalidate]; throbberTimer=nil; }
+}
++(void)tick:(NSTimer *)timer {
+    BOOL visible=NO;
+    for (TabThrobber *t in liveThrobbers.allObjects) if (t.onScreen) { visible=YES; [t setNeedsDisplay:YES]; }
+    if (!visible) [self updateTimer];
+}
+-(void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    static dispatch_once_t once;
+    dispatch_once(&once,^{
+        [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidChangeOcclusionStateNotification object:nil
+            queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) { [TabThrobber updateTimer]; }];
+    });
+    if (!self.window || reduceMotion()) [liveThrobbers removeObject:self];
+    else {
+        if (!liveThrobbers) liveThrobbers=[NSHashTable weakObjectsHashTable];
+        [liveThrobbers addObject:self];
     }
+    [TabThrobber updateTimer];
 }
 -(void)drawRect:(NSRect)dirty {
     CGFloat start=270, end=540;
@@ -1314,7 +1329,7 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
     }
     TabButton *hovered=self.hoverTab;
     NSRect hoveredFrame=hovered.frame;
-    NSString *hoveredTitle=hovered.title;
+    NSString *hoveredTitle=hovered.title, *hoveredURL=hovered.url;
     CGFloat available=NSWidth(self.viewport.bounds);
     NSUInteger visible=0; CGFloat headers=0;
     NSString *previous=@"";
@@ -1370,8 +1385,9 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
         [views addObject:b]; i++; x+=width;
     }
     if (![self.strip.subviews isEqualToArray:views]) self.strip.subviews=views;
-    // Keep an open hover card unless its tab moved, changed or went away.
-    if (hovered && (hovered.superview!=self.strip || !NSEqualRects(hovered.frame,hoveredFrame) || ![hovered.title isEqual:hoveredTitle]))
+    // Keep an open hover card unless its tab moved, changed title or site, or went away.
+    if (hovered && (hovered.superview!=self.strip || !NSEqualRects(hovered.frame,hoveredFrame) ||
+                    ![hovered.title isEqual:hoveredTitle] || ![hovered.url isEqual:hoveredURL]))
         [self dismissHover];
     if (selected && (resized || !NSEqualRects(selected.frame,self.previousSelection) || ![self.lastVisibleSelection isEqual:self.selected]))
     {
@@ -1383,6 +1399,13 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
     [self updateChipVisibility:nil];
     self.previousSelection=selected.frame;
     self.lastVisibleSelection=self.selected;
+}
+// The Tab groups menu lists grouped tabs' IDs and titles under each group's
+// name and color. Loading, audio, address and ungrouped-tab changes leave it open.
+static NSArray *groupMenuFields(NSArray *tabs) {
+    NSMutableArray *fields=[NSMutableArray arrayWithCapacity:tabs.count];
+    for (NSArray *t in tabs) if ([t[5] length]) [fields addObject:@[t[0],t[1],t[3],t[4],t[5]]];
+    return fields;
 }
 -(void)apply:(NSArray *)p {
     // The host re-sends every window after any change. An identical snapshot
@@ -1411,7 +1434,7 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
         else if (f.count==5) [tabs addObject:@[f[0],decode(f[1]),decode(f[2]),decode(f[3]),decode(f[4]),@"",@"0"]];
     }
     if (![old isEqual:self.selected]) { [self closeFind]; [self hideSuggestions]; }
-    if (self.dropdown.anchor.tag==35 && (![old isEqual:self.selected] || ![oldTabs isEqual:tabs]))
+    if (self.dropdown.anchor.tag==35 && (![old isEqual:self.selected] || ![groupMenuFields(oldTabs) isEqual:groupMenuFields(tabs)]))
         [self.dropdown removeFromSuperview];
     self.tabs=tabs;
     if ([old isEqual:self.selected]) {
