@@ -87,6 +87,9 @@ int main(void) {
 
     NSWindow *window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,1100,400) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
     window.releasedWhenClosed=NO;
+    // The pixel checks below use the dark palette (Theme.h), whatever the
+    // system appearance is.
+    window.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     ShellView *shell=[[ShellView alloc] initWithFrame:window.contentView.bounds]; window.contentView=shell;
     [window orderFront:nil];
     [shell layout];
@@ -122,10 +125,11 @@ int main(void) {
     };
     // Sample the top of the circle, clear of the glyph's arms.
     NSColor *ring=at(NSMidX(circle),NSMinY(circle)+2), *corner=at(NSMinX(circle)+0.5,NSMinY(circle)+0.5);
-    // Offscreen rendering converts color spaces, so check for an opaque
-    // neutral fill rather than the exact 75/255 component.
-    assert(ring.alphaComponent>0.9 && fabs(ring.redComponent-ring.blueComponent)<0.02 && ring.redComponent>0.2 && ring.redComponent<0.5);
-    assert(corner.alphaComponent<0.1);
+    // ThemePressed is a translucent neutral overlay (0x1E alpha). Offscreen
+    // rendering converts color spaces, so check for a faint neutral fill
+    // rather than exact components.
+    assert(ring.alphaComponent>0.06 && ring.alphaComponent<0.3 && fabs(ring.redComponent-ring.blueComponent)<0.02);
+    assert(corner.alphaComponent<ring.alphaComponent/2);
     notes.closeHovered=NO;
     // Clicking the inactive tab's close circle closes it without selecting it.
     clickAt(notes,notes.closeCenter);
