@@ -226,20 +226,24 @@ static BOOL LinkRelated(BrowserPage *page) {
     linkAdopted = nil;
     return child;
 }
-// window.close() from a script-opened page closes its tab, as in Chrome.
-- (void)webViewDidClose:(WKWebView *)web {
-    if (pages[@(self.load)] != self || self.view != web) return;
+// Resolve ownership at dispatch time. A move may change the window, while
+// a typed navigation can reuse the same view and tab with a new load ID.
+- (void)closeLinkedView:(WKWebView *)web forLoad:(uint64_t)load {
+    if (pages[@(load)] != self || self.load != load || self.view != web) return;
     NSString *tab = @(self.tab).stringValue;
     for (NSWindow *w in windows.allValues) {
         ShellView *shell = (ShellView *)w.contentView;
         if (![shell isKindOfClass:ShellView.class]) continue;
         for (NSArray *t in shell.tabs) {
             if (![t.firstObject isEqual:tab]) continue;
-            NSString *line = [NSString stringWithFormat:@"close\t%@\t%@", shell.wid, tab];
-            dispatch_async(dispatch_get_main_queue(), ^{ command(line); });
+            command([NSString stringWithFormat:@"close\t%@\t%@", shell.wid, tab]);
             return;
         }
     }
+}
+- (void)webViewDidClose:(WKWebView *)web {
+    uint64_t load = self.load;
+    dispatch_async(dispatch_get_main_queue(), ^{ [self closeLinkedView:web forLoad:load]; });
 }
 @end
 
@@ -455,6 +459,11 @@ static void LinksSmoke(ShellView *shell) {
                                       [popup evaluateJavaScript:@"String(!!window.opener)" completionHandler:^(id hasOpener, NSError *error) {
                                         if (![hasOpener isEqual:@"true"] || !LinkRelated(child) || !LinkRelated(page)) {
                                           linkFail(84, @"popup lost its opener or is unloadable"); return;
+                                        }
+                                        // A queued close for a previous load must leave this tab intact.
+                                        [child closeLinkedView:popup forLoad:child.load - 1];
+                                        if (pages[@(child.load)] != child) {
+                                            linkFail(84, @"stale popup close affected current load"); return;
                                         }
                                         [popup evaluateJavaScript:@"window.close()" completionHandler:nil];
                                         expect = @"/blank /a /b /c";

@@ -186,7 +186,7 @@ impl Tabs {
         let tab = self.insert_page(w, pos, url, group, e);
         self.openers.insert(tab, opener);
         if d == Disposition::ForegroundTab {
-            self.windows.get_mut(&w).unwrap().selected = Some(tab);
+            self.select(w, tab, e);
         }
     }
     fn remove_tab(

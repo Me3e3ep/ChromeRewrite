@@ -650,3 +650,36 @@ fn closing_an_opener_hands_its_tabs_to_its_own_opener() {
     b.command(Command::CloseTab(w, c2));
     assert_eq!(selected(&b, w), a);
 }
+
+#[test]
+fn only_foreground_links_expand_a_collapsed_opener_group() {
+    let (mut b, w, opener) = setup();
+    b.command(Command::NewTab(w));
+    let other = selected(&b, w);
+    b.command(Command::SetGroup(
+        w,
+        vec![opener],
+        "Study".into(),
+        "blue".into(),
+    ));
+    let group = b.window(w).unwrap().groups[0].id;
+    b.command(Command::CollapseGroup(w, group, true));
+
+    open(
+        &mut b,
+        opener,
+        "https://a.test/bg",
+        Disposition::BackgroundTab,
+    );
+    assert_eq!(selected(&b, w), other);
+    assert!(b.window(w).unwrap().groups[0].collapsed);
+
+    let (child, _) = open(
+        &mut b,
+        opener,
+        "https://a.test/fg",
+        Disposition::ForegroundTab,
+    );
+    assert_eq!(selected(&b, w), child);
+    assert!(!b.window(w).unwrap().groups[0].collapsed);
+}
