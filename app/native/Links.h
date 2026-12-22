@@ -506,10 +506,16 @@ static BOOL LinkSmokeOnce(void) {
     static BOOL started;
     if (started) return NO;
     started = YES;
+    // Run in a fresh window. Earlier stages leave several windows whose
+    // dictionary order and selected tabs vary, and a new tab opens next to
+    // the selected one, which would break the expected strip suffixes.
+    NSSet *before = [NSSet setWithArray:windows.allKeys];
+    command(@"window");
     ShellView *shell = nil;
-    for (NSWindow *w in windows.allValues)
-        if ([w.contentView isKindOfClass:ShellView.class]) shell = (ShellView *)w.contentView;
-    if (!shell) return NO;
+    for (NSString *wid in windows)
+        if (![before containsObject:wid] && [windows[wid].contentView isKindOfClass:ShellView.class])
+            shell = (ShellView *)windows[wid].contentView;
+    if (!shell) { linkFail(99, @"no fresh window"); return YES; }
     LinksSmoke(shell);
     return YES;
 }
