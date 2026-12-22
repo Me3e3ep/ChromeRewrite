@@ -4,6 +4,7 @@
 // Built and run by app/tests/keyboard.rs.
 #import "Shell.h"
 #import "MainMenu.h"
+#import "LossyUTF8.h"
 #import <WebKit/WebKit.h>
 #include <assert.h>
 #include <unistd.h>
@@ -13,7 +14,7 @@ static void record(const char *line) { [commands addObject:@(line)]; }
 static void waitUntil(NSString *what, BOOL (^ready)(void)) {
     NSDate *end=[NSDate dateWithTimeIntervalSinceNow:8];
     while (!ready() && end.timeIntervalSinceNow>0) CFRunLoopRunInMode(kCFRunLoopDefaultMode,0.02,true);
-    if (!ready()) { fprintf(stderr,"Timed out: %s\n",what.UTF8String); exit(1); }
+    if (!ready()) { fprintf(stderr,"Timed out: %s\n",LossyUTF8(what)); exit(1); }
 }
 static id js(WKWebView *web, NSString *source) {
     __block BOOL done=NO;

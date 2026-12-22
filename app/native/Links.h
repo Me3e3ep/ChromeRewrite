@@ -18,7 +18,7 @@ static BOOL LinkWebURL(NSURL *url) {
 
 // open <opener tab> <hex url> <bg|fg|win>, parsed by shell::parse_command.
 static NSString *LinkLine(uint64_t tab, NSString *url, NSString *disposition) {
-    NSData *data = [url dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+    NSData *data = LossyUTF8Data(url);
     NSMutableString *line = [NSMutableString stringWithFormat:@"open\t%llu\t", tab];
     const unsigned char *bytes = data.bytes;
     for (NSUInteger i = 0; i < data.length; i++) [line appendFormat:@"%02x", bytes[i]];
@@ -250,7 +250,7 @@ static BOOL linkTest; // checkSmoke ignores visits while this stage runs
 
 static void linkFail(int code, NSString *why) {
     linkTest = NO;
-    fprintf(stderr, "Link check %d failed: %s\n", code, why.UTF8String);
+    fprintf(stderr, "Link check %d failed: %s\n", code, LossyUTF8(why));
     finishSmoke(code);
 }
 static void linkWait(BOOL (^ready)(void), double seconds, int code, NSString *what, dispatch_block_t then) {
