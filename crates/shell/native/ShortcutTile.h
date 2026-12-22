@@ -18,18 +18,18 @@
 -(void)drawRect:(NSRect)dirty {
     CGFloat w=NSWidth(self.bounds);
     if (self.hovered || self.highlighted || self.window.firstResponder==self) {
-        [shade(67,67,67) setFill];
+        [ThemeColor(ThemeTileHover) setFill];
         [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds,3,2) xRadius:10 yRadius:10] fill];
     }
-    [shade(43,43,43) setFill];
+    [ThemeColor(ThemeTile) setFill];
     [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(w/2-24,6,48,48)] fill];
     NSString *mark=self.addTile ? @"+" : (self.shortcutName.length ? [[self.shortcutName substringWithRange:[self.shortcutName rangeOfComposedCharacterSequenceAtIndex:0]] uppercaseString] : @"•");
-    NSDictionary *icon=@{NSFontAttributeName:[NSFont systemFontOfSize:self.addTile ? 25 : 20 weight:NSFontWeightMedium],NSForegroundColorAttributeName:NSColor.whiteColor};
+    NSDictionary *icon=@{NSFontAttributeName:[NSFont systemFontOfSize:self.addTile ? 25 : 20 weight:NSFontWeightMedium],NSForegroundColorAttributeName:ThemeColor(ThemeTitleActive)};
     NSSize size=[mark sizeWithAttributes:icon];
     [mark drawAtPoint:NSMakePoint((w-size.width)/2,30-size.height/2) withAttributes:icon];
     NSMutableParagraphStyle *style=[NSMutableParagraphStyle new];
     style.alignment=NSTextAlignmentCenter; style.lineBreakMode=NSLineBreakByTruncatingTail;
-    NSDictionary *attrs=@{NSFontAttributeName:[NSFont systemFontOfSize:13],NSForegroundColorAttributeName:NSColor.whiteColor,NSParagraphStyleAttributeName:style};
+    NSDictionary *attrs=@{NSFontAttributeName:[NSFont systemFontOfSize:13],NSForegroundColorAttributeName:ThemeColor(ThemeTitleActive),NSParagraphStyleAttributeName:style};
     [(self.addTile ? @"Add shortcut" : self.shortcutName ?: @"") drawWithRect:NSMakeRect(4,63,w-8,20)
         options:NSStringDrawingTruncatesLastVisibleLine attributes:attrs];
 }

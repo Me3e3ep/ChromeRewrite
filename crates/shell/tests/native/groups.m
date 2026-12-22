@@ -15,12 +15,16 @@ static void preview(ShellView *shell, NSString *path) {
     if ([path hasSuffix:@"groups-expanded.png"]) {
         CGFloat scale=rep.pixelsWide/NSWidth(shell.bounds);
         // The inactive member has a blue baseline, the active member an open base.
-        NSColor *line=[rep colorAtX:500*scale y:39*scale];
-        NSColor *top=[rep colorAtX:500*scale y:8*scale];
-        NSColor *curve=[rep colorAtX:300*scale y:7*scale];
-        NSColor *base=[rep colorAtX:300*scale y:39*scale];
-        assert(line.blueComponent>0.8 && top.blueComponent<0.3);
-        assert(curve.blueComponent>0.8 && base.blueComponent<0.3);
+        // Blue in both appearances; the strip and toolbar are neutral grays.
+        NSColorSpace *srgb=NSColorSpace.sRGBColorSpace;
+        NSColor *line=[[rep colorAtX:500*scale y:39*scale] colorUsingColorSpace:srgb];
+        NSColor *top=[[rep colorAtX:500*scale y:8*scale] colorUsingColorSpace:srgb];
+        NSColor *curve=[[rep colorAtX:300*scale y:7*scale] colorUsingColorSpace:srgb];
+        NSColor *base=[[rep colorAtX:300*scale y:39*scale] colorUsingColorSpace:srgb];
+        BOOL (^blue)(NSColor *)=^BOOL(NSColor *c) { return c.blueComponent>0.8 && c.blueComponent-c.redComponent>0.3; };
+        BOOL (^neutral)(NSColor *)=^BOOL(NSColor *c) { return fabs(c.blueComponent-c.redComponent)<0.06; };
+        assert(blue(line) && neutral(top));
+        assert(blue(curve) && neutral(base));
     }
     NSData *png=[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
     assert([png writeToFile:path atomically:YES]);

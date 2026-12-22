@@ -198,14 +198,14 @@ int main(void) {
                 NSURLComponents *parts=[NSURLComponents componentsWithString:url];
                 NSRange host=parts.rangeOfHost;
                 NSColor *color=[shell.address.attributedStringValue attribute:NSForegroundColorAttributeName atIndex:host.location effectiveRange:NULL];
-                assert([color isEqual:NSColor.whiteColor]);
+                assert([color isEqual:ThemeColor(ThemeOmniboxText)]);
                 NSColor *scheme=[shell.address.attributedStringValue attribute:NSForegroundColorAttributeName atIndex:0 effectiveRange:NULL];
-                assert(![scheme isEqual:NSColor.whiteColor]);
+                assert(![scheme isEqual:ThemeColor(ThemeOmniboxText)]);
             }
             shell.address.stringValue=@"about:blank";
             [shell styleAddress];
             NSColor *reset=[shell.address.attributedStringValue attribute:NSForegroundColorAttributeName atIndex:0 effectiveRange:NULL];
-            assert([reset isEqual:NSColor.whiteColor]);
+            assert([reset isEqual:ThemeColor(ThemeOmniboxText)]);
             assert(shell.address.placeholderAttributedString.length>0);
             NSColor *hintColor=[shell.address.placeholderAttributedString attribute:NSForegroundColorAttributeName atIndex:0 effectiveRange:NULL];
             assert(hintColor != nil);

@@ -1,5 +1,6 @@
 // Included once by Shell.m. The host supplies items and a cancel action.
 #import "DownloadList.h"
+#import "Theme.h"
 
 @implementation DownloadItem
 @end
@@ -37,9 +38,9 @@ NSString *DownloadStatus(DownloadItem *item) {
 @implementation DownloadPanel
 - (BOOL)isFlipped { return YES; }
 - (void)drawRect:(NSRect)dirty {
-    [NSColor.whiteColor setFill];
+    [ThemeColor(ThemePopup) setFill];
     NSRectFill(dirty);
-    [[NSColor colorWithWhite:0.88 alpha:1] setFill];
+    [ThemeColor(ThemePopupDivider) setFill];
     NSRectFill(NSMakeRect(0,43,NSWidth(self.bounds),1));
     NSRectFill(NSMakeRect(0,NSHeight(self.bounds)-45,NSWidth(self.bounds),1));
 }
@@ -56,7 +57,6 @@ static const NSUInteger DownloadVisibleRows=5;
 }
 - (void)loadView {
     DownloadPanel *panel=[[DownloadPanel alloc] initWithFrame:NSMakeRect(0,0,DownloadWidth,DownloadChrome+DownloadRow)];
-    panel.appearance=[NSAppearance appearanceNamed:NSAppearanceNameAqua];
     self.view=panel;
     NSTextField *title=[NSTextField labelWithString:@"Downloads"];
     title.font=[NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
@@ -95,7 +95,7 @@ static const NSUInteger DownloadVisibleRows=5;
     b.image=[NSImage imageWithSystemSymbolName:name accessibilityDescription:label];
     b.imagePosition=NSImageOnly;
     b.bordered=NO;
-    b.contentTintColor=[NSColor colorWithWhite:0.3 alpha:1];
+    b.contentTintColor=ThemeColor(ThemeIcon);
     b.toolTip=label;
     b.accessibilityLabel=label;
     b.identifier=identifier;

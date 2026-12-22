@@ -3,12 +3,14 @@
 // Template symbols drawn directly into a custom button receive no automatic tint.
 static NSImage *dropdownIcon(NSString *name) {
     NSImage *symbol=[NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
-    return [NSImage imageWithSize:NSMakeSize(16,16) flipped:NO drawingHandler:^BOOL(NSRect rect) {
+    NSImage *icon=[NSImage imageWithSize:NSMakeSize(16,16) flipped:NO drawingHandler:^BOOL(NSRect rect) {
         [symbol drawInRect:rect];
-        [shade(193,199,200) setFill];
+        [ThemeColor(ThemeMenuIcon) setFill];
         NSRectFillUsingOperation(rect,NSCompositingOperationSourceIn);
         return YES;
     }];
+    icon.cacheMode=NSImageCacheNever;
+    return icon;
 }
 @interface DropdownAnchor : NSButton
 @property(nonatomic) BOOL hovered, menuOpen;
@@ -24,7 +26,7 @@ static NSImage *dropdownIcon(NSString *name) {
 -(void)mouseExited:(NSEvent *)event { self.hovered=NO; self.needsDisplay=YES; }
 -(void)drawRect:(NSRect)dirty {
     if (self.hovered || self.menuOpen || self.highlighted) {
-        [shade(79,79,79) setFill];
+        [ThemeColor(ThemeAnchorHover) setFill];
         [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(NSMidX(self.bounds)-14,NSMidY(self.bounds)-14,28,28)] fill];
     }
     [super drawRect:dirty];
@@ -61,10 +63,10 @@ static NSImage *dropdownIcon(NSString *name) {
 }
 -(void)drawRect:(NSRect)dirty {
     if (self.dropdown.highlight==self || self.highlighted) {
-        [shade(46,51,52) setFill]; NSRectFill(self.bounds);
+        [ThemeColor(ThemeMenuHover) setFill]; NSRectFillUsingOperation(self.bounds,NSCompositingOperationSourceOver);
     }
     CGFloat center=NSMidY(self.bounds);
-    NSColor *ink=shade(222,224,225);
+    NSColor *ink=ThemeColor(ThemeMenuText);
     NSDictionary *style=@{NSFontAttributeName:[NSFont systemFontOfSize:13],NSForegroundColorAttributeName:ink};
     if (self.item.image) {
         CGFloat size=self.item.submenu ? 13 : 16;
@@ -87,6 +89,11 @@ static NSImage *dropdownIcon(NSString *name) {
 @end
 
 @implementation ToolbarDropdown
+-(void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    if (self.layer.borderWidth>0) self.layer.borderColor=ThemeCGColor(ThemePopupEdge,self);
+    for (DropdownRow *row in self.rows) row.needsDisplay=YES;
+}
 -(void)viewDidMoveToSuperview {
     [super viewDidMoveToSuperview];
     self.anchor.menuOpen=self.superview!=nil;
@@ -118,8 +125,8 @@ static NSImage *dropdownIcon(NSString *name) {
     NSMutableArray *rows=[NSMutableArray array];
     for (NSMenuItem *item in items) {
         if (item.separatorItem) {
-            NSView *line=[[NSView alloc] initWithFrame:NSMakeRect(0,y+5,width,1)];
-            line.wantsLayer=YES; line.layer.backgroundColor=shade(64,85,89).CGColor;
+            ThemeFillView *line=[[ThemeFillView alloc] initWithFrame:NSMakeRect(0,y+5,width,1)];
+            line.wantsLayer=YES; line.fill=ThemeMenuSeparator;
             [doc addSubview:line]; y+=14;
             continue;
         }

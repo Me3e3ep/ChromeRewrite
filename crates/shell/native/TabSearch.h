@@ -34,12 +34,12 @@
 @implementation SearchBody
 -(BOOL)isOpaque { return YES; }
 -(void)drawRect:(NSRect)rect {
-    [shade(42,43,46) setFill]; NSRectFill(rect);
+    [ThemeColor(ThemePopup) setFill]; NSRectFill(rect);
     NSRect pill=NSMakeRect(14,NSHeight(self.bounds)-75,NSWidth(self.bounds)-28,34);
-    [[shade(57,59,63) colorWithAlphaComponent:1] setFill];
+    [ThemeColor(ThemePopupField) setFill];
     NSBezierPath *path=[NSBezierPath bezierPathWithRoundedRect:pill xRadius:17 yRadius:17];
     [path fill];
-    [shade(110,116,124) setStroke]; path.lineWidth=1; [path stroke];
+    [ThemeColor(ThemePopupDivider) setStroke]; path.lineWidth=1; [path stroke];
 }
 @end
 @interface SearchDocument : NSView
@@ -66,7 +66,7 @@
 }
 -(void)drawRect:(NSRect)rect {
     if (self.highlightedRow) {
-        [[NSColor colorWithWhite:0.29 alpha:1] setFill];
+        [ThemeColor(ThemePressed) setFill];
         [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds,3,1) xRadius:7 yRadius:7] fill];
     }
 }
@@ -130,18 +130,16 @@ static NSTextField *searchLabel(NSString *value, CGFloat size, NSColor *color, B
     CGFloat height=90+MIN(260,MAX(72,self.shell.tabs.count*48+8));
     NSViewController *vc=[NSViewController new];
     NSView *body=[[SearchBody alloc] initWithFrame:NSMakeRect(0,0,width,height)];
-    body.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     vc.view=body;
-    NSTextField *heading=searchLabel(@"Search tabs",15,NSColor.labelColor,YES);
+    NSTextField *heading=searchLabel(@"Search tabs",15,ThemeColor(ThemePopupText),YES);
     heading.frame=NSMakeRect(16,height-35,width-32,22); [body addSubview:heading];
     self.field=[[CenteredSearchField alloc] initWithFrame:NSMakeRect(22,height-72,width-44,28)];
-    self.field.appearance=body.appearance;
     self.field.bezeled=NO;
     self.field.drawsBackground=NO;
-    self.field.textColor=NSColor.whiteColor;
+    self.field.textColor=ThemeColor(ThemePopupText);
     self.field.placeholderAttributedString=[[NSAttributedString alloc]
         initWithString:@"Search tabs by title or site"
-        attributes:@{NSForegroundColorAttributeName:shade(180,185,193),
+        attributes:@{NSForegroundColorAttributeName:ThemeColor(ThemePopupSecondary),
                      NSFontAttributeName:[NSFont systemFontOfSize:13]}];
     self.field.font=[NSFont systemFontOfSize:13];
     self.field.delegate=self;
@@ -156,12 +154,12 @@ static NSTextField *searchLabel(NSString *value, CGFloat size, NSColor *color, B
     self.scroll.autoresizingMask=NSViewWidthSizable|NSViewHeightSizable;
     self.document=[[SearchDocument alloc] initWithFrame:NSMakeRect(0,0,width-16,260)];
     self.scroll.documentView=self.document; [body addSubview:self.scroll];
-    self.empty=searchLabel(@"No matching tabs",13,NSColor.secondaryLabelColor,NO);
+    self.empty=searchLabel(@"No matching tabs",13,ThemeColor(ThemePopupSecondary),NO);
     self.empty.alignment=NSTextAlignmentCenter;
     self.empty.frame=NSMakeRect(10,110,width-36,24);
     [self.document addSubview:self.empty];
     self.popover=[NSPopover new];
-    self.popover.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    // No fixed appearance: the popover follows its anchor's window, live.
     self.popover.behavior=NSPopoverBehaviorTransient;
     self.popover.delegate=self;
     self.popover.contentViewController=vc;
@@ -192,13 +190,13 @@ static NSTextField *searchLabel(NSString *value, CGFloat size, NSColor *color, B
         row.icon.imageScaling=NSImageScaleProportionallyUpOrDown;
         [row addSubview:row.icon];
         CGFloat right=[tab[0] isEqual:self.shell.selected] ? 30 : 8;
-        row.caption=searchLabel(title,13,NSColor.labelColor,YES);
+        row.caption=searchLabel(title,13,ThemeColor(ThemePopupText),YES);
         row.caption.frame=NSMakeRect(42,6,MAX(20,width-42-right),18);
         [row addSubview:row.caption];
         NSString *group=[(NSString *)tab[3] length] ? hoverTitle(tab[3],@"Tab group",nil) : nil;
         NSString *subtitle=host.length ? host : @"New Tab";
         if (group.length) subtitle=[NSString stringWithFormat:@"%@ · %@",subtitle,group];
-        row.hostLabel=searchLabel(subtitle,11,NSColor.secondaryLabelColor,NO);
+        row.hostLabel=searchLabel(subtitle,11,ThemeColor(ThemePopupSecondary),NO);
         row.hostLabel.frame=NSMakeRect(42,25,MAX(20,width-42-right),16);
         [row addSubview:row.hostLabel];
         if ([tab[0] isEqual:self.shell.selected]) {
