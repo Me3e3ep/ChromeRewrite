@@ -355,10 +355,11 @@ static const CGFloat TabCloseSize=16, TabClosePadding=12, TabCloseMinimumWidth=6
 // Chromium tab.cc places the alert indicator left of the close button,
 // separated by kTabAfterTitlePadding (4); kTabAlertIndicatorIconWidth is 16.
 -(NSRect)audioRect {
-    if (!self.audible || NSWidth(self.bounds)<TabCloseMinimumWidth) return NSZeroRect;
-    NSRect circle=self.closeCircle;
-    CGFloat right=NSIsEmptyRect(circle) ? NSWidth(self.bounds)-13 : NSMinX(circle)-4;
-    return NSMakeRect(right-16,8,16,16);
+    if (!self.audible || NSIsEmptyRect(self.closeCircle)) return NSZeroRect;
+    CGFloat left=NSMinX(self.closeCircle)-4-16;
+    // Keep a 4-point gap from the favicon or loading spinner on compact tabs.
+    if (left<NSMaxX(self.iconRect)+4) return NSZeroRect;
+    return NSMakeRect(left,8,16,16);
 }
 -(void)updateThrobber {
     if (self.loading && !self.throbber) {
