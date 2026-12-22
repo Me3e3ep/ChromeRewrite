@@ -167,3 +167,61 @@ fn native_menu_events() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_tab_state() {
+    let _appkit_guard = APPKIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("shell-tab-state-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let exe = dir.join("tab-state");
+    assert!(std::process::Command::new("xcrun")
+        .args(["clang", "-fobjc-arc", "-fblocks", "-framework", "AppKit"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native/tab_state.m"
+        ))
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .unwrap()
+        .success());
+    let output = std::process::Command::new(exe).output().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Timing only, so it never fails on speed. Run with
+/// `cargo test -p shell --test native native_strip_bench -- --ignored --nocapture`.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore]
+fn native_strip_bench() {
+    let _appkit_guard = APPKIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("shell-strip-bench-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let exe = dir.join("strip-bench");
+    assert!(std::process::Command::new("xcrun")
+        .args(["clang", "-fobjc-arc", "-fblocks", "-framework", "AppKit"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native/strip_bench.m"
+        ))
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .unwrap()
+        .success());
+    let output = std::process::Command::new(exe)
+        .arg("--state")
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    print!("{}", String::from_utf8_lossy(&output.stdout));
+    assert!(output.status.success());
+}

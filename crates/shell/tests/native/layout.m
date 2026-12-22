@@ -290,8 +290,9 @@ int main(void) {
         assert(NSIsEmptyRect(tab.closeRect));
         [tab setFrameSize:NSMakeSize(232,34)];
         assert(NSPointInRect(NSMakePoint(210,17),tab.closeRect));
+        // Inactive tabs keep the close button without hover, like Chrome.
         tab.hovered=NO;
-        assert(NSIsEmptyRect(tab.closeRect));
+        assert(NSPointInRect(NSMakePoint(210,17),tab.closeRect));
 
         // Supply one shortcut in memory without changing the user's defaults.
         [NSUserDefaults.standardUserDefaults setVolatileDomain:@{
