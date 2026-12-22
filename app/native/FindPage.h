@@ -5,6 +5,8 @@
 @property(nonatomic,weak) PDFDocument *document;
 @property(nonatomic,strong) NSMutableArray<PDFSelection *> *matches;
 @property(nonatomic) NSInteger index;
+@property(nonatomic,weak) PDFSelection *highlight;
+@property(nonatomic,copy) NSString *highlightText;
 @property(nonatomic,copy) void (^result)(BOOL);
 -(void)clear;
 -(void)search:(NSString *)query direction:(NSInteger)direction result:(void (^)(BOOL))result;
@@ -14,17 +16,27 @@
     [NSNotificationCenter.defaultCenter removeObserver:self];
     [self.shell setFindLimitReached:NO];
     [self.document cancelFindString];
-    [self.view setCurrentSelection:nil animate:NO];
+    // The user may have selected different text while Find was still open.
+    if (self.highlight && self.view.currentSelection == self.highlight &&
+        [self.highlight.string isEqual:self.highlightText])
+        [self.view setCurrentSelection:nil animate:NO];
+    self.highlight=nil; self.highlightText=nil;
     self.document=nil; self.matches=nil; self.result=nil;
 }
 -(void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self]; }
+-(void)highlightMatch:(PDFSelection *)selection {
+    [self.view setCurrentSelection:selection animate:YES];
+    self.highlight=self.view.currentSelection;
+    self.highlightText=self.highlight.string;
+    [self.view scrollSelectionToVisible:nil];
+}
 -(void)found:(NSNotification *)note {
     PDFSelection *selection=note.userInfo[PDFDocumentFoundSelectionKey];
     if (!selection || self.matches.count>=2000) return;
     [self.matches addObject:selection];
     if (self.matches.count==2000) [self.shell setFindLimitReached:YES];
     if (self.matches.count==1) {
-        [self.view setCurrentSelection:selection animate:YES]; [self.view scrollSelectionToVisible:nil];
+        [self highlightMatch:selection];
         if (self.result) self.result(YES);
     }
 }
@@ -37,7 +49,7 @@
         NSInteger count=self.matches.count;
         self.index=(self.index+direction+count)%count;
         PDFSelection *selection=self.matches[self.index];
-        [self.view setCurrentSelection:selection animate:YES]; [self.view scrollSelectionToVisible:nil]; result(YES); return;
+        [self highlightMatch:selection]; result(YES); return;
     }
     PDFView *view=self.view;
     [self clear]; self.view=view; self.document=view.document;
