@@ -4,6 +4,12 @@ Check [current progress and next steps](progress.md) before starting work. See t
 
 ## Run the macOS prototype
 
+On Apple silicon, [download the Find in Page preview](https://github.com/Me3e3ep/ChromeRewrite/releases/download/macos-preview-3e8ab6f/ChromeRewrite-macOS-arm64.zip). Unzip it and move ChromeRewrite.app to Applications or the project folder. For a Desktop shortcut, select the app in Finder, press ⌘L to create an alias, then drag the alias to your Desktop.
+
+This preview is a snapshot of `3e8ab6f` and does not update with Git pulls. It is ad-hoc signed and lacks Apple notarization, so macOS may block it.
+
+### Build from source
+
 Use stable Rust and Apple's Command Line Tools. Run `source "$HOME/.cargo/env"` if needed, then run `cargo run --locked -p browser`. Other platforms retain the headless example.
 
 Press ⌘L to enter an HTTP or HTTPS address. Bare domains use HTTPS and search terms go to Google. Press ⌘O to open a local PDF in a new tab. Try ⌘T, ⌘W, ⇧⌘T and ⌘N. Typing a web address loads it in the current WebKit view, so back and forward history is kept. A server redirect adds one entry. If a page cannot load or its web process stops, the view stays and shows an error page with Reload. Reload retries the failed address. Back returns to the previous page. Moving between a webpage, a PDF and the new tab page still starts a new history.
