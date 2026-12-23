@@ -67,52 +67,75 @@
 // counts the same text in an isolated world, so pages can neither see nor
 // alter it. It follows WebKit's matching (checked 2026-12-23 against WebKit's
 // own results, see FindPageTest.m): case-insensitive; an unaccented query
-// matches accented text ("cafe" finds "café") but an accented one needs the
-// accent; curly and straight quotes match; compatibility forms fold ("ﬁ").
-// Visible text joins within a block and breaks between blocks; whitespace
-// runs collapse; text fields, then same-origin frames, are searched after
-// the page as WebKit does. Closed <details> and hidden text are skipped.
-// Shadow roots and cross-origin frames are not counted: the ordinal is then
-// 0 (unknown) when the selection is outside the counted text.
-// The folded text is cached until the DOM changes, so Next and Previous only
-// locate the selection. Building it is linear in the text length.
+// matches accented and related letters ("cafe" finds "café", "so" finds "sø",
+// "ss" finds "ß", "ae" finds "æ") but a query using them needs them exactly;
+// curly and straight quotes match; compatibility forms fold ("ﬁ"); soft
+// hyphens and zero-width characters are ignored. Visible text joins within a
+// block and breaks between blocks; whitespace runs collapse; text fields, then
+// same-origin frames, are searched after the page as WebKit does. Closed
+// <details> and hidden text are skipped. Shadow roots and other origins'
+// frames are not counted: the ordinal is then 0 (unknown) when the selection
+// is outside the counted text.
+//
+// The folded text is built per text node with bulk string operations, in time
+// and memory linear in the page. It is reused for at most 2 s, only while no
+// mutation, field value, frame document or style sheet changed, so typing and
+// Next/Previous do not rebuild it; it is dropped after 2 s and when Find ends.
 static NSString *const FindCountScript = @
-    "const S = globalThis.__chromeRewriteFind || (globalThis.__chromeRewriteFind = {built: [], matches: null, observed: new WeakSet()});\n"
+    "const S = globalThis.__chromeRewriteFind || (globalThis.__chromeRewriteFind = {built: [], matches: null, observers: [], listeners: [], observed: new WeakSet()});\n"
     "const QUOTES = {'\\u2018': \"'\", '\\u2019': \"'\", '\\u201a': \"'\", '\\u201b': \"'\", '\\u2032': \"'\",\n"
     "  '\\u201c': '\"', '\\u201d': '\"', '\\u201e': '\"', '\\u201f': '\"', '\\u2033': '\"'};\n"
-    "const MARKS = /\\p{M}/gu, folds = S.folds || (S.folds = new Map());\n"
-    "const fold = (ch, exact) => {\n"
-    "  const c = ch.charCodeAt(0);\n"
-    "  if (c < 128) return c >= 65 && c <= 90 ? String.fromCharCode(c + 32) : ch;\n"
+    "const LETTERS = {'\\u00f8': 'o', '\\u00d8': 'o', '\\u0142': 'l', '\\u0141': 'l', '\\u00df': 'ss', '\\u1e9e': 'ss',\n"
+    "  '\\u00e6': 'ae', '\\u00c6': 'ae', '\\u0153': 'oe', '\\u0152': 'oe'};\n"
+    "const IGNORED = /^[\\u00ad\\u200b-\\u200d\\u2060\\ufeff]$/, SPACE = /^\\s$/u, MARKS = /\\p{M}/gu;\n"
+    "const folds = S.folds || (S.folds = new Map());\n"
+    "const fold = (exact) => (ch) => {\n"
     "  const key = (exact ? '1' : '0') + ch;\n"
     "  let f = folds.get(key);\n"
     "  if (f === undefined) {\n"
-    "    f = QUOTES[ch] || ch;\n"
-    "    f = exact ? f.normalize('NFKC').toLowerCase() : f.normalize('NFKD').replace(MARKS, '').toLowerCase();\n"
+    "    if (IGNORED.test(ch)) f = '';\n"
+    "    else if (SPACE.test(ch)) f = ' ';\n"
+    "    else if (QUOTES[ch]) f = QUOTES[ch];\n"
+    "    else if (!exact && LETTERS[ch]) f = LETTERS[ch];\n"
+    "    else f = exact ? ch.normalize('NFKC').toLowerCase() : ch.normalize('NFKD').replace(MARKS, '').toLowerCase();\n"
     "    folds.set(key, f);\n"
     "  }\n"
     "  return f;\n"
     "};\n"
-    "const space = (c) => c === 32 || (c >= 9 && c <= 13) || c === 160 || c === 0x1680 || (c >= 0x2000 && c <= 0x200a) ||\n"
-    "  c === 0x2028 || c === 0x2029 || c === 0x202f || c === 0x205f || c === 0x3000;\n"
-    // Folds data[0, end) after output state prev; returns [text, prev].
+    "const folders = [fold(false), fold(true)];\n"
+    // Folds data[0, end) after the output state prev ('' at the start, ' ',
+    // '\n' or another character); returns [text, prev].
     "const foldRun = (data, end, prev, exact) => {\n"
-    "  let out = '';\n"
-    "  for (let i = 0; i < end; i++) {\n"
-    "    const c = data.charCodeAt(i);\n"
-    "    if (space(c)) { if (prev && prev !== ' ' && prev !== '\\n') { out += ' '; prev = ' '; } continue; }\n"
-    "    let ch = data[i];\n"
-    "    if (c >= 0xd800 && c < 0xdc00 && i + 1 < data.length) { ch = data.substr(i, 2); i++; }\n"
-    "    const f = fold(ch, exact);\n"
-    "    if (f) { out += f; prev = f[f.length - 1]; }\n"
-    "  }\n"
-    "  return [out, prev];\n"
+    "  let t = end < data.length ? data.slice(0, end) : data;\n"
+    "  t = t.replace(/[^\\x00-\\x7f]/gu, folders[+exact]).toLowerCase().replace(/[\\t\\n\\v\\f\\r ]+/g, ' ');\n"
+    "  if (t.charCodeAt(0) === 32 && (!prev || prev === ' ' || prev === '\\n')) t = t.slice(1);\n"
+    "  return [t, t ? t[t.length - 1] : prev];\n"
     "};\n"
-    "const dirty = () => { S.built = []; S.matches = null; };\n"
+    // A node's start offset and the state before it, packed in one number.
+    "const STATES = ['', ' ', '\\n'], pack = (len, prev) => len * 4 + (prev === '' ? 0 : prev === ' ' ? 1 : prev === '\\n' ? 2 : 3);\n"
+    "const unpack = (v) => [Math.floor(v / 4), STATES[v % 4] ?? 'x'];\n"
+    "const drop = S.drop || (S.drop = () => {\n"
+    "  S.built = []; S.matches = null;\n"
+    "  if (S.timer) { clearTimeout(S.timer); S.timer = 0; }\n"
+    "});\n"
+    "const sheets = (doc) => {\n"
+    "  let n = 0;\n"
+    "  for (const sheet of [...doc.styleSheets, ...(doc.adoptedStyleSheets || [])]) { try { n += sheet.cssRules.length + 1; } catch (e) { n++; } }\n"
+    "  return n;\n"
+    "};\n"
+    // Changes a MutationObserver does not report: scripted field values,
+    // frames navigating themselves and style rules added from script.
+    "const fresh = (b) => {\n"
+    "  if (Date.now() - b.time > 2000) return false;\n"
+    "  for (const [el, value] of b.values) if (el.value !== value) return false;\n"
+    "  for (const [frame, doc] of b.frames) { let d = null; try { d = frame.contentDocument; } catch (e) {} if (d !== doc) return false; }\n"
+    "  for (const [doc, n] of b.sheets) if (sheets(doc) !== n) return false;\n"
+    "  return true;\n"
+    "};\n"
     "const build = (exact) => {\n"
-    "  const parts = [], nodes = new Map(), controls = new Map(), docs = [];\n"
+    "  const parts = [], nodes = new Map(), controls = new Map(), values = [], frameDocs = [], styleCounts = [], docs = [];\n"
     "  let len = 0, prev = '';\n"
-    "  const push = (data, end) => { const r = foldRun(data, end, prev, exact); if (r[0]) { parts.push(r[0]); len += r[0].length; } prev = r[1]; };\n"
+    "  const push = (data) => { const r = foldRun(data, data.length, prev, exact); if (r[0]) { parts.push(r[0]); len += r[0].length; } prev = r[1]; };\n"
     "  const brk = () => { if (prev && prev !== '\\n') { parts.push('\\n'); len++; prev = '\\n'; } };\n"
     "  const skip = new Set(['script', 'style', 'noscript', 'template', 'title', 'select', 'option']);\n"
     "  const fields = new Set(['', 'text', 'search', 'url', 'tel', 'email']);\n"
@@ -120,11 +143,15 @@ static NSString *const FindCountScript = @
     "    const root = doc.body || doc.documentElement;\n"
     "    if (!root) return;\n"
     "    docs.push(doc);\n"
+    "    styleCounts.push([doc, sheets(doc)]);\n"
     "    if (!S.observed.has(doc)) {\n"
     "      S.observed.add(doc);\n"
-    "      new MutationObserver(dirty).observe(doc, {subtree: true, childList: true, characterData: true, attributes: true});\n"
-    "      doc.addEventListener('input', dirty, true);\n"
-    "      if (doc.defaultView) doc.defaultView.addEventListener('resize', dirty);\n"
+    "      const observer = new MutationObserver(drop);\n"
+    "      observer.observe(doc, {subtree: true, childList: true, characterData: true, attributes: true});\n"
+    "      S.observers.push(observer);\n"
+    "      doc.addEventListener('input', drop, true);\n"
+    "      S.listeners.push([doc, 'input', true]);\n"
+    "      if (doc.defaultView) { doc.defaultView.addEventListener('resize', drop); S.listeners.push([doc.defaultView, 'resize', false]); }\n"
     "    }\n"
     "    const view = doc.defaultView || window, styles = new Map(), shown = new Map(), frames = [];\n"
     "    const display = (e) => { let d = styles.get(e); if (d === undefined) { d = view.getComputedStyle(e).display; styles.set(e, d); } return d; };\n"
@@ -150,7 +177,7 @@ static NSString *const FindCountScript = @
     "      if (skip.has(name) || !rendered(n)) return NodeFilter.FILTER_REJECT;\n"
     "      if (name === 'iframe' || name === 'frame') { frames.push(n); return NodeFilter.FILTER_REJECT; }\n"
     "      if (name === 'textarea' || (name === 'input' && fields.has(n.getAttribute('type') ? n.type : ''))) {\n"
-    "        if (visible(n)) { brk(); controls.set(n, [len, prev, exact]); push(n.value, n.value.length); brk(); last = n; }\n"
+    "        if (visible(n)) { brk(); controls.set(n, pack(len, prev)); values.push([n, n.value]); push(n.value); brk(); last = n; }\n"
     "        return NodeFilter.FILTER_REJECT;\n"
     "      }\n"
     "      return NodeFilter.FILTER_SKIP;\n"
@@ -159,13 +186,18 @@ static NSString *const FindCountScript = @
     "      const block = blockOf(n.parentElement);\n"
     "      if (last && block !== last) brk();\n"
     "      last = block;\n"
-    "      nodes.set(n, [len, prev]);\n"
-    "      push(n.data, n.data.length);\n"
+    "      nodes.set(n, pack(len, prev));\n"
+    "      push(n.data);\n"
     "    }\n"
-    "    for (const f of frames) { let d = null; try { d = f.contentDocument; } catch (e) {} if (d) { brk(); walk(d); } }\n"
+    "    for (const f of frames) {\n"
+    "      let d = null;\n"
+    "      try { d = f.contentDocument; } catch (e) {}\n"
+    "      frameDocs.push([f, d]);\n"
+    "      if (d) { brk(); walk(d); }\n"
+    "    }\n"
     "  };\n"
     "  walk(document);\n"
-    "  return {text: parts.join(''), nodes, controls, docs, exact};\n"
+    "  return {text: parts.join(''), nodes, controls, values, frames: frameDocs, sheets: styleCounts, docs, exact, time: Date.now()};\n"
     "};\n"
     // The selection's offset in the folded text, or -1 when it is not counted.
     "const located = (b) => {\n"
@@ -176,20 +208,25 @@ static NSString *const FindCountScript = @
     "    let node = r.startContainer, off = r.startOffset;\n"
     "    if (node.nodeType === 1) {\n"
     "      const child = node.childNodes[off], c = child && b.controls.get(child);\n"
-    "      if (c) { const at = child.selectionStart || 0; return c[0] + foldRun(child.value, at, c[1], b.exact)[0].length; }\n"
+    "      if (c !== undefined) { const [at, prev] = unpack(c); return at + foldRun(child.value, child.selectionStart || 0, prev, b.exact)[0].length; }\n"
     "      if (!child || child.nodeType !== 3) continue;\n"
     "      node = child; off = 0;\n"
     "    }\n"
     "    const n = b.nodes.get(node);\n"
-    "    if (n) return n[0] + foldRun(node.data, off, n[1], b.exact)[0].length;\n"
+    "    if (n !== undefined) { const [at, prev] = unpack(n); return at + foldRun(node.data, off, prev, b.exact)[0].length; }\n"
     "  }\n"
     "  return -1;\n"
     "};\n"
     "const raw = String(query);\n"
-    "const exact = /\\p{M}/u.test(raw.normalize('NFD'));\n"
+    "const exact = /\\p{M}/u.test(raw.normalize('NFD')) || /[\\u00f8\\u00d8\\u0142\\u0141\\u00df\\u1e9e\\u00e6\\u00c6\\u0153\\u0152]/.test(raw);\n"
     "const q = foldRun(raw, raw.length, 'x', exact)[0];\n"
     "if (!q.trim()) return [0, 0];\n"
-    "const b = S.built[+exact] || (S.built[+exact] = build(exact));\n"
+    "let b = S.built[+exact];\n"
+    "if (b && !fresh(b)) { drop(); b = null; }\n"
+    "if (!b) {\n"
+    "  b = S.built[+exact] = build(exact);\n"
+    "  if (!S.timer) S.timer = setTimeout(drop, 2000);\n"
+    "}\n"
     "if (!S.matches || S.matches.q !== q || S.matches.b !== b) {\n"
     "  const starts = [];\n"
     "  for (let i = b.text.indexOf(q); i >= 0; i = b.text.indexOf(q, i + q.length)) starts.push(i);\n"
@@ -207,6 +244,17 @@ static NSString *const FindRestartScript = @
     "const s = getSelection();\n"
     "if (s && s.rangeCount && !s.isCollapsed) s.collapseToStart();\n";
 
+// Ending Find drops the cached text, its observers and its listeners, which
+// would otherwise keep the text alive.
+static NSString *const FindEndScript = @
+    "const S = globalThis.__chromeRewriteFind;\n"
+    "if (S) {\n"
+    "  S.drop();\n"
+    "  for (const o of S.observers) o.disconnect();\n"
+    "  for (const [target, type, capture] of S.listeners) target.removeEventListener(type, S.drop, capture);\n"
+    "  delete globalThis.__chromeRewriteFind;\n"
+    "}\n";
+
 static WKContentWorld *FindWorld(void) {
     static WKContentWorld *world;
     if (!world) world=[WKContentWorld worldWithName:@"ChromeRewriteFind"];
@@ -221,7 +269,9 @@ static void bindFind(ShellView *shell, NSView *view) {
             if (!current) { result(0,0); return; }
             if (direction==2) {
                 WKFindConfiguration *config=[WKFindConfiguration new];
-                [current findString:@"" withConfiguration:config completionHandler:^(WKFindResult *r){}]; return;
+                [current findString:@"" withConfiguration:config completionHandler:^(WKFindResult *r){}];
+                [current callAsyncJavaScript:FindEndScript arguments:@{} inFrame:nil inContentWorld:FindWorld() completionHandler:nil];
+                return;
             }
             WKFindConfiguration *config=[WKFindConfiguration new];
             config.caseSensitive=NO; config.wraps=YES; config.backwards=direction<0;

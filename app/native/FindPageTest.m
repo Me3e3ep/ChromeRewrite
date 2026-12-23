@@ -111,7 +111,7 @@ int main(void) {
     };
     void (^unselect)(void)=^{
         __block BOOL d=NO;
-        [page evaluateJavaScript:@"getSelection().removeAllRanges(); for (const f of document.querySelectorAll('iframe')) f.contentDocument.getSelection().removeAllRanges()"
+        [page evaluateJavaScript:@"for (const f of document.querySelectorAll('iframe')) f.contentDocument.getSelection().removeAllRanges(); if (document.activeElement) document.activeElement.blur(); window.focus(); getSelection().removeAllRanges()"
                completionHandler:^(id v, NSError *e){d=YES;}];
         assert(waitFor(^BOOL{return d;}));
     };
@@ -131,9 +131,11 @@ int main(void) {
     load(@"<html><body><p>A café cafe CAFÉ</p><p>it\u2019s it's</p><p>\uFB01ne fine</p>"
         "<input value='needle in input'><textarea>needle area</textarea><input type=password value=needle>"
         "<iframe srcdoc='<p>needle frame</p>'></iframe><details><summary>sum</summary>needle closed</details>"
-        "<p>needle main</p></body></html>");
+        "<p>needle main</p><p>sø so</p><p>łl l</p><p>straße strasse STRASSE</p><p>æther aether</p><p>Œuvre oeuvre</p>"
+        "<p>co\u00ADop coop</p><p>a\u200Bb ab</p></body></html>");
     NSMutableDictionary *counted=[NSMutableDictionary dictionary];
-    for (NSString *q in @[@"cafe",@"café",@"it's",@"it\u2019s",@"fine",@"needle"]) {
+    for (NSString *q in @[@"cafe",@"café",@"it's",@"it\u2019s",@"fine",@"needle",@"so",@"sø",@"l",@"ł",@"strasse",@"straße",
+                          @"ss",@"aether",@"æther",@"oeuvre",@"œuvre",@"coop",@"ab"]) {
         NSInteger expected=webkitCount(q);
         counted[q]=@(expected);
         // Next visits every match once, in order, with the right total. WebKit
@@ -151,6 +153,53 @@ int main(void) {
     // two fields, the page and the frame, but no password field or closed <details>.
     assert([counted[@"cafe"] isEqual:@3] && [counted[@"café"] isEqual:@2] && [counted[@"it's"] isEqual:@2] &&
            [counted[@"fine"] isEqual:@2] && [counted[@"needle"] isEqual:@4]);
+    assert([counted[@"so"] isEqual:@2] && [counted[@"sø"] isEqual:@1] && [counted[@"strasse"] isEqual:@3] &&
+           [counted[@"straße"] isEqual:@1] && [counted[@"coop"] isEqual:@2] && [counted[@"ab"] isEqual:@2]);
+
+    // The cached text follows the page: DOM changes, a scripted field value,
+    // a style rule added from script and a frame navigating itself.
+    void (^run)(NSString *)=^(NSString *js) {
+        __block BOOL d=NO;
+        [page evaluateJavaScript:js completionHandler:^(id v, NSError *e){ if (e) fprintf(stderr,"%s\n",e.description.UTF8String); d=YES;}];
+        assert(waitFor(^BOOL{return d;}));
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode,0.2,false);
+    };
+    load(@"<html><body><p>otter one</p><p id=gone>otter two</p><textarea id=t>none</textarea>"
+        "<iframe id=f srcdoc='<p>nothing</p>'></iframe></body></html>");
+    assert(find(@"otter",0,&count)>=1 && count==2);
+    run(@"document.body.insertAdjacentHTML('beforeend','<p>otter three</p>')");
+    assert(find(@"otter",1,&count)>=1 && count==3);
+    run(@"document.getElementById('t').value='otter four'");
+    assert(find(@"otter",1,&count)>=1 && count==4);
+    run(@"document.styleSheets.length ? 0 : document.head.appendChild(document.createElement('style'));"
+        "document.styleSheets[0].insertRule('#gone { display: none }')");
+    assert(find(@"otter",1,&count)>=1 && count==3);
+    __block BOOL framed=NO;
+    run(@"const f=document.getElementById('f'); f.onload=()=>{ f.contentDocument.body.innerHTML='<p>otter five</p>'; window.framed=1; };"
+        "f.contentWindow.location.replace('about:blank')");
+    assert(waitFor(^BOOL{
+        __block id v=nil; __block BOOL d=NO;
+        [page evaluateJavaScript:@"window.framed === 1" completionHandler:^(id x, NSError *e){v=x; d=YES;}];
+        waitFor(^BOOL{return d;});
+        return framed=[v isEqual:@YES];
+    }));
+    assert(find(@"otter",1,&count)>=1 && count==4);
+    // The cache is dropped 2 s after it was built, and when Find ends.
+    WKContentWorld *world=[WKContentWorld worldWithName:@"ChromeRewriteFind"];
+    NSString *(^cache)(void)=^NSString *{
+        __block id v=nil; __block BOOL d=NO;
+        [page callAsyncJavaScript:@"const S = globalThis.__chromeRewriteFind; return S ? String(S.built.filter(Boolean).length) : 'none';"
+                        arguments:@{} inFrame:nil inContentWorld:world completionHandler:^(id x, NSError *e){v=x ?: @"error"; d=YES;}];
+        assert(waitFor(^BOOL{return d;}));
+        return v;
+    };
+    assert([cache() isEqual:@"1"]);
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode,2.3,false);
+    assert([cache() isEqual:@"0"]);
+    assert(find(@"otter",1,&count)>=1 && count==4 && [cache() isEqual:@"1"]);
+    shell.findHandler(@"",2,^(NSInteger a, NSInteger b){});
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode,0.2,false);
+    assert([cache() isEqual:@"none"]);
 
     // Linear in the page: a 2.8 MB page with long whitespace runs. The limit is
     // generous; the old script took about 22 s here.

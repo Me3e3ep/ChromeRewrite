@@ -207,6 +207,27 @@ int main(void) {
     s.address.stringValue=@"synthetic words";
     [s navigate:nil];
     assert([s.sessionSearches containsObject:@"synthetic words"]);
+    // Suggestions and saved searches follow the classifier, not "contains a
+    // dot": "3.14" and "node.js" are searches, "intranet:8080" and "localhost"
+    // are addresses, and a password is never a search row.
+    [w makeFirstResponder:s.address];
+    assert(s.address.currentEditor);
+    NSDictionary *kinds=@{@"3.14":@"search",@"node.js":@"search",@"intranet":@"search",@"what is c++":@"search",
+                          @"example.com":@"history",@"intranet:8080":@"history",@"localhost":@"history",
+                          @"user:secret@intranet":@"history",@"user:pa#ss@example.com":@"history"};
+    for (NSString *text in kinds) {
+        s.address.stringValue=text;
+        ((NSText *)s.address.currentEditor).string=text;
+        [s updateSuggestions];
+        NSDictionary *first=s.suggestions.firstObject;
+        if (![first[@"kind"] isEqual:kinds[text]]) { fprintf(stderr,"suggestion %s: %s\n",text.UTF8String,[first[@"kind"] UTF8String]); assert(0); }
+        if ([kinds[text] isEqual:@"history"]) assert(![first[@"label"] containsString:@"Google Search"]);
+    }
+    [s hideSuggestions];
+    [w makeFirstResponder:s];
+    for (NSString *text in @[@"3.14",@"node.js",@"intranet:8080",@"user:pa#ss@example.com"]) { s.address.stringValue=text; [s navigate:nil]; }
+    assert([s.sessionSearches containsObject:@"3.14"] && [s.sessionSearches containsObject:@"node.js"]);
+    assert(![s.sessionSearches containsObject:@"intranet:8080"] && ![s.sessionSearches containsObject:@"user:pa#ss@example.com"]);
     // The new-tab page keeps the "G".
     [s apply:snapshot(@"2",@[@[@"2",@"about:blank"]])];
     assert([s.siteButton.title isEqual:@"G"] && s.securityLevel==ShellSecurityNone);

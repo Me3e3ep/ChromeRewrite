@@ -6,7 +6,7 @@
 // never falls back, 115 loopback http shows no "Not secure", 116 a URL WebKit
 // rewrites still falls back, 117 a redirect drops the fallback, 118 the red
 // chip from a certificate failure, 120 Reload after both fail tries https
-// again, 119 setup.
+// again, 121 typed credentials never fall back to http, 119 setup.
 
 // While set, the generic page check (checkSmoke) ignores this stage's pages.
 static BOOL typedTest;
@@ -43,7 +43,8 @@ static BOOL typedLoaded(ShellView *shell, NSString *address) {
 static void TypedRewritten(ShellView *shell, int server, uint16_t port, uint16_t refused);
 static void TypedRedirect(ShellView *shell, int server, uint16_t port, uint16_t refused);
 static void TypedCertificate(ShellView *shell, int server, uint16_t port, uint16_t refused);
-static void TypedReload(ShellView *shell, int server, uint16_t port, uint16_t refused);
+static void TypedReload(ShellView *shell, int server, uint16_t port, uint16_t refused, NSArray<NSString *> *paths, NSUInteger count);
+static void TypedCredentials(ShellView *shell, int server, uint16_t port, uint16_t refused);
 
 static void TypedSmoke(ShellView *shell) {
     typedTest = YES;
@@ -167,34 +168,85 @@ static void TypedCertificate(ShellView *shell, int server, uint16_t port, uint16
       if (!page.errorPage || !page.certificateError) { typedFail(118, @"certificate flag lost"); return; }
       typedWait(^BOOL { return shell.securityLevel == ShellSecurityDangerous; }, 10, 118, @"red Not secure chip", ^{
         if (![shell.siteButton.title hasSuffix:@"Not secure"]) { typedFail(118, @"chip label"); return; }
-        TypedReload(shell, server, port, refused);
+        TypedReload(shell, server, port, refused, @[@"/both", @"/a/../both2", @"/q?x=it's"], 5);
       });
     });
 }
 
-// https and http both refused: Reload starts again from https.
-static void TypedReload(ShellView *shell, int server, uint16_t port, uint16_t refused) {
+// https and http both refused: Reload starts again from https, also when
+// WebKit rewrote the typed address ("/a/../both2", "it's").
+static void TypedReload(ShellView *shell, int server, uint16_t port, uint16_t refused, NSArray<NSString *> *paths, NSUInteger count) {
+    if (!paths.count) { TypedCredentials(shell, server, port, refused); return; }
     int dead = fixtureListen(0);
     uint16_t deadPort = fixturePort(dead);
     close(dead);
     if (!deadPort) { typedFail(119, @"no second refused port"); return; }
     ShellTypedInputHTTPSPortForTesting = refused;
-    NSString *http = [NSString stringWithFormat:@"http://127.0.0.1:%u/both", deadPort];
-    navigate(shell, [NSString stringWithFormat:@"127.0.0.1:%u/both", deadPort]);
+    NSString *path = paths.firstObject;
+    navigate(shell, [NSString stringWithFormat:@"127.0.0.1:%u%@", deadPort, path]);
     BOOL (^failedHTTP)(void) = ^BOOL {
-        BrowserPage *page = typedPage(shell);
-        return page.errorPage && [page.errorPage.failedURL.absoluteString isEqual:http];
+        NSURL *failed = typedPage(shell).errorPage.failedURL;
+        return [failed.scheme isEqual:@"http"] && failed.port.intValue == deadPort;
     };
-    typedWait(^BOOL { return failedHTTP() && httpFallbackCount == 5; }, 10, 120, @"both refused", ^{
+    typedWait(^BOOL { return failedHTTP() && httpFallbackCount == count; }, 10, 120, [@"both refused " stringByAppendingString:path], ^{
       if (shell.securityLevel != ShellSecurityNone) { typedFail(120, @"error page shows Not secure"); return; }
       page_control(typedPage(shell).load, 0);
-      typedWait(^BOOL { return failedHTTP() && httpFallbackCount == 6; }, 10, 120, @"Reload tried https", ^{
+      typedWait(^BOOL { return failedHTTP() && httpFallbackCount == count + 1; }, 10, 120, [@"Reload tried https " stringByAppendingString:path], ^{
+        TypedReload(shell, server, port, refused, [paths subarrayWithRange:NSMakeRange(1, paths.count - 1)], count + 2);
+      });
+    });
+}
+
+// A loopback server that asks for Basic credentials and counts requests and
+// Authorization headers.
+static _Atomic int typedAuthRequests, typedAuthHeaders;
+static void typedAuthServe(int fd) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        for (;;) {
+            int client = accept(fd, NULL, NULL);
+            if (client < 0) return;
+            char request[4096] = {0};
+            ssize_t n = read(client, request, sizeof request - 1);
+            if (n > 0) {
+                typedAuthRequests++;
+                if (strcasestr(request, "\nAuthorization:")) typedAuthHeaders++;
+            }
+            const char *reply = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"synthetic\"\r\n"
+                                "Content-Length: 0\r\nConnection: close\r\n\r\n";
+            write(client, reply, strlen(reply));
+            close(client);
+        }
+    });
+}
+
+// Typed "user:password@host" upgraded to https never retries over http, where
+// the password would travel in cleartext. An explicit http:// address with
+// credentials does reach the server, which shows the check would catch it.
+static void TypedCredentials(ShellView *shell, int server, uint16_t port, uint16_t refused) {
+    int auth = fixtureListen(0);
+    uint16_t authPort = fixturePort(auth);
+    if (auth < 0 || !authPort) { typedFail(119, @"no credential server"); return; }
+    typedAuthServe(auth);
+    NSUInteger before = httpFallbackCount;
+    ShellTypedInputHTTPSPortForTesting = refused;
+    navigate(shell, [NSString stringWithFormat:@"user:secret@127.0.0.1:%u/auth", authPort]);
+    typedWait(^BOOL { return typedPage(shell).errorPage != nil; }, 10, 121, @"credential https error page", ^{
+      NSURL *failed = typedPage(shell).errorPage.failedURL;
+      if (![failed.scheme isEqual:@"https"] || failed.port.intValue != refused) { typedFail(121, @"credentials did not try https"); return; }
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 700 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (httpFallbackCount != before || typedAuthRequests || typedAuthHeaders || !typedPage(shell).errorPage) {
+          typedFail(121, @"credentials fell back to http"); return;
+        }
         ShellTypedInputHTTPSPortForTesting = 0;
-        close(server);
-        typedTest = NO;
-        puts("Typed address checks passed: c++ encoding, localhost:PORT, refused and TLS https fallback, "
-             "no link fallback, rewritten URLs, redirect, red chip, Reload retries https");
-        finishSmoke(0);
+        navigate(shell, [NSString stringWithFormat:@"http://user:secret@127.0.0.1:%u/control", authPort]);
+        typedWait(^BOOL { return typedAuthHeaders > 0; }, 10, 121, @"control request with credentials", ^{
+          close(auth);
+          close(server);
+          typedTest = NO;
+          puts("Typed address checks passed: c++ encoding, localhost:PORT, refused and TLS https fallback, "
+               "no link fallback, rewritten URLs, redirect, red chip, Reload retries https, no cleartext credentials");
+          finishSmoke(0);
+        });
       });
     });
 }

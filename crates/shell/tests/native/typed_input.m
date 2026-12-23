@@ -68,13 +68,32 @@ int main(void) {
     row(@"300.1.1.1", S, q(@"300.1.1.1"), nil);
     row(@"user@example.com", S, q(@"user%40example.com"), nil);
     // A password is never sent to search: "user:password@host" is an address.
-    row(@"user:secret@example.com", U, @"https://user:secret@example.com", @"http://user:secret@example.com");
-    row(@"user:secret@example.com/a?b", U, @"https://user:secret@example.com/a?b", @"http://user:secret@example.com/a?b");
+    // A password is never sent to search: one "user:password@host" token is an
+    // address or nothing. It is upgraded to https but never falls back to
+    // http, which would send the password in cleartext.
+    row(@"user:secret@example.com", U, @"https://user:secret@example.com/", nil);
+    row(@"user:secret@example.com/a?b", U, @"https://user:secret@example.com/a?b", nil);
     row(@"user:secret@intranet", U, @"http://user:secret@intranet", nil);
     row(@"user:secret@localhost:8000/x", U, @"http://user:secret@localhost:8000/x", nil);
-    row(@"user:secret@exa mple.com", E, nil, nil);
-    row(@"http://user:secret@exa mple.com", E, nil, nil);
+    row(@"user:pa#ss@example.com", U, @"https://user:pa%23ss@example.com/", nil);
+    row(@"user:pa/ss@example.com", U, @"https://user:pa%2Fss@example.com/", nil);
+    row(@"user:pa?ss@example.com/x", U, @"https://user:pa%3Fss@example.com/x", nil);
+    row(@"user:p@ss@example.com", U, @"https://user:p%40ss@example.com/", nil);
+    row(@"user:p@example.com/?to=a@b.org", U, @"https://user:p@example.com/?to=a@b.org", nil);
+    row(@"user:pa%23ss@example.com", U, @"https://user:pa%23ss@example.com/", nil);
+    row(@"https://user:pa#ss@example.com/", U, @"https://user:pa%23ss@example.com/", nil);
+    row(@"user:secret@bad_host!", E, nil, nil);
     row(@"http:user:secret@example.com", E, nil, nil);
+    row(@"ftp://user:secret@example.com", E, nil, nil);
+    row(@"http://user:secret@exa mple.com", E, nil, nil);
+    // Text with whitespace is a search, as in Chromium, and mailto: never
+    // opens the host after the "@".
+    row(@"user:secret@exa mple.com", S, q(@"user%3Asecret%40exa+mple.com"), nil);
+    row(@"to: bob@example.com", S, q(@"to%3A+bob%40example.com"), nil);
+    row(@"meet 10:30 with joe@example.com", S, q(@"meet+10%3A30+with+joe%40example.com"), nil);
+    row(@"what does foo:bar@baz mean", S, q(@"what+does+foo%3Abar%40baz+mean"), nil);
+    row(@"mailto:bob@example.com", S, q(@"mailto%3Abob%40example.com"), nil);
+    row(@"MAILTO:bob@example.com", S, q(@"MAILTO%3Abob%40example.com"), nil);
     row(@"note:remember", S, q(@"note%3Aremember"), nil);
     row(@"localhost:99999", S, q(@"localhost%3A99999"), nil);
     row(@"example.com is down", S, q(@"example.com+is+down"), nil);

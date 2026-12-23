@@ -106,12 +106,15 @@ void user_notice(const char *message) {
 // Any other navigation, a redirect, a commit or a failure consumes it.
 @property(nonatomic, copy) NSURL *httpFallback;
 @property(nonatomic, strong) WKNavigation *fallbackNavigation;
-// After a fallback, the upgraded and http addresses, so that reloading the
-// http error page tries https again.
+// After a fallback, the upgraded and http addresses and the http load, so
+// that reloading the error page of that load tries https again. WebKit may
+// rewrite the address, so the load, not its URL, identifies the page.
 @property(nonatomic, copy) NSURL *upgradedURL, *downgradedURL;
+@property(nonatomic, strong) WKNavigation *downgradeNavigation;
+@property(nonatomic, weak) ErrorPage *downgradeError;
 // The error page is for a certificate failure: the red "Not secure" chip.
 @property BOOL certificateError;
-- (void)loadTyped:(NSURL *)url fallback:(NSURL *)fallback;
+- (WKNavigation *)loadTyped:(NSURL *)url fallback:(NSURL *)fallback;
 @end
 
 static NSUInteger httpFallbackCount;  // For the smoke test.
@@ -184,12 +187,18 @@ static BOOL ignoredFailure(NSError *error);
 }
 // A typed address. A fallback is kept only for the navigation started here,
 // so a same-document load, a link or a rewritten URL cannot claim another's.
-- (void)loadTyped:(NSURL *)url fallback:(NSURL *)fallback {
-    if (![self.view isKindOfClass:WKWebView.class]) return;
+- (WKNavigation *)loadTyped:(NSURL *)url fallback:(NSURL *)fallback {
+    if (![self.view isKindOfClass:WKWebView.class]) return nil;
     WKNavigation *navigation = [(WKWebView *)self.view loadRequest:[NSURLRequest requestWithURL:url]];
     self.httpFallback = navigation ? fallback : nil;
     self.fallbackNavigation = self.httpFallback ? navigation : nil;
+    [self forgetDowngrade];
+    return navigation;
+}
+- (void)forgetDowngrade {
     self.upgradedURL = self.downgradedURL = nil;
+    self.downgradeNavigation = nil;
+    self.downgradeError = nil;
 }
 - (void)dropFallback {
     self.httpFallback = nil;
@@ -202,7 +211,7 @@ static BOOL ignoredFailure(NSError *error);
 }
 - (void)webView:(WKWebView *)web didCommitNavigation:(WKNavigation *)navigation {
     [self dropFallback];
-    self.upgradedURL = self.downgradedURL = nil;
+    [self forgetDowngrade];
     [self.sitePopup close];
     if (self.playbackSuspended) {
         [web setAllMediaPlaybackSuspended:NO completionHandler:nil];
@@ -240,11 +249,16 @@ static BOOL ignoredFailure(NSError *error) {
     if (fallback && ShellHTTPSFallbackError(error)) {
         httpFallbackCount++;
         NSURL *upgraded = error.userInfo[NSURLErrorFailingURLErrorKey];
-        [self loadTyped:fallback fallback:nil];
-        self.upgradedURL = [upgraded isKindOfClass:NSURL.class] ? upgraded : nil;
-        self.downgradedURL = self.upgradedURL ? fallback : nil;
+        WKNavigation *downgrade = [self loadTyped:fallback fallback:nil];
+        if ([upgraded isKindOfClass:NSURL.class] && downgrade) {
+            self.upgradedURL = upgraded;
+            self.downgradedURL = fallback;
+            self.downgradeNavigation = downgrade;
+        }
         return;
     }
+    BOOL downgradeFailed = navigation && navigation == self.downgradeNavigation && self.upgradedURL;
+    self.downgradeNavigation = nil;
     BOOL certificate = ShellCertificateError(error);
     NSURL *url = error.userInfo[NSURLErrorFailingURLErrorKey];
     if (![url isKindOfClass:NSURL.class]) url = [NSURL URLWithString:error.userInfo[NSURLErrorFailingURLStringErrorKey] ?: self.address];
@@ -252,6 +266,7 @@ static BOOL ignoredFailure(NSError *error) {
     overlay.beforeCommit = YES;
     [self showError:overlay];
     self.certificateError = certificate;  // showError: resets it.
+    self.downgradeError = downgradeFailed ? overlay : nil;
 }
 - (void)webView:(WKWebView *)web didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     if (ignoredFailure(error)) return;
@@ -292,7 +307,7 @@ static BOOL ignoredFailure(NSError *error) {
     if (!overlay || ![self.view isKindOfClass:WKWebView.class]) return;
     WKWebView *web = (WKWebView *)self.view;
     // The http fallback failed too: start again from the https address.
-    if (overlay.beforeCommit && self.upgradedURL && [overlay.failedURL isEqual:self.downgradedURL]) {
+    if (overlay.beforeCommit && self.upgradedURL && overlay == self.downgradeError) {
         [self loadTyped:self.upgradedURL fallback:self.downgradedURL];
         return;
     }
@@ -354,9 +369,10 @@ static NSURL *webURL(NSString *input, NSURL **fallback) {
 static BOOL loopbackFixture(NSString *text) {
     if (!smoke) return NO;
     if ([text hasPrefix:@"http://127.0.0.1:"]) return YES;
-    // Typed loopback addresses: "127.0.0.1:PORT/…" and "localhost:PORT/…".
+    // Typed loopback addresses: "127.0.0.1:PORT/…", "localhost:PORT/…" and
+    // the same with credentials or an explicit http://.
     NSURL *url = nil;
-    if ([text containsString:@"://"] || ShellClassifyInput(text, &url, NULL) != ShellInputURL) return NO;
+    if (ShellClassifyInput(text, &url, NULL) != ShellInputURL) return NO;
     return [url.host isEqual:@"127.0.0.1"] || [url.host isEqual:@"localhost"];
 }
 

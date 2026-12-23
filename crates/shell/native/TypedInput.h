@@ -104,21 +104,59 @@ static ShellInputKind ShellSearchKind(NSString *text, NSURL **url) {
     return ShellInputSearch;
 }
 
-// "user:password@host…": the text carries a password. It is never sent to
-// search, saved as a search or shown as one (Chrome treats it as a URL).
-static BOOL ShellHasPassword(NSString *text) {
-    NSRange start = [text rangeOfString:@"://"];
-    NSString *rest = start.location == NSNotFound ? text : [text substringFromIndex:NSMaxRange(start)];
-    NSRange end = [rest rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/?#"]];
-    NSString *authority = end.location == NSNotFound ? rest : [rest substringToIndex:end.location];
-    NSRange at = [authority rangeOfString:@"@" options:NSBackwardsSearch];
-    return at.location != NSNotFound && [[authority substringToIndex:at.location] containsString:@":"];
+// "user:password@host…" as one token: a user name, a colon, then an '@'
+// that a host follows. Returns the index of the '@' ending the credentials,
+// or NSNotFound. The password may hold '/', '?', '#' and '@'; when several
+// '@' could end it, the last one whose credentials hold none of "/?#" wins,
+// so "u:p@ss@example.com" keeps "p@ss" and "u:p@example.com/?to=a@b" keeps "p".
+// "mailto:" is a scheme, never credentials.
+static NSUInteger ShellCredentialsEnd(NSString *token) {
+    NSRange colon = [token rangeOfString:@":"];
+    if (colon.location == NSNotFound || colon.location == 0) return NSNotFound;
+    NSString *user = [token substringToIndex:colon.location];
+    NSCharacterSet *delimiters = [NSCharacterSet characterSetWithCharactersInString:@"/?#"];
+    if ([user rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/?#@[]"]].location != NSNotFound ||
+        [user.lowercaseString isEqual:@"mailto"]) return NSNotFound;
+    NSUInteger plain = NSNotFound, any = NSNotFound;
+    for (NSUInteger i = colon.location + 1; i < token.length; i++) {
+        if ([token characterAtIndex:i] != '@') continue;
+        NSString *rest = [token substringFromIndex:i + 1];
+        NSRange end = [rest rangeOfCharacterFromSet:delimiters];
+        NSString *authority = end.location == NSNotFound ? rest : [rest substringToIndex:end.location];
+        if (!authority.length || [authority containsString:@"@"]) continue;
+        any = i;
+        if ([[token substringToIndex:i] rangeOfCharacterFromSet:delimiters].location == NSNotFound) plain = i;
+    }
+    return plain != NSNotFound ? plain : any;
+}
+
+__attribute__((unused)) static ShellInputKind ShellClassifyInput(NSString *raw, NSURL **url, NSURL **fallback);
+
+// The address for credentials ending at token[at]. The host part is
+// classified as typed (https for a known TLD), but the http fallback is never
+// offered: it would send the password in cleartext. Unparseable → nothing.
+static ShellInputKind ShellCredentialAddress(NSString *scheme, NSString *token, NSUInteger at, NSURL **url) {
+    NSString *userinfo = [token substringToIndex:at], *after = [token substringFromIndex:at + 1];
+    NSRange colon = [userinfo rangeOfString:@":"];
+    NSString *user = [userinfo substringToIndex:colon.location], *password = [userinfo substringFromIndex:NSMaxRange(colon)];
+    NSURL *hostURL = nil;
+    if (!scheme && ShellClassifyInput(after, &hostURL, NULL) != ShellInputURL) hostURL = nil;
+    if (!hostURL) hostURL = ShellParseURL([NSString stringWithFormat:@"%@://%@", scheme ?: @"http", after]);
+    NSString *host = hostURL.host;
+    BOOL ip = [host containsString:@":"] || inet_pton(AF_INET, host.UTF8String ?: "", &(struct in_addr){0}) == 1;
+    if (!host.length || !(ip || ShellValidHostName(host))) return ShellInputEmpty;
+    NSURLComponents *parts = [NSURLComponents componentsWithURL:hostURL resolvingAgainstBaseURL:NO];
+    parts.user = user.stringByRemovingPercentEncoding ?: user;  // The setters encode "/?#@:".
+    parts.password = password.stringByRemovingPercentEncoding ?: password;
+    if (!parts.URL) return ShellInputEmpty;
+    if (url) *url = parts.URL;
+    return ShellInputURL;
 }
 
 // Classifies typed text. For ShellInputURL and ShellInputSearch, *url is the
 // address to load. When a bare host was upgraded to https, *fallback is the
 // http address to try after a connection or TLS failure; otherwise nil.
-__attribute__((unused)) static ShellInputKind ShellClassifyInput(NSString *raw, NSURL **url, NSURL **fallback) {
+static ShellInputKind ShellClassifyInput(NSString *raw, NSURL **url, NSURL **fallback) {
     if (url) *url = nil;
     if (fallback) *fallback = nil;
     NSString *text = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -127,19 +165,24 @@ __attribute__((unused)) static ShellInputKind ShellClassifyInput(NSString *raw, 
     if ([text hasPrefix:@"/"] || [text hasPrefix:@"~"] || [lower hasPrefix:@"file:"] || [lower hasPrefix:@"about:"])
         return ShellInputLocal;
     if ([text hasPrefix:@"?"]) return ShellSearchKind(text, url);
-    BOOL password = ShellHasPassword(text);
-    if (password && ![lower hasPrefix:@"http:"] && ![lower hasPrefix:@"https:"]) {
-        NSRange at = [text rangeOfString:@"@" options:NSBackwardsSearch];
-        NSString *after = [text substringFromIndex:at.location + 1];
-        // Classify the host as typed; the credentials stay in the address.
-        NSURL *hostURL = nil;
-        ShellInputKind kind = [after containsString:@"@"] ? ShellInputSearch : ShellClassifyInput(after, &hostURL, fallback);
-        NSURL *parsed = ShellParseURL([NSString stringWithFormat:@"%@://%@", kind == ShellInputURL && hostURL ? hostURL.scheme : @"http", text]);
-        if (!parsed.host.length || parsed.password == nil) { if (fallback) *fallback = nil; return ShellInputEmpty; }
-        if (fallback && *fallback) *fallback = ShellParseURL([@"http://" stringByAppendingString:text]);
-        if (url) *url = parsed;
-        return ShellInputURL;
+    // Credentials: a single token shaped like "user:password@host" is always
+    // an address or nothing, never a search. Text with whitespace is a search
+    // (Chromium's QUERY for an invalid host), whatever it contains.
+    NSRange separator = [text rangeOfString:@"://"];
+    NSString *scheme = separator.location != NSNotFound && separator.location > 0 ?
+        [lower substringToIndex:separator.location] : nil;
+    NSString *token = scheme ? [text substringFromIndex:NSMaxRange(separator)] : text;
+    NSUInteger credentials = ShellCredentialsEnd(token);
+    BOOL spaced = [text rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location != NSNotFound;
+    if (credentials != NSNotFound && !spaced) {
+        NSString *user = [[token substringToIndex:[token rangeOfString:@":"].location] lowercaseString];
+        if (scheme ? !([scheme isEqual:@"http"] || [scheme isEqual:@"https"]) : ([user isEqual:@"http"] || [user isEqual:@"https"]))
+            return ShellInputEmpty;  // "ftp://u:p@host", "http:u:p@host"
+        return ShellCredentialAddress(scheme, token, credentials, url);
     }
+    // An explicit scheme keeps spaces in its path, so it may still carry a
+    // password: such text loads or does nothing.
+    BOOL password = scheme && credentials != NSNotFound;
 
     // An explicit http(s) scheme is kept as typed, spaces in the path included.
     NSRange colon = [text rangeOfString:@":"];
