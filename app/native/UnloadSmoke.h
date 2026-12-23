@@ -69,6 +69,15 @@ static NSString *UnloadSmokeHTML(NSString *address) {
         @"unplayed": [plain stringByAppendingFormat:@"<video src='%@'></video>", silence],
         @"edited": [read stringByAppendingString:@"<input id=f><script>document.getElementById('f').value = 'prefilled'</script>"],
         @"keys": read,
+        @"consent": read,
+        // A followed link changes the address, so its click does not count.
+        @"link-hash": [plain stringByAppendingString:@"<a id=lk href='#part' style='position:fixed;left:0;top:60px;width:120px;height:40px'>part</a><p id=part>part</p>"],
+        // A game keeps arrow keys from scrolling the page.
+        @"arrows": [read stringByAppendingString:@"<script>addEventListener('keydown', e => { if (e.key.startsWith('Arrow')) e.preventDefault() })</script>"],
+        // A reload would start with empty sessionStorage and sign the site out.
+        @"session": [plain stringByAppendingString:@"<script>sessionStorage.setItem('signed-in', '1')</script>"],
+        // Replaced by a PDF document in its step.
+        @"pdf": plain,
         @"canvas": [read stringByAppendingString:@"<canvas id=cv style='position:fixed;left:0;top:60px;width:100px;height:100px'></canvas>"],
         @"body-attr": [read stringByAppendingString:@"<body onbeforeunload='return null'>"],
         @"frame-click": [read stringByAppendingFormat:frame, @"<p style=\"height:300px\">frame</p>"],
@@ -95,6 +104,9 @@ static NSString *UnloadSmokeHTML(NSString *address) {
         @"webaudio": [read stringByAppendingString:@"<script>window.context = new AudioContext()</script>"],
         @"played": [read stringByAppendingFormat:@"<audio id=a src='%@'></audio>"
                     "<script>const a = document.getElementById('a'); a.onplaying = () => a.pause(); a.play()</script>", unloadSilence()],
+        // Paused part way: Play would resume it, a reload would start over.
+        @"paused": [read stringByAppendingFormat:@"<audio id=a loop src='%@'></audio><script>const a = document.getElementById('a');"
+                    "a.onplaying = () => setTimeout(() => a.pause(), 300); a.play()</script>", unloadSilence()],
         @"download": [read stringByAppendingString:@"<a id=slow download>slow</a>"],
         @"beforeunload": [read stringByAppendingString:@"<script>addEventListener('beforeunload', e => { e.preventDefault(); e.returnValue = ''; })</script>"],
         @"unload": [read stringByAppendingString:@"<script>window.onunload = () => {}</script>"],
@@ -115,6 +127,39 @@ static NSString *unloadList(WKWebView *web) {
     [urls addObject:[@"current " stringByAppendingString:web.backForwardList.currentItem.URL.absoluteString ?: @""]];
     for (WKBackForwardListItem *item in web.backForwardList.forwardList) [urls addObject:item.URL.absoluteString];
     return [urls componentsJoinedByString:@" "];
+}
+
+// One trusted key press through WebKit's own text input, as a user's.
+static void unloadKey(WKWebView *web, unsigned short code, NSString *chars) {
+    [web.window makeFirstResponder:web];
+    for (int i = 0; i < 2; i++) {
+        NSEventType type = i ? NSEventTypeKeyUp : NSEventTypeKeyDown;
+        NSEvent *key = [NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:0
+            timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:web.window.windowNumber context:nil
+            characters:chars charactersIgnoringModifiers:chars isARepeat:NO keyCode:code];
+        if (type == NSEventTypeKeyDown) [web keyDown:key]; else [web keyUp:key];
+    }
+}
+
+// Idle ticks 100 ms apart, as the 5 s timer would send them.
+static void unloadIdle(int ticks, dispatch_block_t then) {
+    if (ticks <= 0) { then(); return; }
+    command(@"idle");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ unloadIdle(ticks - 1, then); });
+}
+
+// Idle ticks at the smoke clock `at` until one probes `page` as untouched,
+// then `during` runs at once, before the probe can answer.
+static void unloadTickUntil(BrowserPage *page, NSString *at, int ticks, dispatch_block_t during, dispatch_block_t then) {
+    if (ticks <= 0) { unloadFail(184, [page.address stringByAppendingString:@" was never probed"]); return; }
+    [smokeProbed removeAllObjects];
+    command([@"smoke-clock\t" stringByAppendingString:at]);
+    command(@"idle");
+    if (smokeProbed.count > 2) { unloadFail(185, @"more than two untouched probes in one tick"); return; }
+    if ([smokeProbed containsObject:@(page.load)]) { during(); then(); return; }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        unloadTickUntil(page, at, ticks - 1, during, then);
+    });
 }
 
 // Whether every kept page is still the same loaded page.
@@ -196,13 +241,13 @@ static void unloadProbeBits(NSArray<NSString *> *names, NSDictionary<NSString *,
 }
 
 static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
-    // A download that stays in progress for the whole stage, about 20 seconds.
+    // A download that stays in progress for the whole stage, about 60 seconds.
     __block int port = transferServe(^NSData *(NSString *path, int fd) {
         const char *head = "HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\n"
-            "Content-Disposition: attachment; filename=unload.bin\r\nContent-Length: 2000000\r\n\r\n";
+            "Content-Disposition: attachment; filename=unload.bin\r\nContent-Length: 6000000\r\n\r\n";
         if (write(fd, head, strlen(head)) < 0) return nil;
         char chunk[10000] = {0};
-        for (int i = 0; i < 200; i++) {
+        for (int i = 0; i < 600; i++) {
             if (write(fd, chunk, sizeof chunk) < 0) break;
             usleep(100000);
         }
@@ -211,8 +256,13 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
     if (!port) { unloadFail(142, @"loopback server"); return; }
     NSMutableDictionary<NSString *, NSArray *> *opened = [NSMutableDictionary dictionary];
     NSDictionary<NSString *, UnloadStep> *steps = @{
-        // A click in the main frame alone does not block. Scroll to a reading point.
+        // A reading key the page does not cancel does not block. Scroll to a reading point.
         @"read": ^(BrowserPage *page, WKWebView *web, dispatch_block_t next) {
+            unloadKey(web, 125, [NSString stringWithFormat:@"%C", (unichar)NSDownArrowFunctionKey]);
+            [web evaluateJavaScript:@"window.scrollTo(0, 600)" completionHandler:^(id v, NSError *e) { next(); }];
+        },
+        // Closing a consent banner is a click that changed what only memory holds.
+        @"consent": ^(BrowserPage *page, WKWebView *web, dispatch_block_t next) {
             linkClick(web, @"accept", 0, LinkLeft, ^{
                 __block BOOL removed = NO;
                 unloadWait(^BOOL {
@@ -220,9 +270,42 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                           completionHandler:^(id v, NSError *e) { removed = [v boolValue]; }];
                     return removed;
                 }, 3, 143, @"consent click", ^{
-                    [web evaluateJavaScript:@"window.scrollTo(0, 600)" completionHandler:^(id v, NSError *e) { next(); }];
+                    unloadWait(^BOOL { return (UnloadStateFor(page).marks & UnloadClick) != 0; }, 3, 179, @"click not noted", next);
                 });
             });
+        },
+        @"link-hash": ^(BrowserPage *page, WKWebView *web, dispatch_block_t next) {
+            linkClick(web, @"lk", 0, LinkLeft, ^{
+                unloadWait(^BOOL { return [web.URL.fragment isEqual:@"part"]; }, 3, 178, @"link not followed", ^{
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                        if (UnloadStateFor(page).marks & UnloadClick) { unloadFail(178, @"followed link counted as a click"); return; }
+                        next();
+                    });
+                });
+            });
+        },
+        @"arrows": ^(BrowserPage *page, WKWebView *web, dispatch_block_t next) {
+            unloadKey(web, 124, [NSString stringWithFormat:@"%C", (unichar)NSRightArrowFunctionKey]);
+            unloadWait(^BOOL { return (UnloadStateFor(page).marks & UnloadKeys) != 0; }, 3, 182, @"cancelled arrow key not noted", next);
+        },
+        // A twelve-page PDF from the web, which scrolls inside WebKit.
+        @"pdf": ^(BrowserPage *page, WKWebView *web, dispatch_block_t next) {
+            NSView *sheet = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 300, 400)];
+            PDFDocument *doc = [[PDFDocument alloc] initWithData:[sheet dataWithPDFInsideRect:sheet.bounds]];
+            for (int i = 1; i < 12; i++) [doc insertPage:[[doc pageAtIndex:0] copy] atIndex:i];
+            NSData *data = doc.dataRepresentation;
+            NSURL *url = web.URL;
+            if (@available(macOS 12.0, *))
+                [web loadSimulatedRequest:[NSURLRequest requestWithURL:url]
+                                 response:[[NSURLResponse alloc] initWithURL:url MIMEType:@"application/pdf"
+                                                       expectedContentLength:data.length textEncodingName:nil]
+                             responseData:data];
+            __block BOOL pdf = NO;
+            unloadWait(^BOOL {
+                [web evaluateJavaScript:@"document.contentType" inFrame:nil inContentWorld:UnloadWorld()
+                      completionHandler:^(id v, NSError *e) { pdf = [v isEqual:@"application/pdf"]; }];
+                return pdf && page.finished && !web.loading;
+            }, 5, 183, @"PDF document", next);
         },
         // Two simulated navigations give the tab a real back list.
         @"hist-a": ^(BrowserPage *page, WKWebView *web, dispatch_block_t next) {
@@ -232,8 +315,13 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                 navigate(shell, @"https://reader.invalid/unload-hist-c");
                 unloadWait(^BOOL { return page.finished && !web.loading && web.backForwardList.backList.count >= 1; }, 5, 144,
                            @"third history entry", ^{
-                    unloadHistory = unloadList(web);
-                    next();
+                    // Back once, so the list has a forward entry to keep.
+                    [web goBack];
+                    unloadWait(^BOOL { return page.finished && !web.loading && [web.URL.path isEqual:@"/unload-hist-b"] &&
+                                              web.backForwardList.forwardList.count == 1; }, 5, 144, @"back to the second entry", ^{
+                        unloadHistory = unloadList(web);
+                        next();
+                    });
                 });
             });
         },
@@ -298,14 +386,7 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
             }];
         },
         @"keys": ^(BrowserPage *page, WKWebView *web, dispatch_block_t next) {
-            [web.window makeFirstResponder:web];
-            for (int i = 0; i < 2; i++) {
-                NSEventType type = i ? NSEventTypeKeyUp : NSEventTypeKeyDown;
-                NSEvent *key = [NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:0
-                    timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:web.window.windowNumber context:nil
-                    characters:@"q" charactersIgnoringModifiers:@"q" isARepeat:NO keyCode:12];
-                if (type == NSEventTypeKeyDown) [web keyDown:key]; else [web keyUp:key];
-            }
+            unloadKey(web, 12, @"q");
             unloadWait(^BOOL { return (UnloadStateFor(page).marks & UnloadKeys) != 0; }, 3, 165, @"key press not noted", next);
         },
         @"canvas": ^(BrowserPage *page, WKWebView *web, dispatch_block_t next) {
@@ -381,10 +462,12 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
     };
     NSArray *names = @[@"read", @"hist-a", @"unplayed", @"webaudio", @"typed", @"focus", @"playing", @"played", @"download",
                        @"beforeunload", @"unload", @"removed", @"opener", @"edited", @"keys", @"canvas", @"body-attr",
-                       @"frame-click", @"frame-typed", @"frame-back", @"frame-edited", @"frame-attr", @"shadow-frame", @"closed-shadow", @"detached", @"declarative", @"declarative-video"];
+                       @"frame-click", @"frame-typed", @"frame-back", @"frame-edited", @"frame-attr", @"shadow-frame", @"closed-shadow", @"detached", @"declarative", @"declarative-video",
+                       @"consent", @"link-hash", @"arrows", @"session", @"pdf", @"paused"];
     NSArray *kept = @[@"typed", @"focus", @"playing", @"played", @"download", @"beforeunload", @"unload", @"removed", @"opener",
                       @"edited", @"keys", @"canvas", @"body-attr", @"frame-click", @"frame-typed", @"frame-back", @"frame-edited",
-                      @"frame-attr", @"shadow-frame", @"closed-shadow", @"detached", @"declarative", @"declarative-video"];
+                      @"frame-attr", @"shadow-frame", @"closed-shadow", @"detached", @"declarative", @"declarative-video",
+                      @"consent", @"link-hash", @"arrows", @"session", @"pdf", @"paused"];
     NSDictionary<NSString *, NSNumber *> *bits = @{
         @"read": @0, @"unplayed": @0, @"typed": @(UnloadInput), @"focus": @(UnloadFocus), @"playing": @(UnloadMedia),
         @"played": @(UnloadMedia), @"download": @(UnloadTransfer), @"beforeunload": @(UnloadBeforeUnload),
@@ -393,6 +476,9 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
         @"frame-click": @(UnloadFrameClick), @"frame-typed": @(UnloadInput), @"frame-back": @(UnloadInput),
         @"frame-edited": @(UnloadEdited), @"frame-attr": @(UnloadBeforeUnload), @"shadow-frame": @(UnloadMedia), @"closed-shadow": @(UnloadMedia), @"detached": @(UnloadMedia),
         @"declarative": @(UnloadMedia), @"declarative-video": @(UnloadMedia),
+        // link-hash changed its address, so the probe gives no answer at all.
+        @"consent": @(UnloadClick), @"arrows": @(UnloadKeys),
+        @"session": @(UnloadUnrestorable), @"pdf": @(UnloadUnrestorable), @"paused": @(UnloadMedia),
     };
     unloadOpen(shell, names, steps, opened, ^{
         command([@"new\t" stringByAppendingString:shell.wid]);
@@ -411,25 +497,41 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
             if (pages[@(read.load)] != read || pages[@(hist.load)] != hist || pages[@(unplayed.load)] != unplayed) {
                 unloadFail(175, @"untouched page released before ten minutes"); return;
             }
-            // Eleven minutes: every untouched page is probed. The scripted page
-            // is shown again while its probe runs, so it must stay.
-            command(@"smoke-clock\t660");
-            command(@"idle");
-            command([NSString stringWithFormat:@"select\t%@\t%@", shell.wid, opened[@"read"][0]]);
-            unloadWait(^BOOL { return !pages[@(hist.load)] && !pages[@(unplayed.load)]; }, 5, 150,
-                       @"untouched history or unplayed-media page kept at normal pressure", ^{
+            // Eleven minutes. Before the scripted page's probe answers, its
+            // deadline moves back: it stays. Only the host's recheck sees that.
+            unloadTickUntil(read, @"660", 40, ^{ command(@"smoke-clock\t0"); }, ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            if (pages[@(read.load)] != read) { unloadFail(180, @"page released after its deadline moved back"); return; }
+            // The once-a-minute native gate runs on real time, which the smoke clock skips.
+            for (NSArray *entry in opened.allValues) UnloadStateFor(entry[1]).probedAt = -INFINITY;
+            // Over thirteen minutes, but offline: nothing is probed or released.
+            smokeOffline = YES;
+            command(@"smoke-clock\t800");
+            unloadIdle(20, ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-            if (pages[@(read.load)] != read || unloadShown(shell) != read) {
-                unloadFail(176, @"page shown during its probe was released"); return;
+            smokeOffline = NO;
+            if (pages[@(read.load)] != read || pages[@(hist.load)] != hist || pages[@(unplayed.load)] != unplayed) {
+                unloadFail(177, @"untouched page released while offline"); return;
             }
+            // Online, two probes per tick. The history page is shown and
+            // hidden again while its probe runs, so it stays.
+            unloadTickUntil(hist, @"800", 40, ^{
+                command([NSString stringWithFormat:@"select\t%@\t%@", shell.wid, opened[@"hist-a"][0]]);
+                command([NSString stringWithFormat:@"select\t%@\t%@", shell.wid, blank]);
+            }, ^{
+            unloadIdle(25, ^{
+            unloadWait(^BOOL { return !pages[@(read.load)] && !pages[@(unplayed.load)]; }, 5, 150,
+                       @"untouched scripted or unplayed-media page kept at normal pressure", ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            if (pages[@(hist.load)] != hist) { unloadFail(176, @"page shown and hidden during its probe was released"); return; }
             NSString *lost = unloadReleased(kept, opened);
             if (lost) { unloadFail(151, [lost stringByAppendingString:@" was released"]); return; }
-            // Hidden again for over ten minutes: now it goes. The kept pages
-            // are offered again but backed off or held by the once-a-minute gate.
-            command([NSString stringWithFormat:@"select\t%@\t%@", shell.wid, blank]);
-            command(@"smoke-clock\t1300");
-            command(@"idle");
-            unloadWait(^BOOL { return !pages[@(read.load)]; }, 5, 150, @"untouched scripted page kept at normal pressure", ^{
+            // Ten more minutes hidden: the history page goes too.
+            for (NSArray *entry in opened.allValues) UnloadStateFor(entry[1]).probedAt = -INFINITY;
+            command(@"smoke-clock\t1500");
+            unloadIdle(25, ^{
+            unloadWait(^BOOL { return !pages[@(hist.load)]; }, 5, 150, @"untouched history page kept at normal pressure", ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
                 command(@"smoke-clock\t0");
                 NSString *lost = unloadReleased(kept, opened);
                 if (lost) { unloadFail(151, [lost stringByAppendingString:@" was released"]); return; }
@@ -453,6 +555,16 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                     unloadWait(^BOOL {
                         return [h isKindOfClass:WKWebView.class] && [unloadList(h) isEqual:unloadHistory];
                     }, 5, 154, @"back and forward list after reopening", ^{
+                    // The reopened entry cannot load in the smoke test. Retry
+                    // must keep Back and Forward.
+                    unloadWait(^BOOL { return restored.errorPage != nil; }, 5, 181, @"no error page for the reopened entry", ^{
+                    // Reapplying the saved list replaces its items.
+                    WKBackForwardListItem *before = h.backForwardList.currentItem;
+                    page_control(restored.load, 0);
+                    if (h.backForwardList.currentItem == before) { unloadFail(181, @"Retry did not reapply the saved history"); return; }
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                    unloadWait(^BOOL { return [unloadList(h) isEqual:unloadHistory]; }, 3, 181,
+                               [@"Retry changed the back and forward list: " stringByAppendingString:unloadList(h)], ^{
                         TransferCenter *center = TransferCenter.shared;
                         for (TransferRecord *r in center.records.copy)
                             if (r.state == DownloadActive) [center cancel:r];
@@ -469,13 +581,25 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                         center.list.clear();
                         if (center.records.count) { unloadFail(157, @"download records left"); return; }
                         puts("Untouched page checks passed: Memory Saver released the scripted, history and never-played media pages after ten minutes "
-                             "hidden at normal pressure, not after nine, and not while the page was shown during its probe; address, scroll and history restored; "
+                             "hidden at normal pressure, two probes per tick, not after nine, not offline, not after the deadline moved back and not while "
+                             "the page was shown and hidden during its probe; address, scroll and history restored, also after Retry; "
                              "speaker only for playing media, also in shadow roots, frames and detached elements; Web Audio noted; the probe reports each veto itself; "
-                             "typed, focused, edited, key, canvas, frame click, frame typing (also after Back), frame edit, frame body handler, playing, recently played, "
-                             "shadow-root and declarative shadow media, downloading, beforeunload, unload, body handler, removed-handler and opener pages kept; "
-                             "page script cannot clear a veto");
+                             "typed, focused, edited, key, cancelled arrow, click, canvas, frame click, frame typing (also after Back), frame edit, frame body handler, "
+                             "playing, recently played, shadow-root and declarative shadow media, downloading, beforeunload, unload, body handler, removed-handler, "
+                             "opener, sessionStorage, paused media and PDF pages kept; a followed link is not a click; page script cannot clear a veto");
                         done();
                         });
+            });
+            });
+            });
+            });
+            });
+                    });
+                    });
+                    });
+            });
+            });
+            });
             });
                     });
             });

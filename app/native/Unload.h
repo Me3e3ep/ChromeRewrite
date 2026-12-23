@@ -14,7 +14,7 @@ enum {
     UnloadFrameClick = 1 << 4, UnloadFocus = 1 << 5, UnloadEdited = 1 << 6, UnloadMedia = 1 << 7,
     UnloadCapture = 1 << 8, UnloadTransfer = 1 << 9, UnloadBeforeUnload = 1 << 10,
     UnloadFullscreen = 1 << 11, UnloadPictureInPicture = 1 << 12, UnloadRelated = 1 << 13,
-    UnloadUnrestorable = 1 << 14,
+    UnloadUnrestorable = 1 << 14, UnloadClick = 1 << 15,
 };
 static const NSTimeInterval UnloadAudioGrace = 60;
 static NSTimeInterval UnloadNow(void) { return NSProcessInfo.processInfo.systemUptime; }
@@ -34,8 +34,22 @@ static NSString *const UnloadLedgerSource =
     // Keys other than reading navigation and shortcuts: games, editors, players.
      "const reading = new Set(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','PageUp','PageDown','Home','End',' ',"
      "  'Tab','Escape','Shift','Control','Alt','Meta','CapsLock','Fn']);"
+    // A reading key the page cancels, such as an arrow in a game, is the page's own.
      "addEventListener('keydown', e => {"
-     "  if (e.isTrusted && !e.metaKey && !e.ctrlKey && !reading.has(e.key)) mark('keys');"
+     "  if (!e.isTrusted || e.metaKey || e.ctrlKey) return;"
+     "  if (!reading.has(e.key)) mark('keys');"
+     "  else setTimeout(() => { if (e.defaultPrevented) mark('keys'); });"
+     "}, true);"
+    // A click can start a timer or change a counter that only memory holds. It
+    // does not count when the browser followed a link or the page's address
+    // changed within a second, as single-page routers do.
+     "addEventListener('click', e => {"
+     "  if (!e.isTrusted) return;"
+     "  const from = location.href;"
+     "  const link = (e.composedPath()[0] ?? e.target)?.closest?.('a[href],area[href]');"
+     "  setTimeout(() => {"
+     "    if (location.href === from && !(link && !e.defaultPrevented)) mark('click');"
+     "  }, 1000);"
      "}, true);"
      "let acted = false;"
      "for (const type of ['pointerdown','mousedown','touchstart','wheel','keydown'])"
@@ -106,6 +120,20 @@ static NSString *const UnloadLedgerSource =
      "  return text.test(e.type) && e.value !== e.defaultValue;"
      "};"
      "const handlers = () => !!document.querySelector('body[onbeforeunload],body[onunload],frameset[onbeforeunload],frameset[onunload]');"
+    // Paused partway: the playback point would be lost.
+     "const started = e => e.currentTime > 0 && !e.ended;"
+     "const holding = () => {"
+     "  const roots = [document];"
+     "  for (let i = 0; i < roots.length; i++)"
+     "    for (const e of roots[i].querySelectorAll('*')) {"
+     "      if (e.shadowRoot) roots.push(e.shadowRoot);"
+     "      if (e instanceof HTMLMediaElement && (!e.paused || started(e))) return true;"
+     "    }"
+     "  for (const e of known) if (started(e)) return true;"
+     "  return false;"
+     "};"
+    // A reload starts sessionStorage empty, which signs some sites out.
+     "const stored = () => { try { return sessionStorage.length > 0; } catch (e) { return false; } };"
      "const fields = () => {"
      "  const roots = [document];"
      "  for (let i = 0; i < roots.length; i++)"
@@ -117,7 +145,8 @@ static NSString *const UnloadLedgerSource =
      "};"
     // The probe asks each subframe for what only its document shows.
      "if (top !== self) {"
-     "  globalThis.unloadFrameReport = () => (fields() ? 64 : 0) | (handlers() ? 1024 : 0);"
+     "  globalThis.unloadFrameReport = () => (fields() ? 64 : 0) | (handlers() ? 1024 : 0) | (holding() ? 128 : 0) |"
+     "    (stored() ? 16384 : 0);"
      "  return;"
      "}"
      "const editable = e => !!e && e !== document.body && e !== document.documentElement && (e.isContentEditable ||"
@@ -130,10 +159,13 @@ static NSString *const UnloadLedgerSource =
      "globalThis.untouchedReport = (expected, webkitPlaying) => {"
      "  let bits = 0;"
      "  for (const k of sticky)"
-     "    bits |= {input: 4, canvas: 4, keys: 8, 'frame-click': 16, edited: 64, beforeunload: 1024}[k] ?? 0;"
+     "    bits |= {input: 4, canvas: 4, keys: 8, 'frame-click': 16, edited: 64, beforeunload: 1024, click: 32768}[k] ?? 0;"
      "  if (performance.now() - media <= 60000) bits |= 128;"
      "  if (location.href !== expected || location.protocol !== 'https:' || document.readyState !== 'complete' ||"
      "      !document.body || document.designMode !== 'off' || !getSelection()?.isCollapsed) bits |= 16384;"
+    // A PDF or image scrolls inside WebKit, so scrollY says nothing about it.
+     "  try { if (!['text/html', 'text/plain'].includes(document.contentType) || sessionStorage.length) bits |= 16384; }"
+     "  catch (e) { bits |= 16384; }"
      "  if (editable(active())) bits |= 32;"
      "  if (document.fullscreenElement || document.webkitFullscreenElement) bits |= 2048;"
      "  if (document.pictureInPictureElement) bits |= 4096;"
@@ -146,7 +178,7 @@ static NSString *const UnloadLedgerSource =
      "      if (e.matches('input,textarea,select') && edited(e)) bits |= 64;"
      "      if (e instanceof HTMLMediaElement) {"
      "        if (e.currentSrc || e.src || e.querySelector('source')) sourced = true;"
-     "        if (!e.paused || e.webkitDisplayingFullscreen) bits |= 128;"
+     "        if (!e.paused || started(e) || e.webkitDisplayingFullscreen) bits |= 128;"
      "      }"
      "      if (e.localName === 'video' && e.webkitPresentationMode === 'picture-in-picture') bits |= 4096;"
      "      if (e !== document.scrollingElement && e !== document.body && e.scrollTop) bits |= 16384;"
@@ -158,6 +190,7 @@ static NSString *const UnloadLedgerSource =
     // says playing only while something plays, also in a declarative closed root.
      "  const session = navigator.mediaSession?.playbackState === 'playing';"
      "  if (webkitPlaying && (window.length || !sourced || session)) bits |= 128;"
+     "  for (const e of known) if (started(e)) bits |= 128;"
      "  if (handlers()) bits |= 1024;"
      "  return [location.href, scrollX, scrollY, bits];"
      "};"
@@ -295,7 +328,7 @@ static void sampleMedia(BrowserPage *page, dispatch_group_t checks);
         }
         if ([message.body isEqual:@"raw-media"]) { state.rawMedia = YES; sampleMedia(page, nil); return; }
         NSDictionary *bits = @{@"input": @(UnloadInput), @"canvas": @(UnloadInput), @"keys": @(UnloadKeys),
-                               @"frame-click": @(UnloadFrameClick), @"edited": @(UnloadEdited),
+                               @"frame-click": @(UnloadFrameClick), @"edited": @(UnloadEdited), @"click": @(UnloadClick),
                                @"beforeunload": @(UnloadBeforeUnload), @"media": @0};
         NSNumber *bit = [message.body isKindOfClass:NSString.class] ? bits[message.body] : nil;
         // Media marks only refresh the grace period. Anything unexpected keeps the page.
