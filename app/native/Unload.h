@@ -122,7 +122,32 @@ static NSString *const UnloadLedgerSource =
      "  if (e.type === 'file') return e.files.length > 0;"
      "  return text.test(e.type) && e.value !== e.defaultValue;"
      "};"
-     "const handlers = () => !!document.querySelector('body[onbeforeunload],body[onunload],frameset[onbeforeunload],frameset[onunload]');"
+    // An unload handler alone cannot ask to stay, so only beforeunload counts.
+     "const handlers = () => !!document.querySelector('body[onbeforeunload],frameset[onbeforeunload]');"
+    // Asked only as the last step before a release: would this frame's
+    // beforeunload handlers show the leave-page warning? A synthetic cancelable
+    // event runs them with no dialog. 0 is no; any other answer keeps the page.
+     "const ask = () => {"
+     "  const href = location.href, focus = document.activeElement;"
+     "  let e;"
+     "  try { e = document.createEvent('BeforeUnloadEvent'); e.initEvent('beforeunload', false, true); } catch (x) { return 4; }"
+     "  let threw = false;"
+     "  const caught = () => { threw = true; };"
+     "  addEventListener('error', caught, true);"
+     "  try { dispatchEvent(e); } catch (x) { threw = true; }"
+     "  removeEventListener('error', caught, true);"
+     "  if (e.defaultPrevented || e.returnValue !== '') return 1;"
+     "  if (threw) return 2;"
+     "  if (location.href !== href || document.activeElement !== focus) return 3;"
+     "  return 0;"
+     "};"
+    // Every frame below this one, also cross-origin. A frame the host has not
+    // heard from cannot be asked.
+     "const descendants = w => {"
+     "  let n = 0;"
+     "  try { for (let i = 0; i < w.length; i++) n += 1 + descendants(w[i]); } catch (x) { return Infinity; }"
+     "  return n;"
+     "};"
     // Paused partway: the playback point would be lost.
      "const started = e => e.currentTime > 0 && !e.ended;"
      "const holding = () => {"
@@ -159,6 +184,7 @@ static NSString *const UnloadLedgerSource =
      "};"
     // The probe asks each subframe for what only its document shows.
      "if (top !== self) {"
+     "  globalThis.unloadFrameAsk = ask;"
      "  globalThis.unloadFrameReport = () => (fields() ? 64 : 0) | (handlers() ? 1024 : 0) | (holding() ? 128 : 0) |"
      "    (stored() || scrolled() ? 16384 : 0);"
      "  return;"
@@ -170,6 +196,7 @@ static NSString *const UnloadLedgerSource =
      "const fixed = () => [...sticky].filter(k => k !== 'media');"
     // Reading position may be restored only before the reopened page is used.
      "globalThis.unloadRestorable = () => !acted && !fixed().length;"
+     "globalThis.unloadAsk = () => [ask(), descendants(window)];"
      "globalThis.untouchedReport = (expected, webkitPlaying) => {"
      "  let bits = 0;"
      "  for (const k of sticky)"
@@ -186,7 +213,9 @@ static NSString *const UnloadLedgerSource =
      "  if (window.opener) bits |= 8192;"
      "  let sourced = false;"
      "  const roots = [document];"
-     "  for (let i = 0; i < roots.length && !bits; i++) {"
+    // The page may be asked about its beforeunload handler, so that veto alone
+    // must not cut the walk short.
+     "  for (let i = 0; i < roots.length && !(bits & ~1024); i++) {"
      "    for (const e of roots[i].querySelectorAll('*')) {"
      "      if (e.shadowRoot) roots.push(e.shadowRoot);"
      "      if (e.matches('input,textarea,select') && edited(e)) bits |= 64;"
@@ -210,9 +239,9 @@ static NSString *const UnloadLedgerSource =
      "};"
      "})();";
 
-// Page world, every frame, document start. Notes beforeunload and unload
-// handlers (addEventListener on the window, the onbeforeunload and onunload
-// setters, including the body forms) and media the ledger cannot see: Web
+// Page world, every frame, document start. Notes beforeunload handlers
+// (addEventListener on the window, the onbeforeunload setter, including the
+// body form; an unload handler alone cannot ask to stay) and media the ledger cannot see: Web
 // Audio, play() outside the document or in a shadow root, closed shadow
 // roots, and media events inside any shadow root it attaches. It can only add
 // a mark, which the ledger keeps; removing the handler later does not clear
@@ -249,7 +278,7 @@ static NSString *const UnloadRegistrationSource =
      "const events = EventTarget.prototype;"
      "events.addEventListener = wrap(events.addEventListener, (add, self, args) => {"
      "  const type = String(args[0]);"
-     "  if ((self === target || self == null) && (type === 'beforeunload' || type === 'unload') && args[1]) veto();"
+     "  if ((self === target || self == null) && type === 'beforeunload' && args[1]) veto();"
      "  return apply(add, self, args);"
      "});"
      "const hook = (owner, name) => {"
@@ -261,7 +290,7 @@ static NSString *const UnloadRegistrationSource =
      "    return;"
      "  }"
      "};"
-     "for (const name of ['onbeforeunload', 'onunload']) {"
+     "for (const name of ['onbeforeunload']) {"
      "  hook(window, name);"
      "  if (window.HTMLBodyElement) hook(HTMLBodyElement.prototype, name);"
      "  if (window.HTMLFrameSetElement) hook(HTMLFrameSetElement.prototype, name);"
@@ -298,6 +327,11 @@ static NSString *const UnloadRegistrationSource =
 @property uint32_t marks;
 @property NSTimeInterval mediaAt, probedAt;
 @property BOOL probing, rawMedia;
+// Asking the page: one ask at a time, and after a page said to stay, the
+// next ask waits 30 minutes, doubling up to 4 hours, for this document.
+@property BOOL asking;
+@property NSUInteger refusals;
+@property NSTimeInterval askAfter;
 // Frames whose ledger reports media really playing.
 @property(nonatomic, strong) NSMutableSet<NSString *> *playingFrames;
 // Live subframes by ledger ID, for the probe.
@@ -311,7 +345,7 @@ static UnloadState *UnloadStateFor(BrowserPage *page) {
     UnloadState *state = [unloadStates objectForKey:page];
     if (!state) {
         state = [UnloadState new];
-        state.mediaAt = state.probedAt = -INFINITY;
+        state.mediaAt = state.probedAt = state.askAfter = -INFINITY;
         state.playingFrames = [NSMutableSet set];
         state.frames = [NSMutableDictionary dictionary];
         [unloadStates setObject:state forKey:page];
@@ -370,6 +404,8 @@ static void UnloadReset(BrowserPage *page) {
     UnloadState *state = [unloadStates objectForKey:page];
     state.marks = 0;
     state.rawMedia = NO;
+    state.refusals = 0;
+    state.askAfter = -INFINITY;
     [state.playingFrames removeAllObjects];
     [state.frames removeAllObjects];
 }
@@ -389,6 +425,28 @@ static void UnloadAskFrames(WKWebView *web, NSArray<WKFrameInfo *> *frames, uint
             if (error || reported < 0 || reported > UINT32_MAX || reported != floor(reported)) { done(NO, 0); return; }
             UnloadAskFrames(web, rest, bits | (uint32_t)reported, done);
         }];
+}
+
+// Each live subframe's beforeunload handlers, one frame after another. Only
+// a quiet answer (0) from every frame still there is yes.
+static void UnloadAskEachFrame(WKWebView *web, NSArray<WKFrameInfo *> *frames, void (^done)(BOOL quiet)) {
+    if (!frames.count) { done(YES); return; }
+    NSArray *rest = [frames subarrayWithRange:NSMakeRange(1, frames.count - 1)];
+    [web callAsyncJavaScript:@"return globalThis.unloadFrameAsk?.() ?? null" arguments:nil
+        inFrame:frames.firstObject inContentWorld:UnloadWorld() completionHandler:^(id value, NSError *error) {
+            if (error && [error.domain isEqual:WKErrorDomain] && error.code == WKErrorJavaScriptInvalidFrameTarget) {
+                UnloadAskEachFrame(web, rest, done);
+                return;
+            }
+            if (error || ![value isEqual:@0]) { done(NO); return; }
+            UnloadAskEachFrame(web, rest, done);
+        }];
+}
+
+static void UnloadRefused(UnloadState *state) {
+    state.asking = NO;
+    state.refusals++;
+    state.askAfter = UnloadNow() + MIN(1800 * pow(2, state.refusals - 1), 4 * 3600);
 }
 
 // WebKit reports any media element with a source as playing, even one that

@@ -917,7 +917,7 @@ impl Services {
         }
         self.metrics
             .record(now, Measurement::Tabs { loaded, unloaded });
-        format!("Loaded tabs: {loaded}\nUnloaded tabs: {unloaded}\nIdle candidates over 5 minutes: {}\nRule string payload: {} bytes\nAutomatic release: passive HTTPS pages and read-only local PDFs hidden over 5 minutes. Memory Saver: also HTTPS pages hidden over 10 minutes with no input, edits, focus, media, transfers or beforeunload handler.",self.policy.candidates(now).len(),self.filter_bytes)
+        format!("Loaded tabs: {loaded}\nUnloaded tabs: {unloaded}\nIdle candidates over 5 minutes: {}\nRule string payload: {} bytes\nAutomatic release: passive HTTPS pages and read-only local PDFs hidden over 5 minutes. Memory Saver: also HTTPS pages hidden over 10 minutes with no input, edits, focus, media or transfers, and no beforeunload handler that would warn.",self.policy.candidates(now).len(),self.filter_bytes)
     }
 }
 impl Drop for Services {

@@ -59,6 +59,7 @@ unsafe extern "C" {
     fn page_activity(load: u64) -> u32;
     fn web_probe(load: u64, simulate: bool, untouched: bool, ready: WebReady);
     fn web_certified(load: u64) -> bool;
+    fn web_ask(load: u64, simulate: bool, signals: u32, ready: WebReady);
     fn web_online() -> bool;
     fn web_scroll(load: u64, x: f64, y: f64, zoom: f64);
     fn pdf_eligible(load: u64) -> bool;
@@ -317,7 +318,13 @@ impl Browser {
     ) {
         let windows = self.tabs.windows();
         self.services.observe_activity(&windows, activity);
-        let Some(class) = signals.class() else {
+        // A page whose only veto is a beforeunload handler is asked last.
+        let ask = signals.askable();
+        let Some(class) = (if ask {
+            Some(memory::ReleaseClass::Untouched)
+        } else {
+            signals.class()
+        }) else {
             return;
         };
         if !self.services.releasable_as(&key, simulate, class)
@@ -339,6 +346,12 @@ impl Browser {
         else {
             return;
         };
+        // Its answer comes back here with the veto cleared, and every check
+        // above runs again.
+        if ask {
+            unsafe { web_ask(key.load.0, simulate, signals.0, web_ready) };
+            return;
+        }
         for event in self
             .engine
             .observe(&key, false, activity(&key), tab.revision, None)
