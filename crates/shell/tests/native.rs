@@ -456,6 +456,66 @@ fn native_tab_drag_live() {
     );
 }
 
+// Address display, suggestions, new tab page and bookmarks bar in both themes.
+#[cfg(target_os = "macos")]
+#[test]
+fn native_address_display() {
+    let _appkit_guard = APPKIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("shell-address-display-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let exe = dir.join("address-display");
+    assert!(std::process::Command::new("xcrun")
+        .args(["clang", "-fobjc-arc", "-fblocks", "-framework", "AppKit"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native/address_display.m"
+        ))
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .unwrap()
+        .success());
+    let mut run = std::process::Command::new(exe);
+    if let Some(previews) = std::env::var_os("SHELL_PREVIEW_DIR") {
+        run.env("SHELL_PREVIEW_DIR", previews);
+    }
+    let output = run.output().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(
+        output.status.success(),
+        "{}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Timing and memory only, so it never fails on speed. Run with
+/// `cargo test -p shell --test native native_address_bench -- --ignored --nocapture`.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore]
+fn native_address_bench() {
+    let _appkit_guard = APPKIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("shell-address-bench-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let exe = dir.join("address-bench");
+    assert!(std::process::Command::new("xcrun")
+        .args(["clang", "-fobjc-arc", "-fblocks", "-framework", "AppKit"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native/address_bench.m"
+        ))
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .unwrap()
+        .success());
+    let output = std::process::Command::new(exe).output().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    print!("{}", String::from_utf8_lossy(&output.stdout));
+    assert!(output.status.success());
+}
+
 /// Timing only, so it never fails on speed. Run with
 /// `cargo test -p shell --test native native_strip_bench -- --ignored --nocapture`.
 #[cfg(target_os = "macos")]
