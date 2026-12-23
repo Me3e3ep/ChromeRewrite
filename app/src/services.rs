@@ -6,7 +6,7 @@ use contracts::{
     Activity, PageKey, PageState, Visit, WindowSnapshot,
 };
 use library::{Bookmark, Library};
-use memory::{MemoryPolicy, Pressure};
+use memory::{MemoryPolicy, Pressure, ReleaseClass};
 use recovery::{
     Draft, DraftIdentity, FieldKind, KeyProvider, NavigationState, ReadingPosition, RecoveryStore,
 };
@@ -61,6 +61,8 @@ pub struct Services {
     retry_at: Option<std::time::Duration>,
     retry_delay: std::time::Duration,
     prune: Prune,
+    // Added to the clock in smoke tests only.
+    smoke_clock: std::time::Duration,
 }
 
 const FIRST_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
@@ -230,6 +232,7 @@ impl Services {
             retry_at: None,
             retry_delay: std::time::Duration::ZERO,
             prune: Prune::Idle,
+            smoke_clock: std::time::Duration::ZERO,
         }
     }
     pub fn rules(&mut self) -> String {
@@ -640,7 +643,30 @@ impl Services {
         } else {
             std::time::Duration::ZERO
         };
-        self.start.elapsed() + extra
+        self.clock() + extra
+    }
+    // Elapsed time, plus the smoke test's offset.
+    fn clock(&self) -> std::time::Duration {
+        self.start.elapsed()
+            + if self.smoke {
+                self.smoke_clock
+            } else {
+                std::time::Duration::ZERO
+            }
+    }
+    pub fn set_smoke_clock(&mut self, offset: std::time::Duration) {
+        if self.smoke {
+            self.smoke_clock = offset;
+        }
+    }
+    /// The urgent slot may probe this page as an untouched script page.
+    pub fn untouched_urgent_due(&self, key: &PageKey) -> bool {
+        self.policy.untouched_urgent_due(key, self.clock())
+    }
+    /// A normal idle release may probe this page as an untouched script
+    /// page. Never while `memory::UNTOUCHED_IDLE_THRESHOLD` is None.
+    pub fn untouched_idle_due(&self, key: &PageKey) -> bool {
+        self.policy.untouched_idle_due(key, self.clock())
     }
     pub fn candidates(&self, simulate: bool) -> Vec<PageKey> {
         self.policy.candidates(self.now(simulate))
@@ -661,7 +687,7 @@ impl Services {
             std::time::Duration::ZERO
         };
         self.policy
-            .urgent_candidate(self.start.elapsed() + advance, exclude)
+            .urgent_candidate(self.clock() + advance, exclude)
     }
     pub fn urgent_refused(&mut self, advance: std::time::Duration) {
         let advance = if self.smoke {
@@ -669,10 +695,18 @@ impl Services {
         } else {
             std::time::Duration::ZERO
         };
-        self.policy.urgent_refused(self.start.elapsed() + advance);
+        self.policy.urgent_refused(self.clock() + advance);
     }
     /// Whether a page may still be released when an asynchronous check
     /// returns: past the normal deadline, or past the current pressure one.
+    /// Whether a probed web page may still be released. An untouched page
+    /// needs the pressure or proactive deadline at the time of the answer.
+    pub fn releasable_as(&self, key: &PageKey, simulate: bool, class: ReleaseClass) -> bool {
+        match class {
+            ReleaseClass::Passive => self.releasable(key, simulate),
+            ReleaseClass::Untouched => self.policy.untouched_due(key, self.clock()),
+        }
+    }
     pub fn releasable(&self, key: &PageKey, simulate: bool) -> bool {
         let now = self.now(simulate);
         self.policy.candidates(now).contains(key)
@@ -725,7 +759,7 @@ impl Services {
         }
         self.metrics
             .record(now, Measurement::Tabs { loaded, unloaded });
-        format!("Loaded tabs: {loaded}\nUnloaded tabs: {unloaded}\nIdle candidates over 5 minutes: {}\nRule string payload: {} bytes\nAutomatic release: passive HTTPS pages and read-only local PDFs.",self.policy.candidates(now).len(),self.filter_bytes)
+        format!("Loaded tabs: {loaded}\nUnloaded tabs: {unloaded}\nIdle candidates over 5 minutes: {}\nRule string payload: {} bytes\nAutomatic release: passive HTTPS pages and read-only local PDFs. Under memory pressure, also HTTPS pages hidden over 10 minutes with no input, edits, focus, media, transfers or beforeunload handler.",self.policy.candidates(now).len(),self.filter_bytes)
     }
 }
 impl Drop for Services {
@@ -749,6 +783,35 @@ mod tests {
             conversation: "chat-1".into(),
             field: "prompt-textarea".into(),
         }
+    }
+
+    #[test]
+    fn untouched_pages_need_pressure_and_ten_minutes() {
+        use contracts::{LoadId, TabId};
+        use std::time::Duration;
+        let mut s = Services::new(true);
+        let key = PageKey {
+            tab: TabId(1),
+            load: LoadId(1),
+        };
+        s.policy
+            .observe(Duration::ZERO, &key, false, &Activity::default());
+        s.set_smoke_clock(Duration::from_secs(3600));
+        // Without pressure only the passive class applies.
+        assert!(s.releasable_as(&key, false, ReleaseClass::Passive));
+        assert!(!s.releasable_as(&key, false, ReleaseClass::Untouched));
+        assert!(!s.untouched_urgent_due(&key) && !s.untouched_idle_due(&key));
+        s.pressure(Pressure::Critical);
+        assert!(s.untouched_urgent_due(&key));
+        assert!(s.releasable_as(&key, false, ReleaseClass::Untouched));
+        // Hidden five minutes: passive yes, untouched not yet.
+        s.set_smoke_clock(Duration::from_secs(300));
+        assert!(s.releasable_as(&key, false, ReleaseClass::Passive));
+        assert!(!s.releasable_as(&key, false, ReleaseClass::Untouched));
+        // Pressure ends before the probe answers.
+        s.set_smoke_clock(Duration::from_secs(3600));
+        s.pressure(Pressure::Normal);
+        assert!(!s.releasable_as(&key, false, ReleaseClass::Untouched));
     }
 
     #[test]

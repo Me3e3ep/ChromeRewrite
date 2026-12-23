@@ -35,6 +35,7 @@ type WebReady = extern "C" fn(
     usize,
     *const c_char,
     *const c_char,
+    u32,
 );
 type Report = extern "C" fn(u64, u64, *const c_char, *const c_char, bool, bool);
 unsafe extern "C" {
@@ -56,7 +57,7 @@ unsafe extern "C" {
     fn web_invalidate_history();
     fn web_stage_history(tab: u64, url: *const c_char, bytes: *const u8, length: usize);
     fn page_activity(load: u64) -> u32;
-    fn web_probe(load: u64, simulate: bool, ready: WebReady);
+    fn web_probe(load: u64, simulate: bool, untouched: bool, ready: WebReady);
     fn web_certified(load: u64) -> bool;
     fn web_scroll(load: u64, x: f64, y: f64, zoom: f64);
     fn pdf_eligible(load: u64) -> bool;
@@ -181,14 +182,24 @@ impl Browser {
     fn sweep_with(&mut self, simulate: bool, advance: std::time::Duration) {
         let windows = self.tabs.windows();
         self.services.observe_activity(&windows, activity);
-        let keys = self.services.candidates(simulate);
-        for key in keys.clone() {
-            self.release(key, &windows, simulate);
+        // Pages the normal deadline handles, which the urgent slot skips.
+        let mut handled = Vec::new();
+        for key in self.services.candidates(simulate) {
+            // Untouched script pages only after UNTOUCHED_IDLE_THRESHOLD (off).
+            let untouched = self.services.untouched_idle_due(&key);
+            let released = self.release(key.clone(), &windows, simulate, untouched);
+            // A page past the normal deadline that only passed the passive
+            // check stays open to the urgent slot's untouched check.
+            if released == Release::Released || !self.services.untouched_urgent_due(&key) {
+                handled.push(key);
+            }
         }
         // A page the native side refuses, such as a parked form PDF, passes
-        // the urgent slot to the next candidate in the same tick.
-        while let Some(key) = self.services.urgent_candidate(advance, &keys) {
-            if self.release(key, &windows, simulate) != Release::Refused {
+        // the urgent slot to the next candidate in the same tick. Only this
+        // slot may release an untouched script page under pressure.
+        while let Some(key) = self.services.urgent_candidate(advance, &handled) {
+            let untouched = self.services.untouched_urgent_due(&key);
+            if self.release(key, &windows, simulate, untouched) != Release::Refused {
                 break;
             }
             self.services.urgent_refused(advance);
@@ -199,6 +210,7 @@ impl Browser {
         key: PageKey,
         windows: &[contracts::WindowSnapshot],
         simulate: bool,
+        untouched: bool,
     ) -> Release {
         let Some((load, url, pos)) = self.positions.get(&key.tab) else {
             if windows
@@ -206,7 +218,7 @@ impl Browser {
                 .flat_map(|w| &w.tabs)
                 .any(|t| t.id == key.tab && t.load == key.load && web_candidate(&t.url))
             {
-                unsafe { web_probe(key.load.0, simulate, web_ready) };
+                unsafe { web_probe(key.load.0, simulate, untouched, web_ready) };
                 return Release::Probing;
             }
             return Release::Refused;
@@ -267,10 +279,19 @@ impl Browser {
     }
     // A WebKit probe can finish after selection, navigation, or close. Recheck
     // the current load, full idle interval and activity before writing anything.
-    fn release_web(&mut self, key: PageKey, state: NavigationState, simulate: bool) {
+    fn release_web(
+        &mut self,
+        key: PageKey,
+        state: NavigationState,
+        simulate: bool,
+        signals: memory::Signals,
+    ) {
         let windows = self.tabs.windows();
         self.services.observe_activity(&windows, activity);
-        if !self.services.releasable(&key, simulate)
+        let Some(class) = signals.class() else {
+            return;
+        };
+        if !self.services.releasable_as(&key, simulate, class)
             || !unsafe { web_certified(key.load.0) }
             || !self.flush()
         {
@@ -517,6 +538,15 @@ impl Browser {
                 ));
             }
             "simulate-idle" if smoke_mode() => self.sweep(true),
+            // Move the smoke test's clock forward by this many seconds.
+            "smoke-clock" if smoke_mode() => {
+                let seconds = fields
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("Expected seconds.")?;
+                self.services
+                    .set_smoke_clock(std::time::Duration::from_secs(seconds));
+            }
             "smoke-clear-history" if smoke_mode() => {
                 let reply = self.library(serde_json::json!({"op":"history-delete-range"}));
                 if reply.get("error").is_some() {
@@ -761,6 +791,7 @@ extern "C" fn web_ready(
     length: usize,
     back: *const c_char,
     forward: *const c_char,
+    signals: u32,
 ) {
     let key = PageKey {
         tab: TabId(tab),
@@ -779,7 +810,7 @@ extern "C" fn web_ready(
         interaction: (!history.is_null() && length > 0)
             .then(|| unsafe { std::slice::from_raw_parts(history, length) }.to_vec()),
     };
-    APP.with_borrow_mut(|app| app.release_web(key, state, simulate));
+    APP.with_borrow_mut(|app| app.release_web(key, state, simulate, memory::Signals(signals)));
 }
 
 extern "C" fn report(

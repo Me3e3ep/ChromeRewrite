@@ -110,6 +110,7 @@ static void checkSmoke(BrowserPage *page, NSString *title);
 static BOOL ignoredFailure(NSError *error);
 #import "Transfers.h"
 #import "Links.h"
+#import "Unload.h"
 
 @implementation BrowserPage
 - (void)popoverDidClose:(NSNotification *)note {
@@ -180,6 +181,7 @@ static BOOL ignoredFailure(NSError *error);
     // Until a navigation commits, the current document stays marked unsafe.
     self.unsafeNavigation = self.pendingUnsafe;
     self.pendingUnsafe = NO;
+    UnloadReset(self);
     self.committed = YES;
     [self hideError];
     [self stopBackup];
@@ -269,9 +271,11 @@ static BOOL ignoredFailure(NSError *error) {
         action.request.HTTPBody || action.request.HTTPBodyStream || action.shouldPerformDownload;
 
     self.generation++;
-    if (!action.targetFrame.mainFrame || ![action.request.HTTPMethod isEqual:@"GET"] ||
-        action.request.HTTPBody || action.request.HTTPBodyStream || action.shouldPerformDownload ||
-        self.finished) self.unsafeNavigation = YES;
+    // A plain GET inside a frame leaves the main document restorable. Frames
+    // still keep passive pages (passive.js) and are checked for untouched ones.
+    BOOL frame = action.targetFrame && !action.targetFrame.mainFrame;
+    if (!action.targetFrame || ![action.request.HTTPMethod isEqual:@"GET"] || action.request.HTTPBody ||
+        action.request.HTTPBodyStream || action.shouldPerformDownload || (self.finished && !frame)) self.unsafeNavigation = YES;
     if (TransferDecideAction(self, action, decide)) return;
     if (LinkDecideAction(self, action, decide)) return;
     NSString *scheme = action.request.URL.scheme.lowercaseString;
@@ -344,7 +348,7 @@ static void sampleMedia(BrowserPage *page, dispatch_group_t checks);
 @implementation MediaHintHandler
 - (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
     for (BrowserPage *page in pages.allValues)
-        if (page.view == message.webView) { sampleMedia(page, nil); return; }
+        if (page.view == message.webView) { UnloadMediaSeen(page); sampleMedia(page, nil); return; }
 }
 @end
 static WKContentWorld *mediaHintWorld(void) { return [WKContentWorld worldWithName:@"ChromeRewrite.MediaHint"]; }
@@ -355,6 +359,7 @@ static void installMediaHint(WKUserContentController *controller) {
     if (!installed) installed = [NSHashTable weakObjectsHashTable];
     if ([installed containsObject:controller]) return;
     [installed addObject:controller];
+    UnloadInstall(controller);
     [controller addScriptMessageHandler:[MediaHintHandler new] contentWorld:mediaHintWorld() name:@"mediaHint"];
     NSString *source = @"for (const type of ['playing', 'pause', 'ended', 'emptied'])"
         " addEventListener(type, e => { if (e.isTrusted) window.webkit.messageHandlers.mediaHint.postMessage(0); }, true);";
@@ -424,7 +429,7 @@ void page_open(uint64_t tab, uint64_t load, const char *raw) {
     if (restoreHistory(page, web, text)) return;
     if (smoke && [text hasPrefix:@"https://reader.invalid/"]) {
         NSString *body = [text hasSuffix:@"edit"] ? @"<textarea>unfinished</textarea>" : @"<article style='height:5000px'>Study</article>";
-        [web loadHTMLString:[@"<!doctype html><title>Reading</title>" stringByAppendingString:body]
+        [web loadHTMLString:UnloadSmokeHTML(text) ?: [@"<!doctype html><title>Reading</title>" stringByAppendingString:body]
             baseURL:[NSURL URLWithString:text]];
         return;
     }
@@ -540,7 +545,7 @@ uint32_t page_activity(uint64_t load) {
 }
 
 typedef void (*WebReady)(uint64_t, uint64_t, const char *, double, double, double, bool,
-                         const uint8_t *, size_t, const char *, const char *);
+                         const uint8_t *, size_t, const char *, const char *, uint32_t);
 
 static NSString *historyList(NSArray<WKBackForwardListItem *> *items) {
     NSMutableArray *urls = [NSMutableArray array];
@@ -573,31 +578,43 @@ bool web_certified(uint64_t load) {
     return page.approved && canProbe(page, page.approvedGeneration);
 }
 
-void web_probe(uint64_t load, bool simulate, WebReady ready) {
+// The passive check runs once per hidden document. An untouched check, which
+// Rust asks for only under memory pressure, runs at most once a minute.
+void web_probe(uint64_t load, bool simulate, bool untouched, WebReady ready) {
     BrowserPage *page = pages[@(load)];
     uint64_t generation = page.generation;
-    if (!canProbe(page, generation) || page.probe == generation) return;
+    if (!canProbe(page, generation) || (untouched ? !UnloadMayProbe(page) : page.probe == generation)) return;
     // Once per hidden document, including rejection or a hung web process.
-    page.probe = generation;
+    if (!untouched) page.probe = generation;
     WKWebView *web = (WKWebView *)page.view;
+    void (^certify)(uint32_t, double, double) = ^(uint32_t signals, double x, double y) {
+        NSData *history = sessionHistory(web);
+        if (!history) return;
+        page.approvedGeneration = generation;
+        page.approved = YES;
+        ready(page.tab, load, LossyUTF8(page.address), x, y, web.pageZoom, simulate,
+              history.length ? history.bytes : NULL, history.length,
+              LossyUTF8(historyList(web.backForwardList.backList)),
+              LossyUTF8(historyList(web.backForwardList.forwardList)), signals);
+        page.approved = NO;
+    };
     if (@available(macOS 12.0, *)) {
         [web requestMediaPlaybackStateWithCompletionHandler:^(WKMediaPlaybackState state) {
-            if (state != WKMediaPlaybackStateNone || !canProbe(page, generation)) return;
+            // Playing media, including Web Audio, keeps every page. Paused
+            // media keeps only a passive one.
+            BOOL quiet = state == WKMediaPlaybackStateNone || (untouched && state == WKMediaPlaybackStatePaused);
+            if (!quiet || !canProbe(page, generation)) return;
             [web evaluateJavaScript:@"globalThis.readOnlyPosition?.()"
                 inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld
                 completionHandler:^(id value, NSError *error) {
-                    if (error || !canProbe(page, generation) || ![value isKindOfClass:NSArray.class] ||
-                        [value count] != 3 || ![value[0] isEqual:page.address] ||
-                        ![value[1] isKindOfClass:NSNumber.class] || ![value[2] isKindOfClass:NSNumber.class]) return;
-                    NSData *history = sessionHistory(web);
-                    if (!history) return;
-                    page.approvedGeneration = generation;
-                    page.approved = YES;
-                    ready(page.tab, load, LossyUTF8(page.address), [value[1] doubleValue],
-                          [value[2] doubleValue], web.pageZoom, simulate, history.length ? history.bytes : NULL,
-                          history.length, LossyUTF8(historyList(web.backForwardList.backList)),
-                          LossyUTF8(historyList(web.backForwardList.forwardList)));
-                    page.approved = NO;
+                    if (!canProbe(page, generation)) return;
+                    if (!error && state == WKMediaPlaybackStateNone && [value isKindOfClass:NSArray.class] &&
+                        [value count] == 3 && [value[0] isEqual:page.address] &&
+                        [value[1] isKindOfClass:NSNumber.class] && [value[2] isKindOfClass:NSNumber.class]) {
+                        certify(UnloadAnswered | UnloadPassive, [value[1] doubleValue], [value[2] doubleValue]);
+                        return;
+                    }
+                    if (untouched) UnloadProbe(page, web, ^BOOL { return canProbe(page, generation); }, certify);
                 }];
         }];
     }
@@ -608,9 +625,12 @@ void web_scroll(uint64_t load, double x, double y, double zoom) {
     if (![page.view isKindOfClass:WKWebView.class] || !page.finished || page.unsafeNavigation) return;
     WKWebView *web = (WKWebView *)page.view;
     web.pageZoom = zoom;
-    [web callAsyncJavaScript:@"if(location.href===expected && globalThis.readOnlyPosition?.()) window.scrollTo(x,y)"
+    [web callAsyncJavaScript:@"if(location.href!==expected || !globalThis.readOnlyPosition?.()) return false; window.scrollTo(x,y); return true"
         arguments:@{@"expected":page.address, @"x":@(x), @"y":@(y)}
-        inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld completionHandler:nil];
+        inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id passive, NSError *error) {
+            // A page released as untouched runs scripts, so the passive check fails.
+            if (!error && ![passive boolValue]) UnloadRestoreScroll(page, web, x, y);
+        }];
 }
 
 // Address strings remain owned by the page for the duration of the Rust call.
@@ -695,7 +715,7 @@ void page_navigate(uint64_t tab, uint64_t from, uint64_t to, const char *raw) {
         // Simulated responses create real history entries without a network.
         if (@available(macOS 12.0, *))
             [web loadSimulatedRequest:[NSURLRequest requestWithURL:url]
-                responseHTMLString:@"<!doctype html><title>Reading</title><article style='height:5000px'>Study</article>"];
+                responseHTMLString:UnloadSmokeHTML(text) ?: @"<!doctype html><title>Reading</title><article style='height:5000px'>Study</article>"];
         return;
     }
     [web loadRequest:[NSURLRequest requestWithURL:url]];
@@ -1270,8 +1290,10 @@ static BOOL checkLoadingObservers(void) {
     return web == loadingObservers;
 }
 
+#import "UnloadSmoke.h"
+
 static void checkWebIdle(BrowserPage *page) {
-    if (![page.address hasPrefix:@"https://reader.invalid/"]) return;
+    if (![page.address hasPrefix:@"https://reader.invalid/"] || UnloadSmokeHTML(page.address)) return;
     WKWebView *web = (WKWebView *)page.view;
     ShellView *shell = (ShellView *)web.window.contentView;
     NSString *select = [NSString stringWithFormat:@"select\t%@\t%@", shell.wid,shell.selected];
@@ -1324,7 +1346,7 @@ static void checkWebIdle(BrowserPage *page) {
                     dispatch_async(dispatch_get_main_queue(), ^{
                         if (refreshCount != before + 1) { finishSmoke(63); return; }
                         puts("Tab activity refresh checks passed: one coalesced render, loading observers balanced");
-                        checkMediaHints(page, ^{ TransferSmoke(shell); });
+                        checkMediaHints(page, ^{ UnloadSmoke(shell, ^{ TransferSmoke(shell); }); });
                     });
                 }];
         }];
