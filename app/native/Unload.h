@@ -24,16 +24,14 @@ static WKContentWorld *UnloadWorld(void) { return [WKContentWorld worldWithName:
 // Installed at document start in every frame, in the ledger's own world.
 static NSString *const UnloadLedgerSource =
     @"(() => {"
+     "\"use strict\";"
      "const sticky = new Set();"
-     "const mark = kind => {"
-     "  if (sticky.has(kind)) return;"
-     "  sticky.add(kind);"
-     "  try { window.webkit.messageHandlers.unloadSignal.postMessage(kind); } catch (e) {}"
-     "};"
-     // Edits in any frame, as Chromium's kUserEdits and kFormInteractions.
+     "const post = body => { try { window.webkit.messageHandlers.unloadSignal.postMessage(body); } catch (e) {} };"
+     "const mark = kind => { if (!sticky.has(kind)) { sticky.add(kind); post(kind); } };"
+    // Edits in any frame, as Chromium's kUserEdits and kFormInteractions.
      "for (const type of ['beforeinput','input','change','paste','drop','cut','submit','compositionstart'])"
      "  addEventListener(type, e => { if (e.isTrusted) mark('input'); }, true);"
-     // Keys other than reading navigation and shortcuts: games, editors, players.
+    // Keys other than reading navigation and shortcuts: games, editors, players.
      "const reading = new Set(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','PageUp','PageDown','Home','End',' ',"
      "  'Tab','Escape','Shift','Control','Alt','Meta','CapsLock','Fn']);"
      "addEventListener('keydown', e => {"
@@ -44,32 +42,57 @@ static NSString *const UnloadLedgerSource =
      "  addEventListener(type, e => {"
      "    if (!e.isTrusted) return;"
      "    acted = true;"
-     "    if (top !== self && type !== 'wheel' && type !== 'keydown') mark('frame-click');"
+     "    if (type === 'wheel' || type === 'keydown') return;"
+     "    if (top !== self) mark('frame-click');"
+    // Drawing, games and editors on a canvas keep their state only in memory.
+     "    if ((e.composedPath()[0] ?? e.target)?.localName === 'canvas') mark('canvas');"
      "  }, {capture: true, passive: true});"
-     // Set by the page-world registration hook below. A page can only add it.
+    // Set by the page-world hook below. A page can only add these.
      "addEventListener('chromerewrite-unload-veto', () => mark('beforeunload'), true);"
-     // Raw WebKit playback is trusted for Web Audio and media outside the DOM.
      "addEventListener('chromerewrite-unload-rawmedia', () => mark('raw-media'), true);"
-     // Whether this frame really plays media now. WebKit also reports elements
-     // that never played or are paused as playing.
+    // Whether this frame really plays media now. WebKit also reports elements
+    // that never played or are paused as playing. Media events reach the window
+    // only from the document itself; the hook forwards those of shadow roots.
      "const frame = Math.random().toString(36).slice(2);"
-     "let playing = false;"
-     "const send = body => { try { window.webkit.messageHandlers.unloadSignal.postMessage(body); } catch (e) {} };"
-     "const nowPlaying = () => {"
+     "const known = new Set();"
+     "let playing = false, media = -Infinity;"
+     "const scan = () => {"
      "  const roots = [document];"
      "  for (let i = 0; i < roots.length; i++)"
      "    for (const e of roots[i].querySelectorAll('*')) {"
      "      if (e.shadowRoot) roots.push(e.shadowRoot);"
-     "      if ((e.localName === 'video' || e.localName === 'audio') && !e.paused && !e.ended) return true;"
+     "      if (e instanceof HTMLMediaElement) known.add(e);"
      "    }"
-     "  return false;"
      "};"
-     "const report = () => { const now = nowPlaying(); if (now !== playing) { playing = now; send({frame, playing}); } };"
-     "addEventListener('pagehide', () => { if (playing) { playing = false; send({frame, playing}); } }, true);"
-     "let media = -Infinity;"
+     "const report = () => {"
+     "  let now = false;"
+     "  for (const e of known) {"
+     "    if (!e.isConnected) known.delete(e);"
+     "    else if (!e.paused && !e.ended) now = true;"
+     "  }"
+     "  if (now !== playing) { playing = now; post({frame, playing}); }"
+     "};"
+     "const changed = () => { media = performance.now(); mark('media'); report(); };"
      "for (const type of ['play','playing','pause','ended','emptied','volumechange','seeking'])"
-     "  addEventListener(type, e => { if (e.isTrusted) { media = performance.now(); mark('media'); report(); } }, true);"
-     "if (top !== self) return;"
+     "  addEventListener(type, e => {"
+     "    if (!e.isTrusted) return;"
+     "    if (e.target instanceof HTMLMediaElement) known.add(e.target);"
+     "    changed();"
+     "  }, true);"
+     "addEventListener('chromerewrite-unload-shadowmedia', () => { scan(); changed(); }, true);"
+    // A subframe tells the host it exists, so the probe can ask it too.
+     "const hello = () => { if (top !== self) post({frame, hello: true}); };"
+     "hello();"
+     "addEventListener('pagehide', e => {"
+     "  if (!e.isTrusted) return;"
+     "  playing = false;"
+     "  post({frame, playing, gone: top !== self});"
+     "}, true);"
+    // Restored from the back/forward cache: the host started a new ledger for
+    // the page, so send everything again.
+     "addEventListener('pageshow', e => {"
+     "  if (e.isTrusted && e.persisted) setTimeout(() => { hello(); for (const k of sticky) post(k); report(); });"
+     "}, true);"
      "const text = /^(text|search|email|url|tel|password|number|date|datetime-local|month|week|time)$/;"
      "const edited = e => {"
      "  if (e.localName === 'textarea') return e.value !== e.defaultValue;"
@@ -82,16 +105,32 @@ static NSString *const UnloadLedgerSource =
      "  if (e.type === 'file') return e.files.length > 0;"
      "  return text.test(e.type) && e.value !== e.defaultValue;"
      "};"
+     "const handlers = () => !!document.querySelector('body[onbeforeunload],body[onunload],frameset[onbeforeunload],frameset[onunload]');"
+     "const fields = () => {"
+     "  const roots = [document];"
+     "  for (let i = 0; i < roots.length; i++)"
+     "    for (const e of roots[i].querySelectorAll('*')) {"
+     "      if (e.shadowRoot) roots.push(e.shadowRoot);"
+     "      if (e.matches('input,textarea,select') && edited(e)) return true;"
+     "    }"
+     "  return false;"
+     "};"
+    // The probe asks each subframe for what only its document shows.
+     "if (top !== self) {"
+     "  globalThis.unloadFrameReport = () => (fields() ? 64 : 0) | (handlers() ? 1024 : 0);"
+     "  return;"
+     "}"
      "const editable = e => !!e && e !== document.body && e !== document.documentElement && (e.isContentEditable ||"
      "  e.matches('textarea,select,iframe,frame,object,embed') ||"
      "  (e.localName === 'input' && !/^(hidden|button|submit|reset|image|checkbox|radio|range|color)$/.test(e.type)));"
      "const active = () => { let a = document.activeElement; while (a?.shadowRoot?.activeElement) a = a.shadowRoot.activeElement; return a; };"
      "const fixed = () => [...sticky].filter(k => k !== 'media');"
-     // Reading position may be restored only before the reopened page is used.
+    // Reading position may be restored only before the reopened page is used.
      "globalThis.unloadRestorable = () => !acted && !fixed().length;"
-     "globalThis.untouchedReport = expected => {"
+     "globalThis.untouchedReport = (expected, webkitPlaying) => {"
      "  let bits = 0;"
-     "  for (const k of sticky) bits |= {input: 4, keys: 8, 'frame-click': 16, beforeunload: 1024}[k] ?? 0;"
+     "  for (const k of sticky)"
+     "    bits |= {input: 4, canvas: 4, keys: 8, 'frame-click': 16, edited: 64, beforeunload: 1024}[k] ?? 0;"
      "  if (performance.now() - media <= 60000) bits |= 128;"
      "  if (location.href !== expected || location.protocol !== 'https:' || document.readyState !== 'complete' ||"
      "      !document.body || document.designMode !== 'off' || !getSelection()?.isCollapsed) bits |= 16384;"
@@ -99,76 +138,104 @@ static NSString *const UnloadLedgerSource =
      "  if (document.fullscreenElement || document.webkitFullscreenElement) bits |= 2048;"
      "  if (document.pictureInPictureElement) bits |= 4096;"
      "  if (window.opener) bits |= 8192;"
+     "  let sourced = false;"
      "  const roots = [document];"
      "  for (let i = 0; i < roots.length && !bits; i++) {"
      "    for (const e of roots[i].querySelectorAll('*')) {"
      "      if (e.shadowRoot) roots.push(e.shadowRoot);"
      "      if (e.matches('input,textarea,select') && edited(e)) bits |= 64;"
-     "      if (e.matches('video,audio') && (!e.paused || e.webkitDisplayingFullscreen)) bits |= 128;"
+     "      if (e instanceof HTMLMediaElement) {"
+     "        if (e.currentSrc || e.src || e.querySelector('source')) sourced = true;"
+     "        if (!e.paused || e.webkitDisplayingFullscreen) bits |= 128;"
+     "      }"
      "      if (e.localName === 'video' && e.webkitPresentationMode === 'picture-in-picture') bits |= 4096;"
      "      if (e !== document.scrollingElement && e !== document.body && e.scrollTop) bits |= 16384;"
      "    }"
      "  }"
-     "  if (document.querySelector('body[onbeforeunload],body[onunload],frameset[onbeforeunload],frameset[onunload]')) bits |= 1024;"
+    // WebKit hears media this walk cannot see: in a subframe, in a closed shadow
+    // root or outside the document. Keep the page unless an element here explains
+    // WebKit's answer and no subframe could hide another.
+     "  if (webkitPlaying && (window.length || !sourced)) bits |= 128;"
+     "  if (handlers()) bits |= 1024;"
      "  return [location.href, scrollX, scrollY, bits];"
      "};"
      "})();";
 
 // Page world, every frame, document start. Notes beforeunload and unload
-// handlers: addEventListener on the window and the onbeforeunload and onunload
-// setters, including the body forms. Also notes media the ledger cannot see:
-// Web Audio, play() outside the document or in a shadow root, and closed
-// shadow roots. It can only add a mark, which the
-// ledger keeps; removing the handler later does not clear it. Wrapped
-// natives keep their names and print as native code.
+// handlers (addEventListener on the window, the onbeforeunload and onunload
+// setters, including the body forms) and media the ledger cannot see: Web
+// Audio, play() outside the document or in a shadow root, closed shadow
+// roots, and media events inside any shadow root it attaches. It can only add
+// a mark, which the ledger keeps; removing the handler later does not clear
+// it. Wrapped natives keep their names and print as native code, also through
+// another frame's Function.prototype.toString.
 static NSString *const UnloadRegistrationSource =
     @"(() => {"
-     "const target = window, fire = EventTarget.prototype.dispatchEvent, Ev = Event, apply = Reflect.apply;"
-     "const veto = () => { try { fire.call(target, new Ev('chromerewrite-unload-veto')); } catch (e) {} };"
+     "\"use strict\";"
+     "const target = window, fire = EventTarget.prototype.dispatchEvent, listen = EventTarget.prototype.addEventListener;"
+     "const Ev = Event, apply = Reflect.apply, construct = Reflect.construct;"
+     "const define = Object.defineProperty, describe = Object.getOwnPropertyDescriptor, protoOf = Object.getPrototypeOf;"
+     "const signal = name => () => { try { apply(fire, target, [new Ev(name)]); } catch (e) {} };"
+     "const veto = signal('chromerewrite-unload-veto'), raw = signal('chromerewrite-unload-rawmedia');"
+     "const shadowMedia = signal('chromerewrite-unload-shadowmedia');"
      "const natives = new WeakMap();"
-     "const wrap = (f, apply) => { const p = new Proxy(f, {apply}); natives.set(p, f); return p; };"
-     "const text = Function.prototype.toString;"
-     "Function.prototype.toString = wrap(text, (f, self, args) => apply(f, natives.get(self) ?? self, args));"
-     "const proto = EventTarget.prototype;"
-     "proto.addEventListener = wrap(proto.addEventListener, (add, self, args) => {"
-     "const type = String(args[0]);"
-     "if ((self === target || self == null) && (type === 'beforeunload' || type === 'unload') && args[1]) veto();"
-     "return apply(add, self, args);"
+     "const wrap = (f, trap) => { const p = new Proxy(f, {apply: trap}); natives.set(p, f); return p; };"
+     "const own = Function.prototype, text = own.toString;"
+     "let asking = false;"
+     "own.toString = wrap(text, (f, self, args) => {"
+     "  const native = natives.get(self);"
+     "  if (native) return apply(f, native, args);"
+    // A wrapper from another frame of this page: that frame's own mask knows it.
+     "  let realm = typeof self === 'function' ? protoOf(self) : null;"
+     "  while (typeof realm === 'function' && typeof protoOf(realm) === 'function') realm = protoOf(realm);"
+     "  const other = typeof realm === 'function' && realm !== own ? describe(realm, 'toString')?.value : null;"
+     "  if (asking || typeof other !== 'function') return apply(f, self, args);"
+     "  asking = true;"
+     "  try { return apply(other, self, args); } finally { asking = false; }"
+     "});"
+     "const events = EventTarget.prototype;"
+     "events.addEventListener = wrap(events.addEventListener, (add, self, args) => {"
+     "  const type = String(args[0]);"
+     "  if ((self === target || self == null) && (type === 'beforeunload' || type === 'unload') && args[1]) veto();"
+     "  return apply(add, self, args);"
      "});"
      "const hook = (owner, name) => {"
-     "for (let o = owner; o; o = Object.getPrototypeOf(o)) {"
-     "const d = Object.getOwnPropertyDescriptor(o, name);"
-     "if (!d) continue;"
-     "if (d.set && d.configurable)"
-     "Object.defineProperty(o, name, {...d, set: wrap(d.set, (set, self, args) => { if (args[0]) veto(); return apply(set, self, args); })});"
-     "return;"
-     "}"
+     "  for (let o = owner; o; o = protoOf(o)) {"
+     "    const d = describe(o, name);"
+     "    if (!d) continue;"
+     "    if (d.set && d.configurable)"
+     "      define(o, name, {...d, set: wrap(d.set, (set, self, args) => { if (args[0]) veto(); return apply(set, self, args); })});"
+     "    return;"
+     "  }"
      "};"
-     "const raw = () => { try { fire.call(target, new Ev('chromerewrite-unload-rawmedia')); } catch (e) {} };"
+     "for (const name of ['onbeforeunload', 'onunload']) {"
+     "  hook(window, name);"
+     "  if (window.HTMLBodyElement) hook(HTMLBodyElement.prototype, name);"
+     "  if (window.HTMLFrameSetElement) hook(HTMLFrameSetElement.prototype, name);"
+     "}"
      "for (const name of ['AudioContext', 'webkitAudioContext']) {"
-     "const C = window[name];"
-     "if (typeof C !== 'function') continue;"
-     "const P = new Proxy(C, {construct(f, args, next) { raw(); return Reflect.construct(f, args, next); }});"
-     "natives.set(P, C);"
-     "if (C.prototype && C.prototype.constructor === C) C.prototype.constructor = P;"
-     "window[name] = P;"
+     "  const C = window[name];"
+     "  if (typeof C !== 'function') continue;"
+     "  const P = new Proxy(C, {construct(f, args, next) { raw(); return construct(f, args, next); }});"
+     "  natives.set(P, C);"
+     "  if (C.prototype && C.prototype.constructor === C) C.prototype.constructor = P;"
+     "  window[name] = P;"
      "}"
      "const media = window.HTMLMediaElement && HTMLMediaElement.prototype;"
      "if (media) media.play = wrap(media.play, (play, self, args) => {"
-     "if (self && (!self.isConnected || self.getRootNode() !== document)) raw();"
-     "return apply(play, self, args);"
+     "  if (self && (!self.isConnected || self.getRootNode() !== document)) raw();"
+     "  return apply(play, self, args);"
      "});"
-     // The ledger cannot look inside a closed shadow root.
-     "const shadow = Element.prototype;"
-     "if (shadow.attachShadow) shadow.attachShadow = wrap(shadow.attachShadow, (attach, self, args) => {"
-     "if (args[0] && args[0].mode === 'closed') raw();"
-     "return apply(attach, self, args);"
+    // Media events stop at a shadow root. Forward them, and trust WebKit for a
+    // closed root, which the ledger cannot look inside.
+     "const element = Element.prototype;"
+     "if (element.attachShadow) element.attachShadow = wrap(element.attachShadow, (attach, self, args) => {"
+     "  const root = apply(attach, self, args);"
+     "  for (const type of ['play','playing','pause','ended','emptied','volumechange','seeking'])"
+     "    apply(listen, root, [type, e => { if (e.isTrusted) shadowMedia(); }, true]);"
+     "  if (args[0] && args[0].mode === 'closed') raw();"
+     "  return root;"
      "});"
-     "for (const name of ['onbeforeunload', 'onunload']) {"
-     "hook(window, name);"
-     "if (window.HTMLBodyElement) hook(HTMLBodyElement.prototype, name);"
-     "if (window.HTMLFrameSetElement) hook(HTMLFrameSetElement.prototype, name);"
-     "}"
      "})();";
 
 // Per page: sticky marks reported by any frame, when media last changed, the
@@ -180,6 +247,8 @@ static NSString *const UnloadRegistrationSource =
 @property BOOL probing, rawMedia;
 // Frames whose ledger reports media really playing.
 @property(nonatomic, strong) NSMutableSet<NSString *> *playingFrames;
+// Live subframes by ledger ID, for the probe.
+@property(nonatomic, strong) NSMutableDictionary<NSString *, WKFrameInfo *> *frames;
 @end
 @implementation UnloadState
 @end
@@ -191,6 +260,7 @@ static UnloadState *UnloadStateFor(BrowserPage *page) {
         state = [UnloadState new];
         state.mediaAt = state.probedAt = -INFINITY;
         state.playingFrames = [NSMutableSet set];
+        state.frames = [NSMutableDictionary dictionary];
         [unloadStates setObject:state forKey:page];
     }
     return state;
@@ -205,14 +275,21 @@ static void sampleMedia(BrowserPage *page, dispatch_group_t checks);
         if (page.view != message.webView) continue;
         UnloadState *state = UnloadStateFor(page);
         NSDictionary *body = [message.body isKindOfClass:NSDictionary.class] ? message.body : nil;
-        if ([body[@"frame"] isKindOfClass:NSString.class] && [body[@"playing"] isKindOfClass:NSNumber.class]) {
-            if ([body[@"playing"] boolValue]) [state.playingFrames addObject:body[@"frame"]];
-            else [state.playingFrames removeObject:body[@"frame"]];
+        NSString *frame = [body[@"frame"] isKindOfClass:NSString.class] ? body[@"frame"] : nil;
+        if (frame && [body[@"hello"] isEqual:@YES] && !message.frameInfo.mainFrame) {
+            state.frames[frame] = message.frameInfo;
+            return;
+        }
+        if (frame && [body[@"playing"] isKindOfClass:NSNumber.class]) {
+            if ([body[@"playing"] boolValue]) [state.playingFrames addObject:frame];
+            else [state.playingFrames removeObject:frame];
+            if ([body[@"gone"] isEqual:@YES]) [state.frames removeObjectForKey:frame];
             sampleMedia(page, nil);
             return;
         }
         if ([message.body isEqual:@"raw-media"]) { state.rawMedia = YES; sampleMedia(page, nil); return; }
-        NSDictionary *bits = @{@"input": @(UnloadInput), @"keys": @(UnloadKeys), @"frame-click": @(UnloadFrameClick),
+        NSDictionary *bits = @{@"input": @(UnloadInput), @"canvas": @(UnloadInput), @"keys": @(UnloadKeys),
+                               @"frame-click": @(UnloadFrameClick), @"edited": @(UnloadEdited),
                                @"beforeunload": @(UnloadBeforeUnload), @"media": @0};
         NSNumber *bit = [message.body isKindOfClass:NSString.class] ? bits[message.body] : nil;
         // Media marks only refresh the grace period. Anything unexpected keeps the page.
@@ -234,18 +311,39 @@ static void UnloadInstall(WKUserContentController *controller) {
 }
 
 // A new main-frame document starts with a clean ledger. A message from the old
-// document that arrives later only adds a mark, which keeps the page.
+// document that arrives later only adds a mark, which keeps the page. A page
+// restored from the back/forward cache sends its marks again.
 static void UnloadReset(BrowserPage *page) {
     UnloadState *state = [unloadStates objectForKey:page];
     state.marks = 0;
     state.rawMedia = NO;
     [state.playingFrames removeAllObjects];
+    [state.frames removeAllObjects];
+}
+
+// Each live subframe's own report: edited fields and handler attributes.
+// A frame removed meanwhile answers nothing; any other error is no answer.
+static void UnloadAskFrames(WKWebView *web, NSArray<WKFrameInfo *> *frames, uint32_t bits, void (^done)(BOOL answered, uint32_t bits)) {
+    if (!frames.count) { done(YES, bits); return; }
+    NSArray *rest = [frames subarrayWithRange:NSMakeRange(1, frames.count - 1)];
+    [web callAsyncJavaScript:@"return globalThis.unloadFrameReport?.() ?? null" arguments:nil
+        inFrame:frames.firstObject inContentWorld:UnloadWorld() completionHandler:^(id value, NSError *error) {
+            if (error && [error.domain isEqual:WKErrorDomain] && error.code == WKErrorJavaScriptInvalidFrameTarget) {
+                UnloadAskFrames(web, rest, bits, done);
+                return;
+            }
+            double reported = [value isKindOfClass:NSNumber.class] ? [value doubleValue] : -1;
+            if (error || reported < 0 || reported > UINT32_MAX || reported != floor(reported)) { done(NO, 0); return; }
+            UnloadAskFrames(web, rest, bits | (uint32_t)reported, done);
+        }];
 }
 
 // WebKit reports any media element with a source as playing, even one that
 // never played or is paused. Believe it only when a frame's ledger sees real
 // playback, or for Web Audio and media outside the document, which the
-// ledger cannot inspect.
+// ledger cannot inspect. This drives the speaker. Autoplay inside a shadow
+// root the page did not attach through script (declarative shadow DOM) is
+// missed here; UnloadProbe still keeps such a page.
 API_AVAILABLE(macos(12.0))
 static BOOL UnloadAudible(BrowserPage *page, WKMediaPlaybackState webkit) {
     if (webkit != WKMediaPlaybackStatePlaying) return NO;
@@ -266,31 +364,40 @@ static BOOL UnloadMayProbe(BrowserPage *page) {
 
 // `valid` rechecks the page after each asynchronous step. `done` runs only
 // with a complete answer: bits include UnloadAnswered and every host signal.
+// WebKit's raw playback answer goes to the report, which keeps the page
+// unless the top frame explains it and has no subframes.
+API_AVAILABLE(macos(12.0))
 static void UnloadProbe(BrowserPage *page, WKWebView *web, BOOL (^valid)(void),
                         void (^done)(uint32_t bits, double x, double y)) {
     UnloadState *state = UnloadStateFor(page);
     state.probing = YES;
     state.probedAt = UnloadNow();
-    [web callAsyncJavaScript:@"return globalThis.untouchedReport?.(expected) ?? null"
-        arguments:@{@"expected": page.address ?: @""} inFrame:nil inContentWorld:UnloadWorld()
-        completionHandler:^(id value, NSError *error) {
-            state.probing = NO;
-            if (error || !valid() || ![value isKindOfClass:NSArray.class] || [value count] != 4 ||
-                ![value[0] isEqual:page.address] || ![value[1] isKindOfClass:NSNumber.class] ||
-                ![value[2] isKindOfClass:NSNumber.class] || ![value[3] isKindOfClass:NSNumber.class]) return;
-            double reported = [value[3] doubleValue];
-            if (reported < 0 || reported > UINT32_MAX || reported != floor(reported)) return;
-            uint32_t bits = (uint32_t)reported | state.marks | UnloadAnswered;
-            if (UnloadNow() - state.mediaAt <= UnloadAudioGrace) bits |= UnloadMedia;
-            if (@available(macOS 13.0, *))
-                if (web.fullscreenState != WKFullscreenStateNotInFullscreen) bits |= UnloadFullscreen;
-            if (@available(macOS 12.0, *))
-                if (web.cameraCaptureState != WKMediaCaptureStateNone ||
-                    web.microphoneCaptureState != WKMediaCaptureStateNone) bits |= UnloadCapture;
-            if (TransferActivity(page.load)) bits |= UnloadTransfer;
-            if (LinkRelated(page)) bits |= UnloadRelated;
-            done(bits, [value[1] doubleValue], [value[2] doubleValue]);
-        }];
+    [web requestMediaPlaybackStateWithCompletionHandler:^(WKMediaPlaybackState playback) {
+        if (!valid()) { state.probing = NO; return; }
+        [web callAsyncJavaScript:@"return globalThis.untouchedReport?.(expected, playing) ?? null"
+            arguments:@{@"expected": page.address ?: @"", @"playing": @(playback == WKMediaPlaybackStatePlaying)}
+            inFrame:nil inContentWorld:UnloadWorld()
+            completionHandler:^(id value, NSError *error) {
+                state.probing = NO;
+                if (error || !valid() || ![value isKindOfClass:NSArray.class] || [value count] != 4 ||
+                    ![value[0] isEqual:page.address] || ![value[1] isKindOfClass:NSNumber.class] ||
+                    ![value[2] isKindOfClass:NSNumber.class] || ![value[3] isKindOfClass:NSNumber.class]) return;
+                double reported = [value[3] doubleValue];
+                if (reported < 0 || reported > UINT32_MAX || reported != floor(reported)) return;
+                uint32_t top = (uint32_t)reported | state.marks | UnloadAnswered;
+                UnloadAskFrames(web, state.frames.allValues, top, ^(BOOL answered, uint32_t bits) {
+                    if (!answered || !valid()) return;
+                    if (UnloadNow() - state.mediaAt <= UnloadAudioGrace) bits |= UnloadMedia;
+                    if (@available(macOS 13.0, *))
+                        if (web.fullscreenState != WKFullscreenStateNotInFullscreen) bits |= UnloadFullscreen;
+                    if (web.cameraCaptureState != WKMediaCaptureStateNone ||
+                        web.microphoneCaptureState != WKMediaCaptureStateNone) bits |= UnloadCapture;
+                    if (TransferActivity(page.load)) bits |= UnloadTransfer;
+                    if (LinkRelated(page)) bits |= UnloadRelated;
+                    done(bits, [value[1] doubleValue], [value[2] doubleValue]);
+                });
+            }];
+    }];
 }
 
 // Return a reloaded untouched page to its reading point. Late layout gets two

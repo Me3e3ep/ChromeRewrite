@@ -54,13 +54,41 @@ static NSString *UnloadSmokeHTML(NSString *address) {
          "  this.attachShadow({mode: 'open'}).innerHTML = '<b><slot></slot></b>'; } });"
          "document.getElementById('accept').onclick = e => e.target.parentElement.remove();"
          "history.replaceState({route: location.pathname}, ''); window.timer = setInterval(() => {}, 1000);</script>", article];
+    // The same page without a frame, where WebKit's playback answer is decided
+    // by the top frame alone.
+    NSString *plain = [read stringByReplacingOccurrencesOfString:@"<iframe srcdoc='<p>Frame</p>' width=200 height=80></iframe>" withString:@""];
+    NSString *silence = unloadSilence();
+    NSString *frame = @"<iframe id=fr style='position:fixed;left:0;top:60px;width:200px;height:100px;border:0' srcdoc='%@'></iframe>";
+    NSString *shadowAudio = [NSString stringWithFormat:@"<audio autoplay loop src=%@></audio>", silence];
     NSDictionary *bodies = @{
         @"read": read, @"hist-a": read, @"hist-b": read, @"hist-c": read,
         @"typed": [read stringByAppendingString:@"<textarea id=t style='position:fixed;left:0;top:60px;width:200px;height:60px'></textarea>"],
         @"focus": [read stringByAppendingString:@"<textarea id=t></textarea><script>document.getElementById('t').focus()</script>"],
         @"playing": [read stringByAppendingFormat:@"<audio id=a loop src='%@'></audio><script>document.getElementById('a').play()</script>", unloadSilence()],
         // WebKit reports this never-played element as playing.
-        @"unplayed": [read stringByAppendingFormat:@"<video src='%@'></video>", unloadSilence()],
+        @"unplayed": [plain stringByAppendingFormat:@"<video src='%@'></video>", silence],
+        @"edited": [read stringByAppendingString:@"<input id=f><script>document.getElementById('f').value = 'prefilled'</script>"],
+        @"keys": read,
+        @"canvas": [read stringByAppendingString:@"<canvas id=cv style='position:fixed;left:0;top:60px;width:100px;height:100px'></canvas>"],
+        @"body-attr": [read stringByAppendingString:@"<body onbeforeunload='return null'>"],
+        @"frame-click": [read stringByAppendingFormat:frame, @"<p style=\"height:300px\">frame</p>"],
+        @"frame-typed": [read stringByAppendingFormat:frame, @"<textarea style=\"width:180px;height:80px\"></textarea>"],
+        @"frame-back": [[read stringByAppendingFormat:frame, @"<textarea style=\"width:180px;height:80px\"></textarea>"]
+                        stringByAppendingString:@"<script>addEventListener('pageshow', e => { if (e.persisted) window.restored = true })</script>"],
+        @"away": plain,
+        @"frame-attr": [read stringByAppendingFormat:frame, @"<body onbeforeunload=\"return null\">frame"],
+        @"frame-edited": [read stringByAppendingFormat:frame,
+                          @"<input id=g><script>document.getElementById(\"g\").value = \"prefilled\"</script>"],
+        // Autoplay in a shadow root inside a frame, beside an unplayed element
+        // that would explain WebKit's answer on its own.
+        @"shadow-frame": [[read stringByAppendingFormat:frame, [NSString stringWithFormat:
+                              @"<div id=h></div><script>document.getElementById(\"h\").attachShadow({mode: \"open\"}).innerHTML = \"%@\"</script>",
+                              shadowAudio]] stringByAppendingFormat:@"<video src='%@'></video>", silence],
+        @"closed-shadow": [plain stringByAppendingFormat:
+                           @"<div id=h></div><script>document.getElementById('h').attachShadow({mode: 'closed'}).innerHTML = '%@'</script>", shadowAudio],
+        // Playback outside the document, which only WebKit can hear.
+        @"detached": [plain stringByAppendingFormat:@"<script>window.a = new Audio('%@'); a.loop = true; a.play()</script>", silence],
+        @"declarative": [plain stringByAppendingFormat:@"<div><template shadowrootmode=closed>%@</template></div>", shadowAudio],
         @"webaudio": [read stringByAppendingString:@"<script>window.context = new AudioContext()</script>"],
         @"played": [read stringByAppendingFormat:@"<audio id=a src='%@'></audio>"
                     "<script>const a = document.getElementById('a'); a.onplaying = () => a.pause(); a.play()</script>", unloadSilence()],
@@ -115,6 +143,52 @@ static void unloadOpen(ShellView *shell, NSArray<NSString *> *names, NSDictionar
         UnloadStep step = steps[name];
         if (step) step(page, web, next);
         else next();
+    });
+}
+
+// Trusted text in the frame's textarea, through WebKit's own text input.
+static void unloadFrameType(WKWebView *web, int code, dispatch_block_t then) {
+    linkClick(web, @"fr", 0, LinkLeft, ^{
+        [web.window makeFirstResponder:web];
+        [(id<NSTextInputClient>)web insertText:@"x" replacementRange:NSMakeRange(NSNotFound, 0)];
+        __block BOOL typed = NO;
+        unloadWait(^BOOL {
+            [web evaluateJavaScript:@"document.getElementById('fr').contentDocument.querySelector('textarea').value"
+                  completionHandler:^(id v, NSError *e) { typed = [v isEqual:@"x"]; }];
+            return typed;
+        }, 3, code, @"typing into a frame", then);
+    });
+}
+
+// The page loses focus again, so only the mark under test keeps it.
+static void unloadBlur(WKWebView *web, dispatch_block_t then) {
+    [web evaluateJavaScript:@"document.activeElement?.blur(); getSelection().removeAllRanges()"
+          completionHandler:^(id v, NSError *e) { then(); }];
+}
+
+// What the untouched probe itself reports, without the activity gate in
+// front of it. Each page must show the bits its signal sets; the reading page
+// and the never-played video must show none.
+static void unloadProbeBits(NSArray<NSString *> *names, NSDictionary<NSString *, NSNumber *> *expected,
+                            NSDictionary<NSString *, NSArray *> *opened, dispatch_block_t then) {
+    if (!names.count) { then(); return; }
+    NSString *name = names.firstObject;
+    NSArray *rest = [names subarrayWithRange:NSMakeRange(1, names.count - 1)];
+    BrowserPage *page = opened[name][1];
+    UnloadState *state = UnloadStateFor(page);
+    // The host's grace period would answer for media on its own.
+    state.mediaAt = -INFINITY;
+    __block BOOL answered = NO;
+    UnloadProbe(page, (WKWebView *)page.view, ^BOOL { return YES; }, ^(uint32_t bits, double x, double y) {
+        answered = YES;
+        state.probedAt = -INFINITY;
+        uint32_t want = expected[name].unsignedIntValue;
+        BOOL ok = want ? (bits & want) == want : bits == UnloadAnswered;
+        if (!ok) { unloadFail(163, [NSString stringWithFormat:@"%@ reported %#x, expected %#x", name, bits, want]); return; }
+        unloadProbeBits(rest, expected, opened, then);
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (!answered) unloadFail(164, [name stringByAppendingString:@" gave no probe answer"]);
     });
 }
 
@@ -220,6 +294,72 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                 unloadWait(^BOOL { return UnloadStateFor(page).rawMedia; }, 3, 162, @"Web Audio not noted", next);
             }];
         },
+        @"keys": ^(BrowserPage *page, WKWebView *web, dispatch_block_t next) {
+            [web.window makeFirstResponder:web];
+            for (int i = 0; i < 2; i++) {
+                NSEventType type = i ? NSEventTypeKeyUp : NSEventTypeKeyDown;
+                NSEvent *key = [NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:0
+                    timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:web.window.windowNumber context:nil
+                    characters:@"q" charactersIgnoringModifiers:@"q" isARepeat:NO keyCode:12];
+                if (type == NSEventTypeKeyDown) [web keyDown:key]; else [web keyUp:key];
+            }
+            unloadWait(^BOOL { return (UnloadStateFor(page).marks & UnloadKeys) != 0; }, 3, 165, @"key press not noted", next);
+        },
+        @"canvas": ^(BrowserPage *page, WKWebView *web, dispatch_block_t next) {
+            linkClick(web, @"cv", 0, LinkLeft, ^{
+                unloadWait(^BOOL { return (UnloadStateFor(page).marks & UnloadInput) != 0; }, 3, 166, @"canvas click not noted", next);
+            });
+        },
+        @"frame-click": ^(BrowserPage *page, WKWebView *web, dispatch_block_t next) {
+            linkClick(web, @"fr", 0, LinkLeft, ^{
+                unloadWait(^BOOL { return (UnloadStateFor(page).marks & UnloadFrameClick) != 0; }, 3, 167,
+                           @"frame click not noted", ^{ unloadBlur(web, next); });
+            });
+        },
+        @"frame-typed": ^(BrowserPage *page, WKWebView *web, dispatch_block_t next) {
+            unloadFrameType(web, 168, ^{ unloadBlur(web, next); });
+        },
+        // Typed in a frame, then Back from the back/forward cache: the
+        // restored page still remembers it.
+        @"frame-back": ^(BrowserPage *page, WKWebView *web, dispatch_block_t next) {
+            // A simulated load first: the next one replaces an HTML string's entry.
+            [web evaluateJavaScript:@"window.old = true" completionHandler:^(id v, NSError *e) {
+            navigate(shell, @"https://reader.invalid/unload-frame-back");
+            __block BOOL fresh = NO;
+            unloadWait(^BOOL {
+                [web evaluateJavaScript:@"window.old !== true && document.readyState === 'complete'"
+                      completionHandler:^(id v, NSError *e) { fresh = [v boolValue]; }];
+                return fresh && page.finished && !web.loading;
+            }, 5, 169, @"simulated load", ^{
+            unloadFrameType(web, 169, ^{
+                navigate(shell, @"https://reader.invalid/unload-away");
+                unloadWait(^BOOL { return page.finished && !web.loading && [web.URL.path isEqual:@"/unload-away"]; }, 5, 169,
+                           @"navigating away", ^{
+                    if (UnloadStateFor(page).marks & UnloadInput) { unloadFail(169, @"marks survived a new document"); return; }
+                    [web goBack];
+                    __block BOOL restored = NO;
+                    unloadWait(^BOOL {
+                        [web evaluateJavaScript:@"window.restored === true" completionHandler:^(id v, NSError *e) { restored = [v boolValue]; }];
+                        return restored && page.finished && !web.loading;
+                    }, 5, 170, @"Back did not restore the page from the back/forward cache", ^{
+                        unloadWait(^BOOL { return (UnloadStateFor(page).marks & UnloadInput) != 0; }, 3, 171,
+                                   @"frame input forgotten after Back", ^{ unloadBlur(web, next); });
+                    });
+                });
+            });
+            });
+            }];
+        },
+        // Part of the fix for F01: media events inside a shadow root reach the ledger.
+        @"shadow-frame": ^(BrowserPage *page, WKWebView *web, dispatch_block_t next) {
+            unloadWait(^BOOL { return page.playing; }, 3, 172, @"no speaker for shadow-root media in a frame", next);
+        },
+        @"closed-shadow": ^(BrowserPage *page, WKWebView *web, dispatch_block_t next) {
+            unloadWait(^BOOL { return page.playing; }, 3, 173, @"no speaker for media in a closed shadow root", next);
+        },
+        @"detached": ^(BrowserPage *page, WKWebView *web, dispatch_block_t next) {
+            unloadWait(^BOOL { return page.playing; }, 3, 174, @"no speaker for a detached Audio element", next);
+        },
         @"download": ^(BrowserPage *page, WKWebView *web, dispatch_block_t next) {
             NSString *slow = [NSString stringWithFormat:@"http://127.0.0.1:%d/unload-slow", port];
             [web evaluateJavaScript:[NSString stringWithFormat:@"const a = document.getElementById('slow'); a.href = '%@'; a.click()", slow]
@@ -236,7 +376,21 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
             });
         },
     };
-    NSArray *names = @[@"read", @"hist-a", @"unplayed", @"webaudio", @"typed", @"focus", @"playing", @"played", @"download", @"beforeunload", @"unload", @"removed", @"opener"];
+    NSArray *names = @[@"read", @"hist-a", @"unplayed", @"webaudio", @"typed", @"focus", @"playing", @"played", @"download",
+                       @"beforeunload", @"unload", @"removed", @"opener", @"edited", @"keys", @"canvas", @"body-attr",
+                       @"frame-click", @"frame-typed", @"frame-back", @"frame-edited", @"frame-attr", @"shadow-frame", @"closed-shadow", @"detached", @"declarative"];
+    NSArray *kept = @[@"typed", @"focus", @"playing", @"played", @"download", @"beforeunload", @"unload", @"removed", @"opener",
+                      @"edited", @"keys", @"canvas", @"body-attr", @"frame-click", @"frame-typed", @"frame-back", @"frame-edited",
+                      @"frame-attr", @"shadow-frame", @"closed-shadow", @"detached", @"declarative"];
+    NSDictionary<NSString *, NSNumber *> *bits = @{
+        @"read": @0, @"unplayed": @0, @"typed": @(UnloadInput), @"focus": @(UnloadFocus), @"playing": @(UnloadMedia),
+        @"played": @(UnloadMedia), @"download": @(UnloadTransfer), @"beforeunload": @(UnloadBeforeUnload),
+        @"unload": @(UnloadBeforeUnload), @"removed": @(UnloadBeforeUnload), @"opener": @(UnloadRelated),
+        @"edited": @(UnloadEdited), @"keys": @(UnloadKeys), @"canvas": @(UnloadInput), @"body-attr": @(UnloadBeforeUnload),
+        @"frame-click": @(UnloadFrameClick), @"frame-typed": @(UnloadInput), @"frame-back": @(UnloadInput),
+        @"frame-edited": @(UnloadEdited), @"frame-attr": @(UnloadBeforeUnload), @"shadow-frame": @(UnloadMedia), @"closed-shadow": @(UnloadMedia), @"detached": @(UnloadMedia),
+        @"declarative": @(UnloadMedia),
+    };
     unloadOpen(shell, names, steps, opened, ^{
         command([@"new\t" stringByAppendingString:shell.wid]);
         NSString *blank = shell.selected;
@@ -245,6 +399,7 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
         command(@"simulate-idle");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
             if (pages[@(read.load)] != read) { unloadFail(149, @"scripted page released without pressure"); return; }
+            unloadProbeBits(bits.allKeys, bits, opened, ^{
             // Under critical pressure, eleven minutes later: one urgent release per event.
             command(@"smoke-clock\t660");
             unloadPressure(30);
@@ -257,7 +412,7 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                                      pages[@(read.load)] != nil, pages[@(hist.load)] != nil, pages[@(unplayed.load)] != nil]);
                     return;
                 }
-                for (NSString *name in @[@"typed", @"focus", @"playing", @"played", @"download", @"beforeunload", @"unload", @"removed", @"opener"]) {
+                for (NSString *name in kept) {
                     BrowserPage *kept = opened[name][1];
                     if (pages[@(kept.load)] != kept) { unloadFail(151, [name stringByAppendingString:@" was released"]); return; }
                 }
@@ -296,10 +451,13 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                         center.list.clear();
                         if (center.records.count) { unloadFail(157, @"download records left"); return; }
                         puts("Untouched page checks passed: scripted page and never-played media released under pressure with scroll and history restored; "
-                             "speaker only for playing media; Web Audio noted; "
-                             "typed, focused, playing, recently played, downloading, beforeunload, unload, removed-handler and opener pages kept; page script cannot clear a veto");
+                             "speaker only for playing media, also in shadow roots, frames and detached elements; Web Audio noted; the probe reports each veto itself; "
+                             "typed, focused, edited, key, canvas, frame click, frame typing (also after Back), frame edit, frame body handler, playing, recently played, "
+                             "shadow-root and declarative shadow media, downloading, beforeunload, unload, body handler, removed-handler and opener pages kept; "
+                             "page script cannot clear a veto");
                         done();
                         });
+            });
                     });
                 });
             });
