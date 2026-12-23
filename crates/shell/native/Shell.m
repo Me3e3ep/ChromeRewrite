@@ -606,7 +606,7 @@ static NSString *const ShortcutsChanged=@"ShellShortcutsChanged";
     return MIN(h-36,MAX(176,h*0.804));
 }
 -(NSRect)searchRect {
-    CGFloat w=self.bounds.size.width, width=MIN(746,MAX(80,w-48));
+    CGFloat w=self.bounds.size.width, width=ShellSearchBoxWidth(w);
     return NSMakeRect((w-width)/2,MAX(4,self.logoTop-176),width,56);
 }
 -(void)drawRect:(NSRect)dirty {
@@ -630,13 +630,12 @@ static NSString *const ShortcutsChanged=@"ShellShortcutsChanged";
 -(void)layout {
     [super layout];
     NSRect pill=self.searchRect;
-    CGFloat top=self.logoTop, w=self.bounds.size.width;
+    CGFloat w=self.bounds.size.width;
     for (NSView *v in self.subviews) {
         if (v.tag==5) v.hidden=![(NSTextField *)[self viewWithTag:1] stringValue].length;
-        if (v.tag==1) v.frame=NSMakeRect(NSMinX(pill)+52,NSMinY(pill)+16,MAX(1,NSWidth(pill)-96),24);
+        if (v.tag==1) v.frame=NSMakeRect(NSMinX(pill)+52,NSMinY(pill)+15,MAX(1,NSWidth(pill)-96),24);
         if (v.tag==5) v.frame=NSMakeRect(NSMaxX(pill)-38,NSMidY(pill)-12,24,24);
         if (v.tag==3) v.frame=NSMakeRect(w-210,self.bounds.size.height-44,56,28);
-        if (v.tag>=100) v.hidden=top<480;
         if (v.tag==4) v.frame=NSMakeRect(w-153,self.bounds.size.height-44,54,28);
         if (v.tag==6) v.frame=NSMakeRect(w-94,self.bounds.size.height-46,32,32);
         if (v.tag==7) v.frame=NSMakeRect(w-56,self.bounds.size.height-48,36,36);
@@ -813,8 +812,9 @@ static NSString *shortcutURL(NSString *input) {
     self.renderedShortcuts=items;
     for (NSUInteger i=0;i<=items.count;i++) {
         BOOL add=i==items.count;
+        if (add) [self addServiceTiles];
         ShortcutTile *tile=[[ShortcutTile alloc] initWithFrame:NSZeroRect];
-        tile.bordered=NO; tile.title=@""; tile.tag=add ? -1 : (NSInteger)i;
+        tile.tag=add ? -1 : (NSInteger)i;
         tile.addTile=add;
         if (!add) tile.shortcutItem=items[i];
         NSString *name=add ? @"Add shortcut" : items[i][@"name"];
@@ -835,33 +835,41 @@ static NSString *shortcutURL(NSString *input) {
     }
     [self setNeedsLayout:YES];
 }
+// Tiles for Google's own services sit between the user's and Add shortcut.
+-(void)addServiceTiles {
+    NSArray *services=@[@[@"Gmail",@"https://mail.google.com"],@[@"YouTube",@"https://www.youtube.com"],@[@"Maps",@"https://maps.google.com"],@[@"Drive",@"https://drive.google.com"]];
+    NSArray *icons=serviceIcons();
+    for (NSUInteger i=0;i<MIN(services.count,icons.count);i++) {
+        ShortcutTile *tile=[[ShortcutTile alloc] initWithFrame:NSZeroRect];
+        tile.tag=100+i; tile.icon=icons[i];
+        tile.shortcutName=services[i][0]; tile.accessibilityLabel=services[i][0]; tile.identifier=services[i][1];
+        tile.target=self; tile.action=@selector(serviceLink:);
+        [self.shortcutDocument addSubview:tile];
+    }
+}
+// One centred row while the tiles fit, as Chrome's single-row layout, wrapping
+// into further centred rows when they do not.
 -(void)layoutShortcuts {
-    CGFloat w=NSWidth(self.bounds), top=self.logoTop;
-    NSUInteger count=[self shortcutItems].count+1;
-    NSUInteger columns=MAX(1,MIN(8,(NSInteger)floor((w-24)/96)));
-    CGFloat cell=MIN(96,MAX(1,(w-12)/columns));
+    CGFloat w=NSWidth(self.bounds), top=NSMinY(self.searchRect)-16;
+    NSUInteger count=0;
+    for (NSView *v in self.shortcutDocument.subviews) if ([v isKindOfClass:ShortcutTile.class]) count++;
+    NSUInteger columns=MIN(MIN(10,MAX(3,(NSUInteger)floor(MAX(0,w-24)/ShortcutTileSize))),MAX(1,count));
+    CGFloat cell=MIN(ShortcutTileSize,MAX(1,floor((w-12)/columns)));
     NSUInteger rows=(count+columns-1)/columns;
-    CGFloat full=rows*84+(self.removedShortcut ? 30 : 0);
-    CGFloat height=MIN(full,MIN(176,MAX(84,top-400)));
-    CGFloat gridTop=top-300;
-    self.shortcutScroll.hidden=top<379;
-    self.shortcutScroll.frame=NSMakeRect((w-columns*cell)/2,gridTop-height,columns*cell,height);
+    CGFloat full=rows*ShortcutTileSize+(self.removedShortcut ? 30 : 0);
+    // Rows that do not fit scroll. With no room for one, the grid hides.
+    CGFloat height=MIN(full,MAX(ShortcutTileSize,top-8));
+    self.shortcutScroll.hidden=top<ShortcutTileSize+8;
+    self.shortcutScroll.frame=NSMakeRect(round((w-columns*cell)/2),top-height,columns*cell,height);
     self.shortcutDocument.frame=NSMakeRect(0,0,columns*cell,full);
     NSUInteger i=0;
     for (NSView *v in self.shortcutDocument.subviews) {
         if ([v isKindOfClass:ShortcutTile.class]) {
             ShortcutTile *tile=(ShortcutTile *)v;
             NSUInteger row=i/columns, col=i%columns, inRow=MIN(columns,count-row*columns);
-            tile.frame=NSMakeRect((columns-inRow)*cell/2+col*cell,row*84,cell,84);
-            tile.menuButton.frame=NSMakeRect(cell-24,2,22,22); i++;
-        } else v.frame=NSMakeRect(0,rows*84,columns*cell,30);
-    }
-    CGFloat serviceTop=gridTop-height-12;
-    for (NSView *v in self.subviews) if (v.tag>=100) {
-        NSUInteger n=v.tag-100, cols=MAX(1,MIN(4,(NSInteger)floor((w-24)/96)));
-        NSUInteger row=n/cols, col=n%cols;
-        v.frame=NSMakeRect((w-cols*96)/2+col*96,serviceTop-76-row*80,96,76);
-        v.hidden=top<480 || NSMinY(v.frame)<0;
+            tile.frame=NSMakeRect((columns-inRow)*cell/2+col*cell,row*ShortcutTileSize,cell,ShortcutTileSize);
+            tile.menuButton.frame=NSMakeRect(cell-26,4,22,22); i++;
+        } else v.frame=NSMakeRect(0,rows*ShortcutTileSize,columns*cell,30);
     }
 }
 -(instancetype)initWithFrame:(NSRect)frame {
@@ -872,7 +880,8 @@ static NSString *shortcutURL(NSString *input) {
         self.shortcutDefaults=defaults;
         NSTextField *field=[NSTextField new]; field.tag=1;
         field.textColor=ThemeColor(ThemeOmniboxText); field.bordered=NO; field.drawsBackground=NO;
-        field.placeholderAttributedString=[[NSAttributedString alloc] initWithString:@"Ask Google" attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:16],NSForegroundColorAttributeName:ThemeColor(ThemePlaceholder)}];
+        field.placeholderAttributedString=[[NSAttributedString alloc] initWithString:@"Search Google or type a URL" attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:16],NSForegroundColorAttributeName:ThemeColor(ThemePlaceholder)}];
+        field.usesSingleLineMode=YES; field.lineBreakMode=NSLineBreakByTruncatingTail;
         field.font=[NSFont systemFontOfSize:16];
         field.delegate=(id<NSTextFieldDelegate>)self;
         field.target=self; field.action=@selector(submit:); [self addSubview:field];
@@ -919,15 +928,6 @@ static NSString *shortcutURL(NSString *input) {
             }];
             button.image.cacheMode=NSImageCacheNever;
             button.imagePosition=NSImageOnly; [self addSubview:button];
-        }
-        NSArray *services=@[@[@"Gmail",@"https://mail.google.com"],@[@"YouTube",@"https://www.youtube.com"],@[@"Maps",@"https://maps.google.com"],@[@"Drive",@"https://drive.google.com"]];
-        NSArray *icons=serviceIcons();
-        for (NSUInteger i=0;i<MIN(services.count,icons.count);i++) {
-            NSButton *b=[NSButton buttonWithTitle:services[i][0] target:self action:@selector(serviceLink:)];
-            b.image=icons[i]; b.imagePosition=NSImageAbove; b.imageScaling=NSImageScaleNone;
-            b.font=[NSFont systemFontOfSize:13]; b.accessibilityLabel=b.title;
-            b.tag=100+i; b.identifier=services[i][1]; b.bordered=NO; b.contentTintColor=ThemeColor(ThemeTitleActive);
-            [self addSubview:b];
         }
         [self rebuildShortcuts];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(shortcutsChanged:) name:ShortcutsChanged object:nil];
