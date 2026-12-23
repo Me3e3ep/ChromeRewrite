@@ -1061,11 +1061,15 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
 }
 #import "TabSearch.h"
 #import "Dropdown.h"
+#import "AddressField.h"
 @interface ShellView ()
 @property(nonatomic,weak) ToolbarDropdown *activeDropdown;
 @property(nonatomic,strong) TabSearchController *tabSearchController;
 @property(nonatomic,strong) NSMutableDictionary *addressDrafts;
 @property(nonatomic,strong) NSMutableSet<NSString *> *addressFocusTabs;
+// Text submitted from the address field. It is no longer in progress, so the
+// resulting URL may replace it if the field keeps focus.
+@property(nonatomic,copy) NSString *submittedAddress;
 @property(nonatomic,strong) NSView *findBar;
 @property(nonatomic,strong) NSTextField *findField, *findStatus;
 @property(nonatomic) NSUInteger findGeneration;
@@ -1206,7 +1210,7 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
         self.siteButton.toolTip=@"View site information";
         self.siteButton.accessibilityLabel=self.siteButton.toolTip;
         [self addSubview:self.siteButton];
-        self.address=[NSTextField new]; self.address.placeholderAttributedString=[[NSAttributedString alloc] initWithString:@"Search Google or type a URL" attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:15],NSForegroundColorAttributeName:ThemeColor(ThemePlaceholder)}];
+        self.address=[AddressField new]; self.address.placeholderAttributedString=[[NSAttributedString alloc] initWithString:@"Search Google or type a URL" attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:15],NSForegroundColorAttributeName:ThemeColor(ThemePlaceholder)}];
         self.address.bordered=NO; self.address.drawsBackground=NO;
         self.address.usesSingleLineMode=YES;
         self.address.focusRingType=NSFocusRingTypeNone;
@@ -1514,12 +1518,18 @@ static NSArray *groupMenuFields(NSArray *tabs) {
     self.siteButton.image=site ? [NSImage imageWithSystemSymbolName:@"slider.horizontal.3" accessibilityDescription:@"Site information"] : nil;
     self.siteButton.imagePosition=site ? NSImageOnly : NSNoImage;
     [self updateStar];
-    if (![old isEqual:self.selected] || !self.address.currentEditor || ![previousURL isEqual:url]) {
+    // While the user edits this tab's address, a new URL replaces the text
+    // only if they have not typed, and then selects it all, as in Chrome.
+    NSText *editing=[old isEqual:self.selected] ? self.address.currentEditor : nil;
+    BOOL typed=editing && ![editing.string isEqual:[previousURL isEqual:@"about:blank"] ? @"" : previousURL] &&
+        ![editing.string isEqual:self.submittedAddress];
+    if (![old isEqual:self.selected] || !editing || (![previousURL isEqual:url] && !typed)) {
         if (![previousURL isEqual:url] && [old isEqual:self.selected])
             [self.addressDrafts removeObjectForKey:self.selected];
         BOOL blank=!url.length || [url isEqual:@"about:blank"];
         self.address.stringValue=self.addressDrafts[self.selected][@"text"] ?: (blank ? @"" : url);
         if (self.address.currentEditor) ((NSText *)self.address.currentEditor).string=self.address.stringValue;
+        if (editing) [editing setSelectedRange:NSMakeRange(0,editing.string.length)];
         if (!self.address.currentEditor) [self styleAddress];
         if (blank && ![old isEqual:self.selected] && self.window.isKeyWindow) {
             [self.window makeFirstResponder:self.address];
@@ -1938,7 +1948,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
 }
 -(void)controlTextDidChange:(NSNotification *)n {
     if (n.object==self.findField) [self runFind:0];
-    else if (n.object==self.address) [self updateSuggestions];
+    else if (n.object==self.address) { self.submittedAddress=nil; [self updateSuggestions]; }
 }
 -(BOOL)control:(NSControl *)control textView:(NSTextView *)view doCommandBySelector:(SEL)selector {
     if (control==self.findField) {
@@ -1977,6 +1987,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     }
     if (!self.selected.length) return;
     emit(@[@"nav",self.wid,self.selected,encode(self.address.stringValue)]);
+    self.submittedAddress=self.address.stringValue;
     // The page takes keyboard focus after Return, so Space and the arrow keys scroll it.
     [self.addressFocusTabs removeObject:self.selected];
     self.stripFocus=NO;
@@ -2006,13 +2017,24 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     self.stripFocus=NO;
     NSTextView *editor=(NSTextView *)self.address.currentEditor;
     if ([editor isKindOfClass:NSTextView.class]) {
+        // Focus restores the draft first (addressFieldDidFocus:).
         NSString *draft=self.addressDrafts[self.selected][@"text"];
-        if (draft) { self.address.stringValue=draft; editor.string=draft; }
+        if (draft && ![editor.string isEqual:draft]) { self.address.stringValue=draft; editor.string=draft; }
         [editor.textStorage setAttributes:@{NSFontAttributeName:self.address.font ?: [NSFont systemFontOfSize:15],
                                              NSForegroundColorAttributeName:ThemeColor(ThemeOmniboxText)}
                                    range:NSMakeRange(0,editor.textStorage.length)];
     }
     [self setNeedsDisplay:YES];
+}
+// Every route into the field selects the whole address: a click (AddressField
+// selects again after mouse-up), ⌘L, Tab and a restored tab. An unsubmitted
+// edit for this tab returns first.
+-(void)addressFieldDidFocus:(AddressField *)field {
+    if (field!=self.address) return;
+    NSText *editor=field.currentEditor;
+    NSString *draft=self.addressDrafts[self.selected][@"text"];
+    if (editor && draft && ![editor.string isEqual:draft]) { field.stringValue=draft; editor.string=draft; }
+    [editor setSelectedRange:NSMakeRange(0,editor.string.length)];
 }
 -(void)restoreCommittedAddressIfUnfocused {
     if (self.address.currentEditor) return;
@@ -2023,6 +2045,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
 }
 -(void)controlTextDidEndEditing:(NSNotification *)n {
     if (n.object!=self.address) return;
+    self.submittedAddress=nil;
     NSString *committed=@"";
     for (NSArray *tab in self.tabs) if ([tab[0] isEqual:self.selected]) committed=tab[2];
     if (![committed isEqual:@"about:blank"] && self.selected.length) {

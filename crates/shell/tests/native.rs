@@ -112,6 +112,37 @@ fn native_omnibox() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+// Chrome's first-click select-all in the address field, with synthetic mouse
+// events: drags, multi-clicks, right-clicks, ⌘L and updates while editing.
+#[cfg(target_os = "macos")]
+#[test]
+fn native_address_clicks() {
+    let _appkit_guard = APPKIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("shell-address-clicks-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("address-clicks");
+    assert!(std::process::Command::new("xcrun")
+        .args(["clang", "-fobjc-arc", "-fblocks", "-framework", "AppKit"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native/address_clicks.m"
+        ))
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .unwrap()
+        .success());
+    let output = std::process::Command::new(exe).output().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn native_dropdown_clicks() {
