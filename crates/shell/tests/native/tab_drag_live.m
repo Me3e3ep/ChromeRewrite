@@ -81,6 +81,8 @@ static void receive(const char *line) {
         for (NSMutableArray *t in model) [([t[1] isEqual:p[2]] ? members : rest) addObject:t];
         [rest replaceObjectsInRange:NSMakeRange(MIN((NSUInteger)[p[3] integerValue],rest.count),0) withObjectsFromArray:members];
         model=rest;
+    } else if ([p[0] isEqual:@"select"]) {
+        selectedTab=p[2];
     } else if ([p[0] isEqual:@"collapse"]) {
         groups[p[2]][@"collapsed"]=@([p[3] isEqual:@"true"]);
     } else return;
@@ -129,11 +131,19 @@ static void sameFrames(NSDictionary *a, NSDictionary *b) {
     }
 }
 // Press `source` at strip x `grab`, then feed the queued events and probes.
-static void press(NSView *source, CGFloat x, NSArray *steps) {
+// `left` events must remain: the loop ended before them.
+static void pressLeaving(NSView *source, CGFloat x, NSArray *steps, NSUInteger left) {
     command=nil; [commands removeAllObjects];
     window.events=[steps mutableCopy];
     [source mouseDown:mouse(NSEventTypeLeftMouseDown,at(x,16))];
-    assert(!window.events.count);
+    assert(window.events.count==left);
+    [window.events removeAllObjects];
+}
+static void press(NSView *source, CGFloat x, NSArray *steps) { pressLeaving(source,x,steps,0); }
+// A drag selects its tab on the way; this asks whether anything else was sent.
+static BOOL dropped(void) {
+    for (NSString *c in commands) if (![c hasPrefix:@"select\t"]) return YES;
+    return NO;
 }
 static NSBitmapImageRep *capture(void) {
     [host layoutSubtreeIfNeeded];
@@ -209,8 +219,14 @@ static void checkClicks(void) {
     press(t3,close,@[up(close)]);
     assert([command isEqual:@"close\t1\t3"]);
     // Esc before the threshold just ends the press.
-    press(t3,mid,@[moved(mid+4),esc()]);
+    pressLeaving(t3,mid,@[moved(mid+4),esc(),up(mid+4)],1);
     assert(!command);
+    // A press on the close box never drags; releasing outside it does nothing.
+    NSDictionary *still=frames();
+    press(t3,close,@[moved(close-60),^{ assert(!host.stripDrag); sameFrames(still,frames()); },up(close-60)]);
+    assert(!command);
+    press(t3,close,@[moved(close-3),up(close-2)]);
+    assert([command isEqual:@"close\t1\t3"]);
     sameFrames(before,frames());
     // A group chip click toggles collapse.
     GroupButton *g=chip(@"10");
@@ -227,12 +243,14 @@ static void checkTabFollows(void) {
     press(t5,grab,@[moved(grab-40),^{
         // Lifted after the threshold, following the pointer.
         NSDictionary *f=frames();
-        assert(t5.lifted && !command);
+        assert(t5.lifted && !dropped());
+        // Selected as the drag began, like Chrome.
+        assert([commands.firstObject isEqual:@"select\t1\t5"] && t5.active);
         assert(near(minX(f,@"5"),minX(before,@"5")-40));
         assert(host.strip.subviews.lastObject==t5);
     },moved(target),^{
         NSDictionary *f=frames();
-        assert(!command);
+        assert(!dropped());
         assert(near(minX(f,@"5"),target-w/2));
         // Tabs it passed slide right by its width; the rest stay.
         assert(near(minX(f,@"3"),minX(before,@"3")+w));
@@ -265,12 +283,13 @@ static void checkEscape(void) {
     TabButton *t5=tab(@"5");
     NSColor *original=t5.groupColor;
     CGFloat grab=NSMidX(t5.frame), target=NSMidX([before[@"2"] rectValue]);
-    press(t5,grab,@[moved(target),^{
+    pressLeaving(t5,grab,@[moved(target),^{
         // Between two members: the tab previews the group's underline.
         assert([host.stripDrag.liveGroup isEqual:@"10"] && t5.groupColor);
         assert(near(minX(frames(),@"2"),minX(before,@"2")+NSWidth(t5.frame)));
-    },esc()]);
-    assert(!command && !host.stripDrag && !t5.lifted);
+    },esc(),up(target)],1);
+    // The release after Esc never reaches the loop: no drop.
+    assert(!dropped() && !host.stripDrag && !t5.lifted);
     assert(t5.groupColor==original);
     sameFrames(before,frames());
 }
@@ -307,7 +326,7 @@ static void checkGroupBlock(void) {
     press(g,NSMidX(g.frame),@[moved(NSMidX(g.frame)+3*w),^{
         NSDictionary *f=frames();
         assert(!command);
-        // Chip and members move as one block.
+        // Chip and members move as one block; a group drag selects nothing.
         assert(near(minX(f,@"1"),minX(f,@"g10")+cw) && near(minX(f,@"2"),minX(f,@"1")+w));
         assert(near(minX(f,@"g10"),minX(before,@"g10")+3*w));
         // The tabs it passed close up behind it.
@@ -370,11 +389,11 @@ static void checkRenderMidDrag(void) {
     // The dragged tab closes mid-drag: the drag ends without a drop.
     reset(basic());
     t5=tab(@"5");
-    press(t5,NSMidX(t5.frame),@[moved(target),^{
-        [model removeLastObject]; [host apply:snapshot()];
-    },moved(target-20)]);
-    // The next event ends the drag; no drop is sent.
-    assert(!command && !host.stripDrag && !tab(@"5"));
+    pressLeaving(t5,NSMidX(t5.frame),@[moved(target),^{
+        [model removeLastObject]; selectedTab=@"1"; [host apply:snapshot()];
+    },moved(target-20),up(target-20)],1);
+    // The next event ends the drag; the release is not a drop.
+    assert(!dropped() && !host.stripDrag && !tab(@"5"));
     assert(near(NSMinX(tab(@"3").frame),NSMaxX(tab(@"2").frame)) && near(NSMinX(tab(@"4").frame),NSMaxX(tab(@"3").frame)));
 }
 
@@ -405,6 +424,15 @@ static void checkMoveToWindow(void) {
     [t5 mouseDown:mouse(NSEventTypeLeftMouseDown,at(grab,16))];
     NSLog(@"moveto: %@",command);
     assert([command isEqual:@"moveto\t1\t5\t2\t2"]);
+    // Another app's window over that strip hides it: no target.
+    NSWindow *blocker=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,200,120)
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    blocker.releasedWhenClosed=NO;
+    NSPoint sp=[other convertPointToScreen:q];
+    [blocker setFrameOrigin:NSMakePoint(sp.x-100,sp.y-60)]; [blocker orderFront:nil];
+    press(t5,grab,@[mouse(NSEventTypeLeftMouseDragged,p),mouse(NSEventTypeLeftMouseUp,p)]);
+    assert(!dropped());
+    [blocker close];
     // Below the strip with no window under the pointer: nothing.
     press(t5,grab,@[mouse(NSEventTypeLeftMouseDragged,at(grab,-90)),up(grab),]);
     assert([command isEqual:@"drop\t1\t5\t4\t-"]);
@@ -421,11 +449,97 @@ static void checkAnimation(void) {
     CGFloat w=NSWidth(t5.frame), grab=NSMidX(t5.frame), target=NSMidX([before[@"4"] rectValue]);
     NSEvent *tickEvent=[NSEvent otherEventWithType:NSEventTypePeriodic location:NSZeroPoint modifierFlags:0 timestamp:0
         windowNumber:0 context:nil subtype:0 data1:0 data2:0];
-    press(t5,grab,@[moved(target),^{
+    pressLeaving(t5,grab,@[moved(target),^{
         // Just started: tab 4 has not reached its place yet.
         assert(NSMinX(tab(@"4").frame)<minX(before,@"4")+w);
         [NSThread sleepForTimeInterval:StripSlideDuration+0.05];
-    },tickEvent,^{ assert(near(NSMinX(tab(@"4").frame),minX(before,@"4")+w)); },esc()]);
+    },tickEvent,^{ assert(near(NSMinX(tab(@"4").frame),minX(before,@"4")+w)); },esc(),up(target)],1);
+    // A loading or title render keeps a slide in flight.
+    reset(basic());
+    t5=tab(@"5");
+    pressLeaving(t5,grab,@[moved(target),^{
+        CGFloat x0=NSMinX(tab(@"4").frame);
+        assert(x0<minX(before,@"4")+w);
+        titles[@"2"]=@"Loading"; [host apply:snapshot()];
+        assert(NSMinX(tab(@"4").frame)<minX(before,@"4")+w-1);
+        [NSThread sleepForTimeInterval:StripSlideDuration+0.05];
+    },tickEvent,^{ assert(near(NSMinX(tab(@"4").frame),minX(before,@"4")+w)); },esc(),up(target)],1);
+    // The host reorders other tabs mid-drag: they take their places at once,
+    // without the render's reorder animation starting from old frames.
+    reset(basic());
+    t5=tab(@"5");
+    pressLeaving(t5,grab,@[moved(target),^{ [NSThread sleepForTimeInterval:StripSlideDuration+0.05]; },tickEvent,^{
+        NSDictionary *live=frames();
+        [model exchangeObjectAtIndex:0 withObjectAtIndex:1]; [host apply:snapshot()];
+        NSDictionary *f=frames();
+        assert(near(minX(f,@"2"),minX(live,@"1")) && near(minX(f,@"1"),minX(live,@"2")));
+        assert(near(minX(f,@"5"),minX(live,@"5")) && near(minX(f,@"4"),minX(live,@"4")));
+    },esc(),up(target)],1);
+}
+
+// After a collapsed chip a dragged tab stays ungrouped (Chromium's
+// CalculateGroupForDraggedTabs never joins a collapsed neighbour).
+static void checkCollapsedNeighbour(void) {
+    reset(basic());
+    groups[@"10"][@"collapsed"]=@YES; [host apply:snapshot()]; [host layoutSubtreeIfNeeded];
+    TabButton *t3=tab(@"3"), *t4=tab(@"4");
+    CGFloat to=NSMidX(t3.frame);
+    press(t4,NSMidX(t4.frame),@[moved(to),^{
+        assert(host.stripDrag.slot==1 && !host.stripDrag.liveGroup.length && !t4.groupColor);
+    },up(to)]);
+    assert([command isEqual:@"drop\t1\t4\t2\t-"]);
+}
+
+// The drag stays attached within 15 points above or below the strip.
+static void checkBand(void) {
+    reset(basic());
+    NSDictionary *before=frames();
+    TabButton *t5=tab(@"5");
+    CGFloat w=NSWidth(t5.frame), grab=NSMidX(t5.frame), target=NSMidX([before[@"3"] rectValue]);
+    NSEvent *(^dragAt)(CGFloat)=^NSEvent *(CGFloat y) { return mouse(NSEventTypeLeftMouseDragged,at(target,y)); };
+    void (^attached)(void)=^{ assert(host.stripDrag.attached && near(NSMinX(t5.frame),target-w/2)); };
+    void (^detached)(void)=^{ assert(!host.stripDrag.attached); sameFrames(before,frames()); };
+    CGFloat top=NSHeight(host.strip.bounds);
+    pressLeaving(t5,grab,@[dragAt(-10),attached,dragAt(-20),detached,dragAt(top+10),attached,dragAt(top+20),detached,esc(),up(target)],1);
+    assert(!dropped());
+}
+
+// A dragged chip stays visible even where a resting chip would hide at the edge.
+static void checkChipVisibility(void) {
+    NSMutableArray *many=[NSMutableArray array];
+    for (int i=1;i<=30;i++) [many addObject:@[[NSString stringWithFormat:@"%d",i],i==11 || i==12 ? @"20" : @""]];
+    reset(many);
+    GroupButton *g=chip(@"20");
+    [host.strip scrollPoint:NSMakePoint(NSMinX(g.frame)-200,0)];
+    assert(!g.hidden);
+    CGFloat to=NSMinX(host.strip.visibleRect)+20;
+    pressLeaving(g,NSMidX(g.frame),@[moved(to),^{
+        assert(NSMinX(g.frame)<NSMinX(host.strip.visibleRect));
+        assert(!g.hidden);
+        // A resting chip in the same place would hide.
+        BOOL wouldHide=NSMinX(g.frame)<NSMinX(host.strip.visibleRect);
+        assert(wouldHide);
+    },esc(),up(to)],1);
+}
+
+// The render after a drop keeps the dropped tab in view, even when the
+// selected tab moved too.
+static void checkDropStaysInView(void) {
+    NSMutableArray *many=[NSMutableArray array];
+    for (int i=1;i<=30;i++) [many addObject:@[[NSString stringWithFormat:@"%d",i],@""]];
+    reset(many);
+    selectedTab=@"3"; [host apply:snapshot()];
+    [host.strip scrollPoint:NSZeroPoint];
+    TabButton *t2=tab(@"2");
+    CGFloat edge=NSMaxX(host.strip.visibleRect)-4;
+    NSMutableArray *steps=[@[moved(NSMidX(t2.frame)+20)] mutableCopy];
+    for (int i=0;i<40;i++) [steps addObject:moved(edge)];
+    [steps addObject:up(edge)];
+    press(t2,NSMidX(t2.frame),steps);
+    NSLog(@"dropped far: %@ visible %@ tab %@",command,NSStringFromRect(host.strip.visibleRect),NSStringFromRect(tab(@"2").frame));
+    assert([command hasPrefix:@"drop\t1\t2\t"]);
+    assert([command componentsSeparatedByString:@"\t"][3].integerValue>5);
+    assert(NSMinX(host.strip.visibleRect)>0 && NSContainsRect(host.strip.visibleRect,tab(@"2").frame));
 }
 
 // 200 tabs: each move only sets frames; no rebuild per move.
@@ -485,6 +599,10 @@ int main(void) {
         checkNoNesting();
         checkRenderMidDrag();
         checkMoveToWindow();
+        checkCollapsedNeighbour();
+        checkBand();
+        checkChipVisibility();
+        checkDropStaysInView();
         // Narrower tabs.
         [window setContentSize:NSMakeSize(640,340)]; [host layout];
         checkTabFollows();

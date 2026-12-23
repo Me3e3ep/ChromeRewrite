@@ -212,9 +212,13 @@ static NSUInteger modelMembers(ShellView *shell, NSString *gid) {
 }
 // A render arrived mid-drag: rebuild has laid the strip out from the model.
 -(void)stripRebuilt {
-    [self.slides removeAllObjects];
-    if (![self capture]) { self.cancelled=YES; return; }
+    // Slides in flight keep going toward unchanged targets; anything else
+    // takes its live place at once.
+    for (NSView *v in [[self.slides keyEnumerator] allObjects])
+        if (v.superview!=self.shell.strip) [self.slides removeObjectForKey:v];
+    if (![self capture]) { [self.slides removeAllObjects]; self.cancelled=YES; return; }
     [self layoutAnimated:NO];
+    [self tick];
 }
 // End the drag. Every view slides from where the user last saw it to where
 // the render (or, without one, the unchanged model) puts it.
@@ -233,6 +237,14 @@ static NSUInteger modelMembers(ShellView *shell, NSString *gid) {
     shell.stripSettling=NO;
     // The app renders synchronously. Without a render, restore the model.
     if (shell.lastSnapshot==snapshot) [shell rebuild];
+    // The render scrolls to the selected tab; keep what was dropped in view.
+    if (command && self.attached) {
+        NSRect dropped=NSZeroRect;
+        for (NSView *v in self.block) if (v.superview==shell.strip)
+            dropped=NSIsEmptyRect(dropped) ? v.frame : NSUnionRect(dropped,v.frame);
+        if (NSWidth(dropped)>NSWidth(shell.strip.visibleRect)) dropped=self.block.firstObject.frame;
+        if (!NSIsEmptyRect(dropped)) [shell.strip scrollRectToVisible:dropped];
+    }
     if (reduceMotion()) return;
     for (NSView *v in shell.strip.subviews) {
         NSValue *was=[before objectForKey:v];
@@ -255,7 +267,9 @@ static NSUInteger modelMembers(ShellView *shell, NSString *gid) {
     // Another browser window's strip under the pointer takes the tab.
     NSPoint screen=[shell.window convertPointToScreen:windowPoint];
     for (NSWindow *w in NSApp.orderedWindows) {
-        if (![w isVisible] || !NSPointInRect(screen,w.frame) || ![w.contentView isKindOfClass:ShellView.class]) continue;
+        if (![w isVisible] || w.ignoresMouseEvents || !NSPointInRect(screen,w.frame)) continue;
+        // Another app window on top hides any strip below it.
+        if (![w.contentView isKindOfClass:ShellView.class]) return nil;
         ShellView *dest=(ShellView *)w.contentView;
         if (dest==shell) return nil;
         NSPoint q=[dest.strip convertPoint:[w convertPointFromScreen:screen] fromView:nil];
@@ -283,7 +297,13 @@ static void StripDragTrack(NSView *source, NSEvent *down) {
         if (![drag capture]) { drag=nil; return; }
         drag.grab=MAX(0,[shell.strip convertPoint:start fromView:nil].x-NSMinX(drag.block.firstObject.frame));
         shell.stripDrag=drag;
+        // Chrome's Tab::OnMousePressed selects the tab it drags.
+        NSString *tid=chip ? nil : ((TabButton *)source).tid;
+        if (tid && ![tid isEqual:shell.selected]) [shell selectTabID:tid];
     };
+    // Chrome's close button takes a press on it: no drag, and the release
+    // closes only inside the close box.
+    BOOL onClose=!chip && [(TabButton *)source closeContains:[source convertPoint:start fromView:nil]];
     @try {
         while (YES) {
             NSEvent *n=[window nextEventMatchingMask:NSEventMaskLeftMouseUp|NSEventMaskLeftMouseDragged|NSEventMaskKeyDown|NSEventMaskPeriodic];
@@ -305,7 +325,7 @@ static void StripDragTrack(NSView *source, NSEvent *down) {
                 continue;
             }
             last=n.locationInWindow;
-            if (!drag && hypot(last.x-start.x,last.y-start.y)>StripDragThreshold) {
+            if (!drag && !onClose && hypot(last.x-start.x,last.y-start.y)>StripDragThreshold) {
                 begin();
                 if (drag && !periodic) {
                     @try { [NSEvent startPeriodicEventsAfterDelay:0 withPeriod:1.0/60]; periodic=YES; }
@@ -326,8 +346,9 @@ static void StripDragTrack(NSView *source, NSEvent *down) {
                 [drag finishWithCommand:[drag dropCommandAt:last]];
             } else if (chip) {
                 [(GroupButton *)source toggle:nil];
-            } else if ([(TabButton *)source closeContains:[source convertPoint:last fromView:nil]]) {
-                emit(@[@"close",shell.wid,((TabButton *)source).tid]);
+            } else if (onClose) {
+                if ([(TabButton *)source closeContains:[source convertPoint:last fromView:nil]])
+                    emit(@[@"close",shell.wid,((TabButton *)source).tid]);
             } else {
                 // Like Chrome, a clicked tab gives keyboard focus to its page.
                 [shell selectTabID:((TabButton *)source).tid];
