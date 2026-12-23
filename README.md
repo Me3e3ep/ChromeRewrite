@@ -10,6 +10,8 @@ This preview is a snapshot of `5c2e82a` and does not update with Git pulls. It i
 
 ### Build from source
 
+For macOS app bundles, copy [app/Info.plist](app/Info.plist) to `ChromeRewrite.app/Contents/Info.plist` and set the build version and `GitRevision` before signing. The template allows HTTP in WebKit pages through `NSAllowsArbitraryLoadsInWebContent`. App Transport Security still applies to native URLSession requests.
+
 Use stable Rust and Apple's Command Line Tools. Run `source "$HOME/.cargo/env"` if needed, then run `cargo run --locked -p browser`. Other platforms retain the headless example.
 
 Press ⌘L to enter an HTTP or HTTPS address. Bare domains use HTTPS and search terms go to Google. Press ⌘O to open a local PDF in a new tab. Try ⌘T, ⌘W, ⇧⌘T and ⌘N. Typing a web address loads it in the current WebKit view, so back and forward history is kept. A server redirect adds one entry. If a page cannot load or its web process stops, the view stays and shows an error page with Reload. Reload retries the failed address. Back returns to the previous page. Moving between a webpage, a PDF and the new tab page still starts a new history.
