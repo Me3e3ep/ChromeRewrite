@@ -18,7 +18,7 @@ static void downloads(ShellView *s, NSView *anchor) { [commands addObject:@"down
 @interface FakeHost : NSObject <NSApplicationDelegate,NSMenuItemValidation,ShellMenuHost,ShellPageCommands>
 @property(nonatomic,strong) NSMutableArray<NSString *> *calls;
 @property(nonatomic,weak) ShellView *shell;
-@property(nonatomic) BOOL pageCommands;
+@property(nonatomic) BOOL pageCommands, inspecting;
 @end
 @implementation FakeHost
 -(void)note:(SEL)sel { [self.calls addObject:NSStringFromSelector(sel)]; }
@@ -47,6 +47,7 @@ static void downloads(ShellView *s, NSView *anchor) { [commands addObject:@"down
 -(void)zoomReset:(id)s { [self note:_cmd]; self.shell.zoomPercent=100; }
 -(BOOL)validateMenuItem:(NSMenuItem *)item {
     SEL a=item.action;
+    if (a==@selector(developerTools:)) item.state=self.inspecting ? NSControlStateValueOn : NSControlStateValueOff;
     if (a==@selector(printPage:) || a==@selector(savePageAs:) || a==@selector(viewSource:) ||
         a==@selector(developerTools:) || a==@selector(zoomIn:) || a==@selector(zoomOut:) || a==@selector(zoomReset:))
         return self.pageCommands;
@@ -310,6 +311,7 @@ static void checkBrowserMenu(ShellView *s, FakeHost *host) {
     NSArray *page=@[@"S",@"1",@"1",@"1|5374756479206e6f746573|68747470733a2f2f612e6578616d706c652f||||0"];
     [s apply:page]; [s layoutSubtreeIfNeeded];
     host.pageCommands=YES;
+    host.inspecting=YES;
     s.zoomPercent=100;
     DropdownAnchor *anchor=[s viewWithTag:30];
     [s browserMenu:anchor];
@@ -348,7 +350,21 @@ static void checkBrowserMenu(ShellView *s, FakeHost *host) {
         NSArray *sub=[[menu.rows subarrayWithRange:NSMakeRange(1,menu.rows.count-1)] valueForKey:@"title"];
         if (![sub isEqual:expected[title]]) NSLog(@"%@: %@",title,sub);
         assert([sub isEqual:expected[title]]);
-        if ([title isEqual:@"More Tools"]) preview(s,@"browser-menu-more-tools.png");
+        if ([title isEqual:@"More Tools"]) {
+            // Developer Tools is on: its ✓ sits before the shortcut, clear of the icon.
+            DropdownRow *tools=nil;
+            for (DropdownRow *r in menu.rows) if ([r.title isEqual:@"Developer Tools"]) tools=r;
+            NSRect check=tools.checkRect;
+            assert(tools.item.image && tools.item.state==NSControlStateValueOn && !NSIsEmptyRect(check));
+            assert(NSMinX(check)>48 && NSMaxX(check)<NSWidth(tools.bounds)-20);
+            for (DropdownRow *r in menu.rows) if (r!=tools) assert(NSIsEmptyRect(r.checkRect));
+            preview(s,@"browser-menu-more-tools.png");
+        }
+        if ([title isEqual:@"Bookmarks"]) {
+            DropdownRow *bar=nil;
+            for (DropdownRow *r in menu.rows) if ([r.title isEqual:@"Always Show Bookmarks Bar"]) bar=r;
+            assert(!NSIsEmptyRect(bar.checkRect));
+        }
         [menu show:menu.root];
     }
     // Print sends the page command to the delegate and closes the menu.

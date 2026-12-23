@@ -313,6 +313,21 @@ static NSURL *PageWithoutFragment(NSURL *url) {
     parts.fragment = nil;
     return parts.URL;
 }
+// Page scripts cannot reach this world, and the app's other scripts do not use it.
+static WKContentWorld *PageSourceWorld(void) {
+    static WKContentWorld *world;
+    if (!world) world = [WKContentWorld worldWithName:@"ChromeRewritePageSource"];
+    return world;
+}
+// Each document keeps the address it was committed at, and whether a GET
+// loaded it, in that world. Back and Forward can restore a live document
+// whose address pushState changed; it keeps its first record, not the
+// address it is restored at.
+static void PageSourceMarkDocument(WKWebView *web, NSURL *committed) {
+    [web callAsyncJavaScript:@"if (!window.chromeRewriteDocument) window.chromeRewriteDocument = {address, get};"
+        arguments:@{@"address":PageWithoutFragment(committed).absoluteString ?: @"", @"get":@(committed != nil)}
+        inFrame:nil inContentWorld:PageSourceWorld() completionHandler:nil];
+}
 // The server's bytes can be read again only for a GET document still at the
 // address it loaded from: not after a POST, and not after pushState.
 static BOOL PageSourceRereadable(BrowserPage *page, WKWebView *web) {
@@ -338,7 +353,10 @@ static void PageSourceStandInText(WKWebView *web, void (^done)(NSString *text)) 
 static void PageSourceText(BrowserPage *page, WKWebView *web, void (^done)(NSString *text)) {
     if (!PageSourceRereadable(page, web)) { PageSourceStandInText(web, done); return; }
     NSString *script =
-        @"const r = await fetch(location.href, {cache: 'only-if-cached', mode: 'same-origin', credentials: 'include'});"
+        // A document restored by Back or Forward may have moved with pushState.
+        @"const doc = window.chromeRewriteDocument;"
+         "if (!doc || !doc.get || doc.address !== location.href.split('#')[0]) return 'stand-in';"
+         "const r = await fetch(location.href, {cache: 'only-if-cached', mode: 'same-origin', credentials: 'include'});"
          "const type = r.headers.get('content-type') || '';"
          "if (type && !/^text\\/|[/+](xml|json|javascript)\\b/i.test(type)) return null;"
          "const bytes = await r.arrayBuffer();"
@@ -348,12 +366,12 @@ static void PageSourceText(BrowserPage *page, WKWebView *web, void (^done)(NSStr
          "return [decoder.decode(cut ? bytes.slice(0, limit) : bytes), cut];";
     // An isolated world keeps page scripts from replacing fetch.
     [web callAsyncJavaScript:script arguments:@{@"limit":@(PageSourceLimit)} inFrame:nil
-        inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id value, NSError *error) {
+        inContentWorld:PageSourceWorld() completionHandler:^(id value, NSError *error) {
         if ([value isKindOfClass:NSArray.class] && [value count] == 2 && [value[0] isKindOfClass:NSString.class]) {
             done([value[1] boolValue] ? [value[0] stringByAppendingString:PageSourceCut] : value[0]);
             return;
         }
-        if (!error) { done(nil); return; }
+        if (!error && ![value isEqual:@"stand-in"]) { done(nil); return; }
         PageSourceStandInText(web, done);
     }];
 }
@@ -431,7 +449,9 @@ static void PageInspectableCommit(BrowserPage *page, WKWebView *web) {
 
 // At each main-frame commit (Browser.m didCommitNavigation).
 static void PageCommandsDidCommit(BrowserPage *page, WKWebView *web) {
-    objc_setAssociatedObject(page, &PageCommittedKey, page.unsafeNavigation ? nil : web.URL, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    NSURL *committed = page.unsafeNavigation ? nil : web.URL;
+    objc_setAssociatedObject(page, &PageCommittedKey, committed, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    PageSourceMarkDocument(web, committed);
     PageInspectableCommit(page, web);
     PageZoomApply(page, web);
 }
@@ -540,6 +560,10 @@ static NSMutableDictionary *PageSmokePreferences(void) {
     static NSMutableDictionary *store;
     if (!store) store = [NSMutableDictionary dictionary];
     return store;
+}
+// The shell's preferences: the app's defaults, or memory for the smoke test.
+static id PagePreferencesStore(BOOL smokeRun) {
+    return smokeRun ? PageSmokePreferences() : NSUserDefaults.standardUserDefaults;
 }
 // The last smoke stage: the shell's preferences go to the store browser_run
 // handed it.

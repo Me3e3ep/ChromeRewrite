@@ -324,6 +324,8 @@ static void checkSource(void) {
     server.routes[@"/japanese"]=@[@"Content-Type: text/html\r\nCache-Control: max-age=600\r\n",[JapaneseHTML dataUsingEncoding:NSShiftJISStringEncoding]];
     server.routes[@"/latin"]=@[@"Content-Type: text/html; charset=iso-8859-1\r\nCache-Control: max-age=600\r\n",[LatinHTML dataUsingEncoding:NSISOLatin1StringEncoding]];
     server.routes[@"/nostore"]=@[@"Content-Type: text/html\r\nCache-Control: no-store\r\n",[SourceHTML dataUsingEncoding:NSUTF8StringEncoding]];
+    server.routes[@"/restored"]=@[Cached,[@"<!doctype html><title>Restored</title><script>window.fromRestored=1</script>" dataUsingEncoding:NSUTF8StringEncoding]];
+    server.routes[@"/next"]=@[Cached,[@"<!doctype html><title>Next</title>next" dataUsingEncoding:NSUTF8StringEncoding]];
     server.routes[@"/form"]=@[Cached,[@"<!doctype html><title>Form</title><form method=post action=/form><input name=q value=1></form>" dataUsingEncoding:NSUTF8StringEncoding]];
     NSMutableString *line=[NSMutableString stringWithString:@"<!doctype html><title>Long</title>"];
     while (line.length<PageSourceLimit+100000) [line appendString:@"<span class=a>x</span>"];
@@ -372,6 +374,27 @@ static void checkSource(void) {
         [web evaluateJavaScript:@"history.replaceState(null,'','/page#part')" completionHandler:nil];
         waitUntil(@"fragment",^BOOL{ return [web.URL.fragment isEqual:@"part"]; });
         assert([sourceOf(page) isEqual:SourceHTML] && server.requestLog.count==requests);
+        // Back restores a live document that pushState moved to an address
+        // cached as another page: it keeps the address it loaded from.
+        BrowserPage *restored=httpPage(87,[server url:@"/restored"]);
+        WKWebView *restoredWeb=(WKWebView *)restored.view;
+        [restoredWeb evaluateJavaScript:@"history.pushState(null,'','/latin')" completionHandler:nil];
+        waitUntil(@"pushState before leaving",^BOOL{ return [restoredWeb.URL.path isEqual:@"/latin"]; });
+        restored.finished=NO;
+        [restoredWeb loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:[server url:@"/next"]]]];
+        waitUntil(@"next page",^BOOL{ return restored.finished && [restoredWeb.URL.path isEqual:@"/next"] && !restoredWeb.loading; });
+        restored.finished=NO;
+        [restoredWeb goBack];
+        waitUntil(@"back",^BOOL{ return restored.finished && [restoredWeb.URL.path isEqual:@"/latin"] && !restoredWeb.loading; });
+        __block id live=nil;
+        [restoredWeb evaluateJavaScript:@"window.fromRestored===1" completionHandler:^(id value, NSError *e){ live=value ?: @NO; }];
+        waitUntil(@"restored document",^BOOL{ return live!=nil; });
+        // The commit hook alone sees a GET at /latin, so only the document's
+        // own record tells them apart.
+        assert([live boolValue] && PageSourceRereadable(restored,restoredWeb));
+        requests=server.requestLog.count;
+        text=sourceOf(restored);
+        assert([text hasPrefix:PageSourceStandIn] && [text containsString:@"fromRestored"] && server.requestLog.count==requests);
         // A POST result is never read again with a GET.
         BrowserPage *form=httpPage(85,[server url:@"/form"]);
         WKWebView *formWeb=(WKWebView *)form.view;
@@ -407,8 +430,8 @@ static void checkSource(void) {
         assert((!saved && !shellTestPreferences[@"BrowserWindowFrame"]) || [shellTestPreferences[@"BrowserWindowFrame"] isEqual:saved]);
         [window close];
         assert(![pageSourceWindows containsObject:window]);
-        for (NSNumber *load in @[@81,@82,@83,@84,@85,@86]) page_close(load.unsignedLongLongValue);
-        page=japanese=latin=nostore=form=longPage=nil; web=formWeb=nil;
+        for (NSNumber *load in @[@81,@82,@83,@84,@85,@86,@87]) page_close(load.unsignedLongLongValue);
+        page=japanese=latin=nostore=form=longPage=restored=nil; web=formWeb=restoredWeb=nil;
         sourceConfig=nil;
     }
     __block BOOL removed=NO;
@@ -580,6 +603,9 @@ int main(void) {
     assert([NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:NO attributes:@{NSFilePosixPermissions:@0700} error:nil]);
     atexit_b(^{ [NSFileManager.defaultManager removeItemAtPath:dir error:nil]; });
     pageZoomDirectory=dir;
+    // The app keeps its preferences in its defaults, the smoke test in memory.
+    // Compared by identity only: nothing is written to the real defaults.
+    assert(PagePreferencesStore(NO)==NSUserDefaults.standardUserDefaults && PagePreferencesStore(YES)==PageSmokePreferences());
     shellTestPreferences=[NSMutableDictionary dictionary];
     ShellUsePreferences(shellTestPreferences);
     BrowserHost *host=[BrowserHost new];
