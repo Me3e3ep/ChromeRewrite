@@ -1061,11 +1061,20 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
 }
 #import "TabSearch.h"
 #import "Dropdown.h"
+#import "AddressField.h"
 @interface ShellView ()
 @property(nonatomic,weak) ToolbarDropdown *activeDropdown;
 @property(nonatomic,strong) TabSearchController *tabSearchController;
 @property(nonatomic,strong) NSMutableDictionary *addressDrafts;
 @property(nonatomic,strong) NSMutableSet<NSString *> *addressFocusTabs;
+// Chromium's user_input_in_progress: any edit sets it, and submitting,
+// reverting with Esc or leaving the field clears it. A restored draft that
+// differs from the tab's URL counts as input. While it is set, URL updates
+// leave the focused field alone.
+@property(nonatomic) BOOL addressInputInProgress;
+// Text last submitted from the address field. Leaving the field saves no
+// draft for it, so a reload or a download doesn't bring it back.
+@property(nonatomic,copy) NSString *submittedAddress;
 @property(nonatomic,strong) NSView *findBar;
 @property(nonatomic,strong) NSTextField *findField, *findStatus;
 @property(nonatomic) NSUInteger findGeneration;
@@ -1206,7 +1215,7 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
         self.siteButton.toolTip=@"View site information";
         self.siteButton.accessibilityLabel=self.siteButton.toolTip;
         [self addSubview:self.siteButton];
-        self.address=[NSTextField new]; self.address.placeholderAttributedString=[[NSAttributedString alloc] initWithString:@"Search Google or type a URL" attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:15],NSForegroundColorAttributeName:ThemeColor(ThemePlaceholder)}];
+        self.address=[AddressField new]; self.address.placeholderAttributedString=[[NSAttributedString alloc] initWithString:@"Search Google or type a URL" attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:15],NSForegroundColorAttributeName:ThemeColor(ThemePlaceholder)}];
         self.address.bordered=NO; self.address.drawsBackground=NO;
         self.address.usesSingleLineMode=YES;
         self.address.focusRingType=NSFocusRingTypeNone;
@@ -1514,12 +1523,19 @@ static NSArray *groupMenuFields(NSArray *tabs) {
     self.siteButton.image=site ? [NSImage imageWithSystemSymbolName:@"slider.horizontal.3" accessibilityDescription:@"Site information"] : nil;
     self.siteButton.imagePosition=site ? NSImageOnly : NSNoImage;
     [self updateStar];
-    if (![old isEqual:self.selected] || !self.address.currentEditor || ![previousURL isEqual:url]) {
+    // While the user edits this tab's address, a new URL replaces the text
+    // only if no input is in progress, and then selects it all, as in Chrome.
+    // A tab switch while the field keeps focus is not a new focus: the text
+    // changes and the caret goes to the end.
+    NSText *editing=[old isEqual:self.selected] ? self.address.currentEditor : nil;
+    if (![old isEqual:self.selected] || !editing || (![previousURL isEqual:url] && !self.addressInputInProgress)) {
         if (![previousURL isEqual:url] && [old isEqual:self.selected])
             [self.addressDrafts removeObjectForKey:self.selected];
         BOOL blank=!url.length || [url isEqual:@"about:blank"];
         self.address.stringValue=self.addressDrafts[self.selected][@"text"] ?: (blank ? @"" : url);
         if (self.address.currentEditor) ((NSText *)self.address.currentEditor).string=self.address.stringValue;
+        if (editing) [editing setSelectedRange:NSMakeRange(0,editing.string.length)];
+        else if (self.address.currentEditor) self.addressInputInProgress=[self addressDraftIsInput];
         if (!self.address.currentEditor) [self styleAddress];
         if (blank && ![old isEqual:self.selected] && self.window.isKeyWindow) {
             [self.window makeFirstResponder:self.address];
@@ -1938,7 +1954,10 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
 }
 -(void)controlTextDidChange:(NSNotification *)n {
     if (n.object==self.findField) [self runFind:0];
-    else if (n.object==self.address) [self updateSuggestions];
+    else if (n.object==self.address) {
+        self.addressInputInProgress=YES; self.submittedAddress=nil;
+        [self updateSuggestions];
+    }
 }
 -(BOOL)control:(NSControl *)control textView:(NSTextView *)view doCommandBySelector:(SEL)selector {
     if (control==self.findField) {
@@ -1954,6 +1973,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
         self.address.stringValue=committed;
         NSText *editor=self.address.currentEditor;
         if (editor) { editor.string=committed; [editor setSelectedRange:NSMakeRange(committed.length,0)]; }
+        self.addressInputInProgress=NO;
         return YES;
     }
     if (!self.suggestions.count) return NO;
@@ -1977,6 +1997,8 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     }
     if (!self.selected.length) return;
     emit(@[@"nav",self.wid,self.selected,encode(self.address.stringValue)]);
+    self.submittedAddress=self.address.stringValue;
+    self.addressInputInProgress=NO;
     // The page takes keyboard focus after Return, so Space and the arrow keys scroll it.
     [self.addressFocusTabs removeObject:self.selected];
     self.stripFocus=NO;
@@ -2006,13 +2028,32 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     self.stripFocus=NO;
     NSTextView *editor=(NSTextView *)self.address.currentEditor;
     if ([editor isKindOfClass:NSTextView.class]) {
+        // Focus restores the draft first (addressFieldDidFocus:).
         NSString *draft=self.addressDrafts[self.selected][@"text"];
-        if (draft) { self.address.stringValue=draft; editor.string=draft; }
+        if (draft && ![editor.string isEqual:draft]) { self.address.stringValue=draft; editor.string=draft; }
         [editor.textStorage setAttributes:@{NSFontAttributeName:self.address.font ?: [NSFont systemFontOfSize:15],
                                              NSForegroundColorAttributeName:ThemeColor(ThemeOmniboxText)}
                                    range:NSMakeRange(0,editor.textStorage.length)];
     }
     [self setNeedsDisplay:YES];
+}
+// Focus selects the whole address by every route that finds the field
+// unfocused: a click (AddressField selects again after mouse-up), ⌘L, Tab and
+// a restored tab. An unsubmitted edit for this tab returns first.
+-(void)addressFieldDidFocus:(AddressField *)field {
+    if (field!=self.address) return;
+    NSText *editor=field.currentEditor;
+    NSString *draft=self.addressDrafts[self.selected][@"text"];
+    if (editor && draft && ![editor.string isEqual:draft]) { field.stringValue=draft; editor.string=draft; }
+    [editor setSelectedRange:NSMakeRange(0,editor.string.length)];
+    self.addressInputInProgress=[self addressDraftIsInput];
+    self.submittedAddress=nil;
+}
+// YES when the selected tab has a draft that differs from its address.
+-(BOOL)addressDraftIsInput {
+    NSString *draft=self.addressDrafts[self.selected][@"text"], *url=@"";
+    for (NSArray *tab in self.tabs) if ([tab[0] isEqual:self.selected]) url=tab[2];
+    return draft && ![draft isEqual:[url isEqual:@"about:blank"] ? @"" : url];
 }
 -(void)restoreCommittedAddressIfUnfocused {
     if (self.address.currentEditor) return;
@@ -2023,14 +2064,18 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
 }
 -(void)controlTextDidEndEditing:(NSNotification *)n {
     if (n.object!=self.address) return;
+    self.addressInputInProgress=NO;
     NSString *committed=@"";
     for (NSArray *tab in self.tabs) if ([tab[0] isEqual:self.selected]) committed=tab[2];
-    if (![committed isEqual:@"about:blank"] && self.selected.length) {
+    if (self.submittedAddress && [self.address.stringValue isEqual:self.submittedAddress]) {
+        [self.addressDrafts removeObjectForKey:self.selected ?: @""];
+    } else if (![committed isEqual:@"about:blank"] && self.selected.length) {
         if (!self.addressDrafts) self.addressDrafts=[NSMutableDictionary dictionary];
         self.addressDrafts[self.selected]=@{@"text":self.address.stringValue,@"url":committed};
     } else if (self.selected.length) {
         self.addressDrafts[self.selected]=@{@"text":self.address.stringValue,@"url":committed};
     }
+    self.submittedAddress=nil;
     [self hideSuggestions];
     __weak ShellView *weakSelf=self;
     dispatch_async(dispatch_get_main_queue(), ^{
