@@ -2351,8 +2351,6 @@ static NSString *findCountText(NSInteger ordinal, NSInteger total, BOOL limited)
         if ([c isEqual:@"l"]) {
             self.stripFocus=NO;
             [self.window makeFirstResponder:self.address];
-            NSString *draft=self.addressDrafts[self.selected][@"text"];
-            if (draft) { self.address.stringValue=draft; ((NSText *)self.address.currentEditor).string=draft; }
             [self.address selectText:nil]; return YES;
         }
     }

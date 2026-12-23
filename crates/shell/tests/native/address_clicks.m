@@ -186,6 +186,9 @@ int main(void) {
     assert([shell.address.stringValue isEqual:kURL]);
     [window makeFirstResponder:shell.address];
     assert([editor().string isEqual:[kURL stringByAppendingString:@" notes"]] && allSelected());
+    type(@"newer unsent text");
+    assert([shell key:cmdL]);
+    assert([editor().string isEqual:@"newer unsent text"] && allSelected());
     escape();
     assert([editor().string isEqual:kURL]);
     puts("⌘L and keyboard focus select all");
