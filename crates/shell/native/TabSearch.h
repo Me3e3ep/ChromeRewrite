@@ -50,6 +50,48 @@
 
 @protocol SearchRowHover
 -(void)hoverRow:(id)row;
+-(BOOL)closeCommand:(SEL)command;
+@end
+// One close button serves the whole list. It sits on the highlighted row,
+// which is the hovered one or the one the arrow keys reached. Tab moves the
+// keyboard to it from the search field, as in Chrome.
+@interface SearchClose : NSButton
+@property(nonatomic) BOOL hovered;
+@end
+@implementation SearchClose
+-(BOOL)isFlipped { return YES; }
+-(BOOL)acceptsFirstResponder { return YES; }
+-(BOOL)becomeFirstResponder { self.needsDisplay=YES; return [super becomeFirstResponder]; }
+-(BOOL)resignFirstResponder { self.needsDisplay=YES; return [super resignFirstResponder]; }
+-(void)drawRect:(NSRect)rect {
+    NSBezierPath *circle=[NSBezierPath bezierPathWithOvalInRect:NSInsetRect(self.bounds,1,1)];
+    if (self.hovered || self.cell.highlighted) { [ThemeColor(self.cell.highlighted ? ThemePressed : ThemeHover) setFill]; [circle fill]; }
+    if (self.window.firstResponder==self) { [NSColor.keyboardFocusIndicatorColor setStroke]; circle.lineWidth=2; [circle stroke]; }
+    CGFloat x=NSMidX(self.bounds), y=NSMidY(self.bounds), r=3.75;
+    NSBezierPath *cross=[NSBezierPath bezierPath];
+    [cross moveToPoint:NSMakePoint(x-r,y-r)]; [cross lineToPoint:NSMakePoint(x+r,y+r)];
+    [cross moveToPoint:NSMakePoint(x-r,y+r)]; [cross lineToPoint:NSMakePoint(x+r,y-r)];
+    cross.lineWidth=1.4; cross.lineCapStyle=NSLineCapStyleRound;
+    [ThemeColor(ThemePopupSecondary) setStroke]; [cross stroke];
+}
+-(void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    for (NSTrackingArea *area in self.trackingAreas.copy)
+        if (area.owner==self) [self removeTrackingArea:area];
+    [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:self.bounds
+        options:NSTrackingMouseEnteredAndExited|NSTrackingActiveInKeyWindow owner:self userInfo:nil]];
+}
+-(void)mouseEntered:(NSEvent *)event { self.hovered=YES; self.needsDisplay=YES; }
+-(void)mouseExited:(NSEvent *)event { self.hovered=NO; self.needsDisplay=YES; }
+-(void)keyDown:(NSEvent *)event {
+    // Return, Space, Tab, Escape and the arrows arrive below as commands.
+    [self interpretKeyEvents:@[event]];
+}
+-(void)insertText:(id)text { if ([text isEqual:@" "]) [self performClick:nil]; }
+-(void)doCommandBySelector:(SEL)command {
+    if (command==@selector(insertNewline:)) [self performClick:nil];
+    else if (![(id<SearchRowHover>)self.target closeCommand:command]) [super doCommandBySelector:command];
+}
 @end
 @interface SearchRow : NSButton
 @property(nonatomic,copy) NSString *tabID;
@@ -62,12 +104,27 @@
 -(BOOL)isFlipped { return YES; }
 -(NSView *)hitTest:(NSPoint)point {
     NSPoint local=[self convertPoint:point fromView:self.superview];
+    for (NSView *v in self.subviews)
+        if ([v isKindOfClass:SearchClose.class] && NSPointInRect(local,v.frame)) return v;
     return NSPointInRect(local,self.bounds) ? self : nil;
 }
 -(void)drawRect:(NSRect)rect {
     if (self.highlightedRow) {
         [ThemeColor(ThemePressed) setFill];
         [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds,3,1) xRadius:7 yRadius:7] fill];
+    }
+}
+// Long text and the active tab's check mark make room for the close button
+// only while it is on this row.
+-(void)place:(NSView *)close {
+    CGFloat width=NSWidth(self.bounds);
+    if (close) { close.frame=NSMakeRect(width-34,12,24,24); if (close.superview!=self) [self addSubview:close]; }
+    CGFloat right=close ? 38 : 8;
+    if (self.check) { self.check.frame=NSMakeRect(width-right-16,17,14,14); right+=22; }
+    for (NSTextField *label in @[self.caption,self.hostLabel]) {
+        NSRect frame=label.frame;
+        frame.size.width=MAX(20,width-NSMinX(frame)-right);
+        label.frame=frame;
     }
 }
 -(void)updateTrackingAreas {
@@ -92,6 +149,8 @@
 @property(nonatomic,copy) NSArray<SearchRow *> *rows;
 @property(nonatomic,strong) NSTextField *empty;
 @property(nonatomic) NSInteger index;
+@property(nonatomic,strong) SearchClose *close;
+-(void)closeTab:(id)sender;
 -(void)refresh;
 -(void)show:(NSView *)anchor;
 -(void)pick:(SearchRow *)row;
@@ -109,7 +168,7 @@ static NSTextField *searchLabel(NSString *value, CGFloat size, NSColor *color, B
 -(void)clearContent {
     self.field.stringValue=@"";
     self.rows=nil; self.index=-1;
-    self.field=nil; self.scroll=nil; self.document=nil; self.empty=nil;
+    self.field=nil; self.scroll=nil; self.document=nil; self.empty=nil; self.close=nil;
     [self.shell releaseTabSearch:self];
 }
 -(void)dismiss {
@@ -158,6 +217,9 @@ static NSTextField *searchLabel(NSString *value, CGFloat size, NSColor *color, B
     self.empty.alignment=NSTextAlignmentCenter;
     self.empty.frame=NSMakeRect(10,110,width-36,24);
     [self.document addSubview:self.empty];
+    self.close=[[SearchClose alloc] initWithFrame:NSMakeRect(0,0,24,24)];
+    self.close.bordered=NO; self.close.title=@""; self.close.toolTip=@"Close Tab";
+    self.close.target=self; self.close.action=@selector(closeTab:);
     self.popover=[NSPopover new];
     // No fixed appearance: the popover follows its anchor's window, live.
     self.popover.behavior=NSPopoverBehaviorTransient;
@@ -171,6 +233,8 @@ static NSTextField *searchLabel(NSString *value, CGFloat size, NSColor *color, B
 -(void)refresh {
     if (!self.document) return;
     NSString *query=[self.field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSInteger place=self.index;
+    BOOL closing=self.closeFocused;   // Rebuilding the rows drops the focus.
     NSString *previous=(self.index>=0 && self.index<(NSInteger)self.rows.count) ? self.rows[self.index].tabID : nil;
     for (NSView *v in self.document.subviews.copy) if (v!=self.empty) [v removeFromSuperview];
     NSMutableArray<SearchRow *> *rows=[NSMutableArray array];
@@ -189,43 +253,70 @@ static NSTextField *searchLabel(NSString *value, CGFloat size, NSColor *color, B
         row.icon.image=siteIcon(url) ?: [NSImage imageWithSystemSymbolName:@"globe" accessibilityDescription:nil];
         row.icon.imageScaling=NSImageScaleProportionallyUpOrDown;
         [row addSubview:row.icon];
-        CGFloat right=[tab[0] isEqual:self.shell.selected] ? 30 : 8;
         row.caption=searchLabel(title,13,ThemeColor(ThemePopupText),YES);
-        row.caption.frame=NSMakeRect(42,6,MAX(20,width-42-right),18);
+        row.caption.frame=NSMakeRect(42,6,width-50,18);
         [row addSubview:row.caption];
         NSString *group=[(NSString *)tab[3] length] ? hoverTitle(tab[3],@"Tab group",nil) : nil;
         NSString *subtitle=host.length ? host : @"New Tab";
         if (group.length) subtitle=[NSString stringWithFormat:@"%@ · %@",subtitle,group];
         row.hostLabel=searchLabel(subtitle,11,ThemeColor(ThemePopupSecondary),NO);
-        row.hostLabel.frame=NSMakeRect(42,25,MAX(20,width-42-right),16);
+        row.hostLabel.frame=NSMakeRect(42,25,width-50,16);
         [row addSubview:row.hostLabel];
         if ([tab[0] isEqual:self.shell.selected]) {
             row.check=[[NSImageView alloc] initWithFrame:NSMakeRect(width-24,17,14,14)];
             row.check.image=[NSImage imageWithSystemSymbolName:@"checkmark" accessibilityDescription:@"Active tab"];
             [row addSubview:row.check];
         }
+        // A button hides its subviews from assistive apps, so offer Close here too.
+        NSString *tabID=tab[0];
+        __weak TabSearchController *weak=self;
+        row.accessibilityCustomActions=@[[[NSAccessibilityCustomAction alloc] initWithName:@"Close Tab"
+            handler:^BOOL{ [weak closeTabID:tabID]; return YES; }]];
         [self.document addSubview:row]; [rows addObject:row];
     }
     self.rows=rows;
-    self.index=rows.count ? 0 : -1;
+    // Stay on the same tab. If it closed, the next one takes its place in the
+    // list, or the new last one after closing the last, as in Chrome.
+    self.index=MIN(MAX(place,0),(NSInteger)rows.count-1);
     if (previous) for (NSUInteger i=0;i<rows.count;i++) if ([rows[i].tabID isEqual:previous]) { self.index=i; break; }
     self.document.frame=NSMakeRect(0,0,width,MAX(NSHeight(self.scroll.contentView.bounds),rows.count*48));
     self.empty.hidden=rows.count!=0;
     [self updateSelection];
+    if (closing) [self focusClose];
 }
+-(BOOL)closeFocused { return self.close.window && self.close.window.firstResponder==self.close; }
+-(void)focusClose { [self.field.window makeFirstResponder:self.close.superview ? self.close : self.field]; }
 -(void)updateSelection {
+    BOOL closing=self.closeFocused;   // Moving the button to another row does too.
+    if (!self.rows.count) [self.close removeFromSuperview];
     for (NSUInteger i=0;i<self.rows.count;i++) {
-        self.rows[i].highlightedRow=(NSInteger)i==self.index;
-        [self.rows[i] setNeedsDisplay:YES];
+        SearchRow *row=self.rows[i];
+        row.highlightedRow=(NSInteger)i==self.index;
+        [row place:row.highlightedRow ? self.close : nil];
+        if (row.highlightedRow) self.close.accessibilityLabel=[@"Close Tab " stringByAppendingString:row.accessibilityLabel ?: @""];
+        [row setNeedsDisplay:YES];
     }
     if (self.index>=0 && self.index<(NSInteger)self.rows.count)
         [self.document scrollRectToVisible:self.rows[self.index].frame];
+    // After a close the next row's button can already be under a still pointer.
+    NSWindow *window=self.close.window;
+    self.close.hovered=window && NSPointInRect([self.close convertPoint:window.mouseLocationOutsideOfEventStream fromView:nil],self.close.bounds);
+    if (closing && !self.closeFocused) [self focusClose];
 }
 -(void)controlTextDidChange:(NSNotification *)note {
     self.index=-1; self.rows=nil;
     [self refresh];
 }
 -(BOOL)control:(NSControl *)control textView:(NSTextView *)textView doCommandBySelector:(SEL)command {
+    if (command==@selector(insertTab:) && self.close.superview) { [self focusClose]; return YES; }
+    if (command==@selector(insertNewline:)) {
+        if (self.index>=0 && self.index<(NSInteger)self.rows.count) [self pick:self.rows[self.index]];
+        return YES;
+    }
+    return [self listCommand:command];
+}
+// Keys that work the same in the search field and on the close button.
+-(BOOL)listCommand:(SEL)command {
     if (command==@selector(cancelOperation:)) { [self dismiss]; return YES; }
     if (command==@selector(moveDown:) || command==@selector(moveUp:)) {
         if (self.rows.count) {
@@ -235,11 +326,26 @@ static NSTextField *searchLabel(NSString *value, CGFloat size, NSColor *color, B
         }
         return YES;
     }
-    if (command==@selector(insertNewline:)) {
-        if (self.index>=0 && self.index<(NSInteger)self.rows.count) [self pick:self.rows[self.index]];
-        return YES;
-    }
     return NO;
+}
+-(BOOL)closeCommand:(SEL)command {
+    if (command!=@selector(insertTab:) && command!=@selector(insertBacktab:)) return [self listCommand:command];
+    [self.field.window makeFirstResponder:self.field];
+    return YES;
+}
+-(void)closeTab:(id)sender {
+    if (self.index>=0 && self.index<(NSInteger)self.rows.count) [self closeTabID:self.rows[self.index].tabID];
+}
+// The snapshot that follows refreshes the list. A tab the browser keeps open
+// therefore stays listed.
+-(void)closeTabID:(NSString *)tabID {
+    ShellView *shell=self.shell;
+    BOOL open=NO;
+    for (NSArray *tab in shell.tabs) if ([tab[0] isEqual:tabID]) open=YES;
+    if (!open) { [self refresh]; return; }
+    // Closing the only tab closes the window under the popover.
+    if (shell.tabs.count==1) [self dismiss];
+    emit(@[@"close",shell.wid,tabID]);
 }
 -(void)hoverRow:(SearchRow *)row {
     NSUInteger i=[self.rows indexOfObjectIdenticalTo:row];
