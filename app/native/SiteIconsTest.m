@@ -657,7 +657,7 @@ int main(void) {
         NSDictionary *names = @{@"private.example":@[@"10.0.0.5"], @"mixed.example":@[@"93.184.216.34", @"192.168.0.9"],
             @"loop6.example":@[@"::1"], @"metadata.example":@[@"169.254.169.254"], @"unknown.example":@[]};
         siteIconTestAddresses = ^(NSString *host) { return names[host] ?: @[@"93.184.216.34"]; };
-        SiteIconsConfigure(directory, NULL);
+        SiteIconsConfigure(directory, NULL, nil);
         addresses();
         decoding();
         choosing();

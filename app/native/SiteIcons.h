@@ -55,6 +55,7 @@ static NSNotificationName const SiteIconsDidChange = @"ChromeRewriteSiteIconsDid
 
 // The browser's filter list. Called on any thread.
 static bool (*siteIconBlocked)(const char *url, const char *page);
+static WKContentWorld *siteIconWorld;
 
 #ifdef SITE_ICONS_TESTING
 // Only the test fixture defines this macro, so no build of the browser has these.
@@ -744,7 +745,11 @@ static NSArray<NSString *> *SiteIconCandidates(NSURL *page, NSArray *declared) {
 
 // Call once at launch with the app's private directory, or nil to keep icons
 // in memory only (smoke test).
-static void SiteIconsConfigure(NSString *directory, bool (*blocked)(const char *, const char *)) {
+// `world` runs the one query for a page's icon links. Pass an isolated world
+// the app already uses on every page: a new one costs each page process about
+// 0.4 MB. nil means WebKit's default client world.
+static void SiteIconsConfigure(NSString *directory, bool (*blocked)(const char *, const char *), WKContentWorld *world) {
+    siteIconWorld = world;
     siteIconDirectory = directory.copy;
     siteIconBlocked = blocked;
 }
@@ -775,7 +780,7 @@ static void SiteIconsPageFinished(WKWebView *web) {
          "  if (!/(^|\\s)icon(\\s|$)/i.test(l.rel) || l.href.length > 65536 || (l.media && !matchMedia(l.media).matches)) continue;"
          "  if (out.push([l.href, String(l.sizes), l.type]) == 32) break;"
          "} return out; })()"
-        inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id value, NSError *error) {
+        inFrame:nil inContentWorld:siteIconWorld ?: WKContentWorld.defaultClientWorld completionHandler:^(id value, NSError *error) {
             // The page moved on, or history was cleared meanwhile.
             if (epoch != siteIconEpoch || ![weak.URL isEqual:page]) return;
             SiteIconsRequest(page, [value isKindOfClass:NSArray.class] ? value : @[]);
