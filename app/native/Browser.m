@@ -104,6 +104,8 @@ void user_notice(const char *message) {
 // The back/forward list an unloaded tab was reopened with, until a document
 // commits. Retry after a failed load applies it again.
 @property(nonatomic, strong) NSArray *restoredHistory;
+// Navigation delegate while the tab's data goes back in before the real load.
+@property(nonatomic, strong) id<WKNavigationDelegate> tabDataSeeder;
 @end
 
 // Load IDs are unique across all windows. Closing a page removes the only
@@ -329,12 +331,75 @@ static BOOL loopbackFixture(NSString *text) {
     return smoke && [text hasPrefix:@"http://127.0.0.1:"];
 }
 
+// Tab data: the top frame's sessionStorage of each released tab, in memory
+// only, never in live.enc, session files, logs or diagnostics. It goes back
+// once, before page scripts run, into the first load of the same address, and
+// only into empty storage. Closing the tab, sending it elsewhere, quitting and
+// clearing history or site data drop it. Strings are kept as UTF-16 buffers,
+// zeroed on drop. The NSStrings WebKit hands over and is given are immutable
+// and cannot be zeroed, nor can WebKit's own copies.
+@interface TabData : NSObject
+@property(nonatomic, copy) NSString *address;
+@property(nonatomic, strong) NSArray<NSMutableData *> *items;
+@property NSUInteger bytes;
+@end
+@implementation TabData
+@end
+// At most 4 MB for all tabs; a tab whose data would pass it stays loaded.
+static NSUInteger tabDataLimit = 4 << 20, tabDataBytes;
+static NSMutableDictionary<NSNumber *, TabData *> *tabData;
+// Captured for the release on the current synchronous call, if it happens.
+static TabData *tabDataReleasing;
+static uint64_t tabDataLoad;
+static void TabDataZero(TabData *data) {
+    for (NSMutableData *item in data.items) [item resetBytesInRange:NSMakeRange(0, item.length)];
+    data.items = nil;
+}
+static TabData *TabDataFrom(NSString *address, NSArray<NSString *> *entries) {
+    if (!entries.count) return nil;
+    TabData *data = [TabData new];
+    data.address = address;
+    NSMutableArray *items = [NSMutableArray arrayWithCapacity:entries.count];
+    for (NSString *text in entries) {
+        NSMutableData *item = [NSMutableData dataWithLength:text.length * sizeof(unichar)];
+        [text getCharacters:item.mutableBytes range:NSMakeRange(0, text.length)];
+        data.bytes += item.length;
+        [items addObject:item];
+    }
+    data.items = items;
+    return data;
+}
+static TabData *TabDataTake(uint64_t tab) {
+    TabData *data = tabData[@(tab)];
+    if (data) {
+        [tabData removeObjectForKey:@(tab)];
+        tabDataBytes -= data.bytes;
+    }
+    return data;
+}
+void web_forget_tab_data(uint64_t tab) { TabDataZero(TabDataTake(tab)); }
+void web_drop_tab_data(void) {
+    for (NSNumber *tab in tabData.allKeys) web_forget_tab_data(tab.unsignedLongLongValue);
+}
+// The coordinator releases the page whose answer is being certified.
+void web_keep_tab_data(uint64_t load) {
+    BrowserPage *page = pages[@(load)];
+    if (!tabDataReleasing || tabDataLoad != load || !page) return;
+    web_forget_tab_data(page.tab);
+    if (!tabData) tabData = [NSMutableDictionary dictionary];
+    tabData[@(page.tab)] = tabDataReleasing;
+    tabDataBytes += tabDataReleasing.bytes;
+    tabDataReleasing = nil;
+}
+#define TAB_DATA_BYTES tabDataBytes
+
 // Session history staged by the coordinator for the next open of a tab.
 static NSMutableDictionary<NSNumber *, NSArray *> *stagedHistory;
 // Existing WebKit views retain their live Back/Forward lists. Never serialize
 // them again after a history clear, even after a later navigation.
 void web_invalidate_history(void) {
     [stagedHistory removeAllObjects];
+    web_drop_tab_data();
     for (BrowserPage *page in pages.allValues) {
         page.historyCleared = YES;
         page.approved = NO;
@@ -394,6 +459,8 @@ static void installMediaHint(WKUserContentController *controller) {
         injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO inContentWorld:mediaHintWorld()]];
 }
 
+static void seedTabData(BrowserPage *page, WKWebView *web, NSString *text, TabData *data);
+static void pageLoad(BrowserPage *page, WKWebView *web, NSString *text);
 void page_open(uint64_t tab, uint64_t load, const char *raw) {
     BrowserPage *page = [BrowserPage new];
     pages[@(load)] = page;
@@ -453,6 +520,70 @@ void page_open(uint64_t tab, uint64_t load, const char *raw) {
     loadingObservers++;
     // WebKit loads the window.open request into the view it receives.
     if (LinkAdopt(page, web)) return;
+    // A released tab coming back at its own address gets its data first.
+    TabData *data = TabDataTake(tab);
+    if (data && [data.address isEqual:text]) {
+        seedTabData(page, web, text, data);
+        return;
+    }
+    TabDataZero(data);
+    pageLoad(page, web, text);
+}
+
+// Put a released tab's sessionStorage back before its page loads: an empty
+// document of the same address, which runs no page script, takes the data as
+// values (never as script text) into its still empty storage. The saved
+// history then replaces that document, or with no saved history the load of
+// the same address does, and storage stays with the tab.
+@interface TabDataSeeder : NSObject <WKNavigationDelegate>
+@property(nonatomic, copy) void (^finish)(BOOL loaded);
+@end
+@implementation TabDataSeeder
+- (void)webView:(WKWebView *)web didFinishNavigation:(WKNavigation *)navigation { self.finish(YES); }
+- (void)webView:(WKWebView *)web didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error { self.finish(NO); }
+- (void)webView:(WKWebView *)web didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error { self.finish(NO); }
+@end
+static void seedTabData(BrowserPage *page, WKWebView *web, NSString *text, TabData *data) {
+    NSURL *url = [NSURL URLWithString:text];
+    if (@available(macOS 12.0, *)) {} else { TabDataZero(data); pageLoad(page, web, text); return; }
+    __block BOOL over = NO;
+    __weak BrowserPage *weakPage = page;
+    __weak WKWebView *weakWeb = web;
+    void (^resume)(void) = ^{
+        if (over) return;
+        over = YES;
+        TabDataZero(data);
+        BrowserPage *page = weakPage;
+        WKWebView *web = weakWeb;
+        if (!page || !web || page.view != web) return;
+        web.navigationDelegate = page;
+        page.tabDataSeeder = nil;
+        pageLoad(page, web, text);
+    };
+    TabDataSeeder *seeder = [TabDataSeeder new];
+    seeder.finish = ^(BOOL loaded) {
+        WKWebView *web = weakWeb;
+        if (over || !loaded || !web) { resume(); return; }
+        NSMutableArray<NSString *> *items = [NSMutableArray arrayWithCapacity:data.items.count];
+        for (NSData *item in data.items)
+            [items addObject:[[NSString alloc] initWithCharacters:item.bytes length:item.length / sizeof(unichar)]];
+        NSString *origin = [NSString stringWithFormat:@"%@://%@%@", url.scheme.lowercaseString, url.host.lowercaseString,
+                            url.port ? [@":" stringByAppendingString:url.port.stringValue] : @""];
+        [web callAsyncJavaScript:
+            @"if (location.origin !== origin || sessionStorage.length) return false;"
+             "for (let i = 0; i + 1 < items.length; i += 2) sessionStorage.setItem(items[i], items[i + 1]);"
+             "return true"
+            arguments:@{@"origin": origin, @"items": items} inFrame:nil inContentWorld:UnloadWorld()
+            completionHandler:^(id value, NSError *error) { resume(); }];
+    };
+    page.tabDataSeeder = seeder;
+    web.navigationDelegate = seeder;
+    [web loadSimulatedRequest:[NSURLRequest requestWithURL:url] responseHTMLString:@"<!doctype html>"];
+    // A seed that never finishes still lets the page load.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), resume);
+}
+
+static void pageLoad(BrowserPage *page, WKWebView *web, NSString *text) {
     if (restoreHistory(page, web, text)) return;
     if (smoke && [text hasPrefix:@"https://reader.invalid/"]) {
         NSString *body = [text hasSuffix:@"edit"] ? @"<textarea>unfinished</textarea>" : @"<article style='height:5000px'>Study</article>";
@@ -625,10 +756,19 @@ bool web_certified(uint64_t load) {
 // Hand a complete answer to the coordinator. Certification exists only on
 // this synchronous call, which may release the page.
 static void webCertify(BrowserPage *page, uint64_t generation, bool simulate, WebReady ready,
-                       uint32_t signals, double x, double y) {
+                       uint32_t signals, double x, double y, NSArray<NSString *> *entries) {
     WKWebView *web = (WKWebView *)page.view;
     NSData *history = sessionHistory(web);
     if (!history) return;
+    // The tab's data, held only if this answer releases the page.
+    TabData *data = TabDataFrom(page.address, entries);
+    if (data && tabDataBytes + data.bytes > tabDataLimit) {
+        signals |= UnloadUnrestorable;
+        TabDataZero(data);
+        data = nil;
+    }
+    tabDataReleasing = data;
+    tabDataLoad = page.load;
     page.approvedGeneration = generation;
     page.approved = YES;
     ready(page.tab, page.load, LossyUTF8(page.address), x, y, web.pageZoom, simulate,
@@ -636,6 +776,8 @@ static void webCertify(BrowserPage *page, uint64_t generation, bool simulate, We
           LossyUTF8(historyList(web.backForwardList.backList)),
           LossyUTF8(historyList(web.backForwardList.forwardList)), signals);
     page.approved = NO;
+    TabDataZero(tabDataReleasing);
+    tabDataReleasing = nil;
 }
 
 // The smoke test checks which pages an idle tick probed as untouched.
@@ -650,8 +792,8 @@ void web_probe(uint64_t load, bool simulate, bool untouched, WebReady ready) {
     // Once per hidden document, including rejection or a hung web process.
     if (!untouched) page.probe = generation;
     WKWebView *web = (WKWebView *)page.view;
-    void (^certify)(uint32_t, double, double) = ^(uint32_t signals, double x, double y) {
-        webCertify(page, generation, simulate, ready, signals, x, y);
+    void (^certify)(uint32_t, double, double, NSArray *) = ^(uint32_t signals, double x, double y, NSArray *entries) {
+        webCertify(page, generation, simulate, ready, signals, x, y, entries);
     };
     if (@available(macOS 12.0, *)) {
         [web requestMediaPlaybackStateWithCompletionHandler:^(WKMediaPlaybackState state) {
@@ -666,7 +808,7 @@ void web_probe(uint64_t load, bool simulate, bool untouched, WebReady ready) {
                     if (!error && state == WKMediaPlaybackStateNone && [value isKindOfClass:NSArray.class] &&
                         [value count] == 3 && [value[0] isEqual:page.address] &&
                         [value[1] isKindOfClass:NSNumber.class] && [value[2] isKindOfClass:NSNumber.class]) {
-                        certify(UnloadAnswered | UnloadPassive, [value[1] doubleValue], [value[2] doubleValue]);
+                        certify(UnloadAnswered | UnloadPassive, [value[1] doubleValue], [value[2] doubleValue], nil);
                         return;
                     }
                     if (untouched) UnloadProbe(page, web, ^BOOL { return canProbe(page, generation); }, certify);
@@ -710,11 +852,11 @@ void web_ask(uint64_t load, bool simulate, uint32_t signals, WebReady ready) {
                     // A navigation or timer a handler started shows up shortly.
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
                         if (!valid() || web.loading) { no(); return; }
-                        UnloadProbe(page, web, valid, ^(uint32_t bits, double x, double y) {
+                        UnloadProbe(page, web, valid, ^(uint32_t bits, double x, double y, NSArray *entries) {
                             if (!valid() || (bits & ~UnloadBeforeUnload) != (signals & ~UnloadBeforeUnload)) { no(); return; }
                             over = YES;
                             state.asking = NO;
-                            webCertify(page, generation, simulate, ready, bits & ~UnloadBeforeUnload, x, y);
+                            webCertify(page, generation, simulate, ready, bits & ~UnloadBeforeUnload, x, y, entries);
                         });
                     });
                 });
@@ -1026,6 +1168,7 @@ void update_menus(const char *json) {
 // Isolated so the engine owner can take it over. Calls done after WebKit finishes.
 static void ClearSiteData(WKWebsiteDataStore *store, NSSet<NSString *> *types, NSDate *since, void (^done)(void)) {
     if (!types.count) { done(); return; }
+    web_drop_tab_data();
     [store removeDataOfTypes:types modifiedSince:since completionHandler:^{
         dispatch_async(dispatch_get_main_queue(), done);
     }];
@@ -1855,6 +1998,7 @@ static void checkPDF(ShellView *shell, NSView *original) {
 }
 // Saves PDF positions, then the windows, tabs and groups for the next launch.
 - (void)applicationWillTerminate:(NSNotification *)note {
+    web_drop_tab_data();
     command(@"save-positions");
     command(@"session-quit-save");
 }

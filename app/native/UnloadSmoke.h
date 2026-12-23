@@ -1,3 +1,5 @@
+// Loopback server port of the current stage.
+static int unloadPort;
 // Smoke stage for untouched script pages (Unload.h). Offline pages under
 // https://reader.invalid/unload-*, a loopback download and a simulated clock.
 // Chained from checkWebIdle: checkMediaHints → UnloadSmoke → TransferSmoke.
@@ -58,6 +60,9 @@ static NSString *UnloadSmokeHTML(NSString *address) {
     // by the top frame alone.
     NSString *plain = [read stringByReplacingOccurrencesOfString:@"<iframe srcdoc='<p>Frame</p>' width=200 height=80></iframe>" withString:@""];
     NSString *silence = unloadSilence();
+    NSString *tabdata = [@"<script>const all = []; for (let i = 0; i < sessionStorage.length; i++) { const k = sessionStorage.key(i); all.push([k, sessionStorage.getItem(k)]) }"
+        "window.first = all; if (!all.length) { sessionStorage.setItem('quote', `it's \"q\"`); sessionStorage.setItem('lines', 'a\\u2028b\\u2029c\\nd');"
+        "sessionStorage.setItem('__proto__', 'proto'); sessionStorage.setItem('lone', '\\ud800x') }</script>" stringByAppendingString:plain];
     NSString *frame = @"<iframe id=fr style='position:fixed;left:0;top:60px;width:200px;height:100px;border:0' srcdoc='%@'></iframe>";
     NSString *shadowAudio = [NSString stringWithFormat:@"<audio autoplay loop src=%@></audio>", silence];
     NSDictionary *bodies = @{
@@ -103,6 +108,16 @@ static NSString *UnloadSmokeHTML(NSString *address) {
         @"arrows": [read stringByAppendingString:@"<script>addEventListener('keydown', e => { if (e.key.startsWith('Arrow')) e.preventDefault() })</script>"],
         // A reload would start with empty sessionStorage and sign the site out.
         @"session": [plain stringByAppendingString:@"<script>sessionStorage.setItem('signed-in', '1')</script>"],
+        // Tab data. The first script notes what storage held before it ran,
+        // then fills it with strings that are easy to get wrong.
+        @"tabdata": tabdata, @"tabdata-moved": tabdata,
+        // A same-origin frame shares the top frame's storage.
+        @"session-same": [plain stringByAppendingFormat:frame, @"<script>sessionStorage.setItem(\"frame\", \"1\")</script>"],
+        // Kept: over 256 KB for the tab, over the cap for all tabs.
+        // Storage beside an edit: the page stays, and its data is not sent.
+        @"session-edit": [read stringByAppendingString:@"<input id=f><script>document.getElementById('f').value = 'typed'; sessionStorage.setItem('k', 'v')</script>"],
+        @"session-big": [plain stringByAppendingString:@"<script>sessionStorage.setItem('big', 'x'.repeat(140000))</script>"],
+        @"session-total": [plain stringByAppendingString:@"<script>sessionStorage.setItem('total', 'y'.repeat(3000))</script>"],
         // Replaced by a PDF document in its step.
         @"pdf": plain,
         @"canvas": [read stringByAppendingString:@"<canvas id=cv style='position:fixed;left:0;top:60px;width:100px;height:100px'></canvas>"],
@@ -208,7 +223,10 @@ static void unloadOpen(ShellView *shell, NSArray<NSString *> *names, NSDictionar
     NSArray *rest = [names subarrayWithRange:NSMakeRange(1, names.count - 1)];
     command([@"new\t" stringByAppendingString:shell.wid]);
     NSString *tab = shell.selected;
-    navigate(shell, [@"https://reader.invalid/unload-" stringByAppendingString:name]);
+    // Kept: storage in a frame of another origin, which an https page could
+    // not load from the loopback server.
+    navigate(shell, [name isEqual:@"session-cross"] ? [NSString stringWithFormat:@"http://127.0.0.1:%d/storage-top", unloadPort]
+                                                    : [@"https://reader.invalid/unload-" stringByAppendingString:name]);
     BrowserPage *page = unloadShown(shell);
     WKWebView *web = (WKWebView *)page.view;
     if (![web isKindOfClass:WKWebView.class]) { unloadFail(140, name); return; }
@@ -254,12 +272,26 @@ static void unloadProbeBits(NSArray<NSString *> *names, NSDictionary<NSString *,
     // The host's grace period would answer for media on its own.
     state.mediaAt = -INFINITY;
     __block BOOL answered = NO;
-    UnloadProbe(page, (WKWebView *)page.view, ^BOOL { return YES; }, ^(uint32_t bits, double x, double y) {
+    UnloadProbe(page, (WKWebView *)page.view, ^BOOL { return YES; }, ^(uint32_t bits, double x, double y, NSArray *entries) {
         answered = YES;
         state.probedAt = -INFINITY;
         uint32_t want = expected[name].unsignedIntValue;
         BOOL ok = want ? (bits & want) == want : bits == UnloadAnswered;
         if (!ok) { unloadFail(163, [NSString stringWithFormat:@"%@ reported %#x, expected %#x", name, bits, want]); return; }
+        // Storage comes only from a page nothing else keeps, whole or not at all.
+        NSUInteger pairs = [name hasPrefix:@"tabdata"] ? 4 : [@[@"session", @"session-same", @"session-total"] containsObject:name] ? 1 : 0;
+        if (entries.count != 2 * pairs) { unloadFail(192, [NSString stringWithFormat:@"%@ sent %lu storage strings", name, (unsigned long)entries.count]); return; }
+        // The loopback top page is not HTTPS, so ask its frame on its own.
+        if ([name isEqual:@"session-cross"]) {
+            WKFrameInfo *frame = state.frames.allValues.firstObject;
+            if (!frame) { unloadFail(199, @"session-cross frame never reported"); return; }
+            [(WKWebView *)page.view callAsyncJavaScript:@"return globalThis.unloadFrameReport?.() ?? -1" arguments:nil inFrame:frame
+                inContentWorld:UnloadWorld() completionHandler:^(id v, NSError *e) {
+                    if (([v intValue] & UnloadUnrestorable) == 0) { unloadFail(199, [NSString stringWithFormat:@"session-cross frame reported %@", v]); return; }
+                    unloadProbeBits(rest, expected, opened, then);
+                }];
+            return;
+        }
         unloadProbeBits(rest, expected, opened, then);
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
@@ -269,7 +301,12 @@ static void unloadProbeBits(NSArray<NSString *> *names, NSDictionary<NSString *,
 
 static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
     // A download that stays in progress for the whole stage, about 60 seconds.
+    // Also a frame of another origin that keeps its own sessionStorage.
     __block int port = transferServe(^NSData *(NSString *path, int fd) {
+        if ([path hasPrefix:@"/storage-top"])
+            return transferResponse(@"Content-Type: text/html\r\n", [NSString stringWithFormat:@"<iframe src='http://localhost:%d/storage-frame'></iframe>", unloadPort]);
+        if ([path hasPrefix:@"/storage-frame"])
+            return transferResponse(@"Content-Type: text/html\r\n", @"<script>sessionStorage.setItem('cross', '1')</script>");
         const char *head = "HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\n"
             "Content-Disposition: attachment; filename=unload.bin\r\nContent-Length: 6000000\r\n\r\n";
         if (write(fd, head, strlen(head)) < 0) return nil;
@@ -281,6 +318,9 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
         return nil;
     });
     if (!port) { unloadFail(142, @"loopback server"); return; }
+    unloadPort = port;
+    // Small enough that session-total alone passes the cap for all tabs.
+    tabDataLimit = 4096;
     NSMutableDictionary<NSString *, NSArray *> *opened = [NSMutableDictionary dictionary];
     NSDictionary<NSString *, UnloadStep> *steps = @{
         // A reading key the page does not cancel does not block. Scroll to a reading point.
@@ -507,15 +547,19 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                        @"frame-click", @"frame-typed", @"frame-back", @"frame-edited", @"frame-attr", @"shadow-frame", @"closed-shadow", @"detached", @"declarative", @"declarative-video",
                        @"consent", @"link-hash", @"arrows", @"session", @"pdf", @"paused", @"js-link", @"pushstate", @"frame-scroll",
                        @"ask-quiet", @"ask-return", @"ask-value", @"ask-throw", @"ask-focus", @"ask-edit", @"ask-address", @"ask-navigate",
-                       @"ask-slow", @"ask-blank", @"ask-frame", @"ask-walk", @"ask-newframe"];
+                       @"ask-slow", @"ask-blank", @"ask-frame", @"ask-walk", @"ask-newframe",
+                       @"tabdata", @"tabdata-moved", @"session-same", @"session-cross", @"session-edit", @"session-big", @"session-total"];
+    // Released only because their sessionStorage is held for them.
+    NSArray *stored = @[@"session", @"tabdata", @"tabdata-moved", @"session-same"];
     // Released only because the page, asked, would not warn: an unload
     // handler alone, handler attributes returning nothing, a removed handler.
     NSArray *asked = @[@"unload", @"body-attr", @"frame-attr", @"removed", @"ask-quiet"];
     NSArray *kept = @[@"typed", @"focus", @"playing", @"played", @"download", @"beforeunload", @"opener",
                       @"edited", @"keys", @"canvas", @"frame-click", @"frame-typed", @"frame-back", @"frame-edited",
                       @"ask-return", @"ask-value", @"ask-throw", @"ask-focus", @"ask-edit", @"ask-address", @"ask-navigate",
-                      @"ask-slow", @"ask-blank", @"ask-frame", @"ask-walk", @"ask-newframe", @"shadow-frame", @"closed-shadow", @"detached", @"declarative", @"declarative-video",
-                      @"consent", @"link-hash", @"arrows", @"session", @"pdf", @"paused", @"js-link", @"pushstate", @"frame-scroll"];
+                      @"ask-slow", @"ask-blank", @"ask-frame", @"ask-walk", @"ask-newframe",
+                      @"session-cross", @"session-edit", @"session-big", @"session-total", @"shadow-frame", @"closed-shadow", @"detached", @"declarative", @"declarative-video",
+                      @"consent", @"link-hash", @"arrows", @"pdf", @"paused", @"js-link", @"pushstate", @"frame-scroll"];
     NSDictionary<NSString *, NSNumber *> *bits = @{
         @"read": @0, @"unplayed": @0, @"typed": @(UnloadInput), @"focus": @(UnloadFocus), @"playing": @(UnloadMedia),
         @"played": @(UnloadMedia), @"download": @(UnloadTransfer), @"beforeunload": @(UnloadBeforeUnload),
@@ -526,7 +570,8 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
         @"declarative": @(UnloadMedia), @"declarative-video": @(UnloadMedia),
         // link-hash changed its address, so the probe gives no answer at all.
         @"consent": @(UnloadClick), @"arrows": @(UnloadKeys),
-        @"session": @(UnloadUnrestorable), @"pdf": @(UnloadUnrestorable), @"paused": @(UnloadMedia),
+        @"session": @0, @"tabdata": @0, @"tabdata-moved": @0, @"session-same": @0, @"session-total": @0,
+        @"session-cross": @(UnloadUnrestorable), @"session-edit": @(UnloadEdited), @"session-big": @(UnloadUnrestorable), @"pdf": @(UnloadUnrestorable), @"paused": @(UnloadMedia),
         @"js-link": @(UnloadClick), @"pushstate": @(UnloadClick), @"frame-scroll": @(UnloadUnrestorable),
         @"ask-quiet": @(UnloadBeforeUnload), @"ask-return": @(UnloadBeforeUnload), @"ask-value": @(UnloadBeforeUnload),
         @"ask-throw": @(UnloadBeforeUnload), @"ask-focus": @(UnloadBeforeUnload), @"ask-edit": @(UnloadBeforeUnload),
@@ -583,6 +628,11 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                 for (NSString *name in asked) { BrowserPage *p = opened[name][1]; if (pages[@(p.load)] == p) return NO; }
                 return YES;
             }, 8, 190, @"page asked without a warning still loaded", ^{
+            for (NSString *name in stored) {
+                BrowserPage *p = opened[name][1];
+                if (pages[@(p.load)] == p) { unloadFail(193, [name stringByAppendingString:@" with tab data kept"]); return; }
+                if (!tabData[@(p.tab)].items.count) { unloadFail(193, [name stringByAppendingString:@" released without its tab data"]); return; }
+            }
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
             // A page that said to stay keeps running, and is not asked again soon.
             UnloadState *refused = UnloadStateFor(opened[@"beforeunload"][1]);
@@ -604,6 +654,47 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                 if (lost) { unloadFail(151, [lost stringByAppendingString:@" was released"]); return; }
                 BrowserPage *downloading = opened[@"download"][1];
                 if (!TransferActivity(downloading.load)) { unloadFail(155, @"download finished before the check"); return; }
+                // Tab data goes back before the page's first script, once.
+                uint64_t dataTab = ((BrowserPage *)opened[@"tabdata"][1]).tab;
+                TabData *held = tabData[@(dataTab)];
+                NSArray<NSMutableData *> *buffers = held.items;
+                command([NSString stringWithFormat:@"select\t%@\t%@", shell.wid, opened[@"tabdata"][0]]);
+                BrowserPage *back = unloadShown(shell);
+                __block BOOL seen = NO;
+                unloadWait(^BOOL {
+                    [(WKWebView *)back.view evaluateJavaScript:
+                        @"(() => { const want = [['__proto__', 'proto'], ['lines', 'a\\u2028b\\u2029c\\nd'], ['lone', '\\ud800x'], ['quote', `it's \"q\"`]];"
+                         "const got = (window.first || []).slice().sort((a, b) => a[0] < b[0] ? -1 : 1);"
+                         "return JSON.stringify(got) === JSON.stringify(want) })()" completionHandler:^(id v, NSError *e) { seen = [v boolValue]; }];
+                    return back.finished && seen;
+                }, 8, 194, @"restored tab data not seen by the first script", ^{
+                if (tabData[@(dataTab)] || held.items) { unloadFail(194, @"tab data held after use"); return; }
+                for (NSData *b in buffers) for (NSUInteger i = 0; i < b.length; i++) if (((const uint8_t *)b.bytes)[i]) { unloadFail(194, @"tab data not zeroed"); return; }
+                WKBackForwardList *list = ((WKWebView *)back.view).backForwardList;
+                if (list.backList.count || list.forwardList.count) {
+                    unloadFail(194, @"seed document left in the history"); return;
+                }
+                // Sent to another address: the data is dropped, never applied.
+                uint64_t movedTab = ((BrowserPage *)opened[@"tabdata-moved"][1]).tab;
+                tabData[@(movedTab)].address = @"https://reader.invalid/unload-elsewhere";
+                command([NSString stringWithFormat:@"select\t%@\t%@", shell.wid, opened[@"tabdata-moved"][0]]);
+                BrowserPage *moved = unloadShown(shell);
+                __block BOOL empty = NO;
+                unloadWait(^BOOL {
+                    [(WKWebView *)moved.view evaluateJavaScript:@"Array.isArray(window.first) && window.first.length === 0"
+                        completionHandler:^(id v, NSError *e) { empty = [v boolValue]; }];
+                    return moved.finished && empty;
+                }, 8, 195, @"tab data applied at another address", ^{
+                if (tabData[@(movedTab)]) { unloadFail(195, @"tab data held after its address changed"); return; }
+                // Closing the tab drops its data.
+                uint64_t closedTab = ((BrowserPage *)opened[@"session"][1]).tab;
+                command([NSString stringWithFormat:@"close\t%@\t%@", shell.wid, opened[@"session"][0]]);
+                unloadWait(^BOOL { return !tabData[@(closedTab)]; }, 3, 196, @"tab data held after its tab closed", ^{
+                // Clearing site data drops all of it.
+                if (!tabData.count) { unloadFail(197, @"no tab data left to clear"); return; }
+                ClearSiteData(WKWebsiteDataStore.nonPersistentDataStore, [NSSet setWithObject:WKWebsiteDataTypeSessionStorage], NSDate.distantPast, ^{});
+                if (tabData.count || tabDataBytes) { unloadFail(197, @"tab data held after clearing site data"); return; }
+                command([NSString stringWithFormat:@"select\t%@\t%@", shell.wid, blank]);
                 // Reopen: the address and reading point return on the scripted page.
                 command([NSString stringWithFormat:@"select\t%@\t%@", shell.wid, opened[@"read"][0]]);
                 BrowserPage *again = unloadShown(shell);
@@ -648,10 +739,20 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                     // Clearing history also forgets the list Retry would reapply.
                     NSMutableDictionary *flags = [NSMutableDictionary dictionary];
                     for (BrowserPage *p in pages.allValues) flags[@(p.load)] = @[@(p.historyCleared), @(p.approved)];
+                    // It drops held tab data too.
+                    tabData[@(999998)] = TabDataFrom(@"https://reader.invalid/unload-history", @[@"k", @"v"]);
+                    tabDataBytes += tabData[@(999998)].bytes;
                     web_invalidate_history();
+                    if (tabData.count || tabDataBytes) { unloadFail(198, @"tab data held after clearing history"); return; }
                     BOOL kept = restored.restoredHistory != nil;
                     for (BrowserPage *p in pages.allValues) { p.historyCleared = [flags[@(p.load)][0] boolValue]; p.approved = [flags[@(p.load)][1] boolValue]; }
                     if (kept) { unloadFail(187, @"cleared history kept for Retry"); return; }
+                    // Quitting drops held tab data.
+                    tabData[@(999999)] = TabDataFrom(@"https://reader.invalid/unload-quit", @[@"k", @"v"]);
+                    tabDataBytes += tabData[@(999999)].bytes;
+                    command(@"session-quit-save");
+                    if (tabData.count || tabDataBytes) { unloadFail(198, @"tab data held after quit"); return; }
+                    tabDataLimit = 4 << 20;
                         TransferCenter *center = TransferCenter.shared;
                         for (TransferRecord *r in center.records.copy)
                             if (r.state == DownloadActive) [center cancel:r];
@@ -679,6 +780,9 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                              "Retry also after Back keeps the saved list, and clearing history forgets it; page script cannot clear any other veto");
                         done();
                         });
+                });
+                });
+                });
             });
                     });
                     });

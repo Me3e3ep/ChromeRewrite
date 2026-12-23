@@ -60,6 +60,9 @@ unsafe extern "C" {
     fn web_probe(load: u64, simulate: bool, untouched: bool, ready: WebReady);
     fn web_certified(load: u64) -> bool;
     fn web_ask(load: u64, simulate: bool, signals: u32, ready: WebReady);
+    fn web_keep_tab_data(load: u64);
+    fn web_forget_tab_data(tab: u64);
+    fn web_drop_tab_data();
     fn web_online() -> bool;
     fn web_scroll(load: u64, x: f64, y: f64, zoom: f64);
     fn pdf_eligible(load: u64) -> bool;
@@ -371,6 +374,8 @@ impl Browser {
         }
         let effects = self.tabs.saved(SaveResult::Saved(key.clone(), *revision));
         if matches!(effects.as_slice(), [Effect::Page(PageRequest::Release(..))]) {
+            // The tab's sessionStorage, held in memory for its next open.
+            unsafe { web_keep_tab_data(key.load.0) };
             self.web.insert(key.tab, (key, state));
             self.process(effects);
         }
@@ -388,6 +393,8 @@ impl Browser {
         }
     }
     fn forget_web(&mut self, id: TabId) {
+        // Closed, sent elsewhere or reopened: its held data goes too.
+        unsafe { web_forget_tab_data(id.0) };
         if let Some((key, _)) = self.web.remove(&id) {
             self.services.forget_web(&key);
         }
@@ -632,6 +639,7 @@ impl Browser {
                 if let Err(message) = self.services.save_last(self.tabs.windows()) {
                     eprintln!("{message}");
                 }
+                unsafe { web_drop_tab_data() };
                 self.services.drop_navigation();
             }
             "session-restore-last" => {

@@ -1,4 +1,6 @@
 #import "Theme.h"
+// Tab data held for released tabs, in Browser.m.
+void web_drop_tab_data(void);
 // Native site information for the currently displayed WebKit document.
 @interface SiteCard : NSView
 @end
@@ -215,6 +217,7 @@ static void SiteOutlines(NSView *root) {
     if (![self confirmRemoval:records] || ![self matchesURL:url panel:panel]) return;
     WKWebsiteDataStore *store=self.web.configuration.websiteDataStore;
     __weak SiteInfo *weakSelf=self;
+    web_drop_tab_data();
     [store removeDataOfTypes:WKWebsiteDataStore.allWebsiteDataTypes forDataRecords:records completionHandler:^{
         if ([weakSelf matchesURL:url panel:panel]) [weakSelf data:nil];
     }];

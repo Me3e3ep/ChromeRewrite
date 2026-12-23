@@ -160,8 +160,12 @@ static NSString *const UnloadLedgerSource =
      "  for (const e of known) if (started(e)) return true;"
      "  return false;"
      "};"
-    // A reload starts sessionStorage empty, which signs some sites out.
-     "const stored = () => { try { return sessionStorage.length > 0; } catch (e) { return false; } };"
+    // A reload starts sessionStorage empty, which signs some sites out. The
+    // host carries the top frame's storage over, which a same-origin frame shares.
+     "const stored = () => {"
+     "  try { if (origin !== 'null' && origin === top.origin) return false; } catch (e) {}"
+     "  try { return sessionStorage.length > 0; } catch (e) { return false; }"
+     "};"
      "const fields = () => {"
      "  const roots = [document];"
      "  for (let i = 0; i < roots.length; i++)"
@@ -205,8 +209,19 @@ static NSString *const UnloadLedgerSource =
      "  if (location.href !== expected || location.protocol !== 'https:' || document.readyState !== 'complete' ||"
      "      !document.body || document.designMode !== 'off' || !getSelection()?.isCollapsed) bits |= 16384;"
     // A PDF or image scrolls inside WebKit, so scrollY says nothing about it.
-     "  try { if (!['text/html', 'text/plain'].includes(document.contentType) || sessionStorage.length) bits |= 16384; }"
-     "  catch (e) { bits |= 16384; }"
+     "  if (!['text/html', 'text/plain'].includes(document.contentType)) bits |= 16384;"
+    // Tab data: the host puts the top frame's sessionStorage back into the
+    // reloaded tab before its scripts run. More than 256 KB keeps the page.
+     "  let saved = null;"
+     "  try {"
+     "    let size = 0;"
+     "    for (let i = 0; i < sessionStorage.length; i++) {"
+     "      const k = sessionStorage.key(i), v = sessionStorage.getItem(k);"
+     "      size += 2 * (k.length + v.length);"
+     "      (saved ??= []).push(k, v);"
+     "    }"
+     "    if (size > 262144) { bits |= 16384; saved = null; }"
+     "  } catch (e) { bits |= 16384; saved = null; }"
      "  if (editable(active())) bits |= 32;"
      "  if (document.fullscreenElement || document.webkitFullscreenElement) bits |= 2048;"
      "  if (document.pictureInPictureElement) bits |= 4096;"
@@ -235,7 +250,8 @@ static NSString *const UnloadLedgerSource =
      "  if (webkitPlaying && (window.length || !sourced || session)) bits |= 128;"
      "  for (const e of known) if (started(e)) bits |= 128;"
      "  if (handlers()) bits |= 1024;"
-     "  return [location.href, scrollX, scrollY, bits];"
+    // Only a page nothing else keeps sends its storage, as pairs of strings.
+     "  return [location.href, scrollX, scrollY, bits, bits & ~1024 ? null : saved];"
      "};"
      "})();";
 
@@ -476,11 +492,13 @@ static BOOL UnloadMayProbe(BrowserPage *page) {
 
 // `valid` rechecks the page after each asynchronous step. `done` runs only
 // with a complete answer: bits include UnloadAnswered and every host signal.
+// `entries` is the top frame's sessionStorage as key, value, key, value, or
+// nil, sent only by a page no other veto keeps.
 // WebKit's raw playback answer goes to the report, which keeps the page
 // unless the top frame explains it and has no subframes.
 API_AVAILABLE(macos(12.0))
 static void UnloadProbe(BrowserPage *page, WKWebView *web, BOOL (^valid)(void),
-                        void (^done)(uint32_t bits, double x, double y)) {
+                        void (^done)(uint32_t bits, double x, double y, NSArray<NSString *> *entries)) {
     UnloadState *state = UnloadStateFor(page);
     state.probing = YES;
     state.probedAt = UnloadNow();
@@ -491,11 +509,15 @@ static void UnloadProbe(BrowserPage *page, WKWebView *web, BOOL (^valid)(void),
             inFrame:nil inContentWorld:UnloadWorld()
             completionHandler:^(id value, NSError *error) {
                 state.probing = NO;
-                if (error || !valid() || ![value isKindOfClass:NSArray.class] || [value count] != 4 ||
+                if (error || !valid() || ![value isKindOfClass:NSArray.class] || [value count] != 5 ||
                     ![value[0] isEqual:page.address] || ![value[1] isKindOfClass:NSNumber.class] ||
                     ![value[2] isKindOfClass:NSNumber.class] || ![value[3] isKindOfClass:NSNumber.class]) return;
                 double reported = [value[3] doubleValue];
                 if (reported < 0 || reported > UINT32_MAX || reported != floor(reported)) return;
+                NSArray *entries = [value[4] isKindOfClass:NSArray.class] ? value[4] : nil;
+                if (!entries && value[4] != NSNull.null) return;
+                if (entries.count % 2) return;
+                for (id item in entries) if (![item isKindOfClass:NSString.class]) return;
                 uint32_t top = (uint32_t)reported | state.marks | UnloadAnswered;
                 UnloadAskFrames(web, state.frames.allValues, top, ^(BOOL answered, uint32_t bits) {
                     if (!answered || !valid()) return;
@@ -506,7 +528,7 @@ static void UnloadProbe(BrowserPage *page, WKWebView *web, BOOL (^valid)(void),
                         web.microphoneCaptureState != WKMediaCaptureStateNone) bits |= UnloadCapture;
                     if (TransferActivity(page.load)) bits |= UnloadTransfer;
                     if (LinkRelated(page)) bits |= UnloadRelated;
-                    done(bits, [value[1] doubleValue], [value[2] doubleValue]);
+                    done(bits, [value[1] doubleValue], [value[2] doubleValue], entries.count ? entries : nil);
                 });
             }];
     }];
