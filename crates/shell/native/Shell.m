@@ -18,7 +18,9 @@ static NSString *encode(NSString *s) {
     return r;
 }
 static void (*commandSink)(const char *);
-void ShellSetCommandSink(void (*sink)(const char *)) { commandSink=sink; }
+static BOOL queuedCommands;
+void ShellSetCommandSink(void (*sink)(const char *)) { commandSink=sink; queuedCommands=NO; }
+void ShellSetQueuedCommandSink(void (*sink)(const char *)) { commandSink=sink; queuedCommands=YES; }
 static void emit(NSArray *a) {
     NSString *line=[a componentsJoinedByString:@"\t"];
     if (commandSink) commandSink(LossyUTF8(line));
@@ -1050,7 +1052,7 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
 @property(nonatomic,copy) NSArray *lastSnapshot;
 // A live tab or group drag in this strip, and the render that ends one.
 @property(nonatomic,strong) StripDrag *stripDrag;
-@property(nonatomic) BOOL stripSettling;
+@property(nonatomic,strong) StripDrag *stripSettling;
 -(void)rebuild;
 -(void)updateChipVisibility:(NSNotification *)note;
 @end

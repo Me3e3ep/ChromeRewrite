@@ -133,13 +133,16 @@ static NSUInteger modelMembers(ShellView *shell, NSString *gid) {
 }
 -(void)tick {
     NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
+    BOOL movedChip=NO;
     for (NSView *view in [[self.slides keyEnumerator] allObjects]) {
+        if ([view isKindOfClass:GroupButton.class]) movedChip=YES;
         NSArray *r=[self.slides objectForKey:view];
         NSRect from=[r[0] rectValue], to=[r[1] rectValue];
         CGFloat t=MIN(1,MAX(0,(now-[r[2] doubleValue])/StripSlideDuration)), e=easeFastOutSlowIn(t);
         view.frame=t>=1 ? to : NSMakeRect(round(NSMinX(from)+(NSMinX(to)-NSMinX(from))*e),NSMinY(to),NSWidth(to),NSHeight(to));
         if (t>=1) [self.slides removeObjectForKey:view];
     }
+    if (movedChip) [self.shell updateChipVisibility:nil];
 }
 -(NSString *)colorForGroup:(NSString *)gid {
     for (NSArray *t in self.shell.tabs) if ([t[5] isEqual:gid]) return t[4];
@@ -232,13 +235,25 @@ static NSUInteger modelMembers(ShellView *shell, NSString *gid) {
     shell.stripDrag=nil;
     if (self.tid) { ((TabButton *)self.block.firstObject).lifted=NO; [self.block.firstObject setNeedsDisplay:YES]; }
     NSArray *snapshot=shell.lastSnapshot;
-    shell.stripSettling=YES;
+    shell.stripSettling=self;
     if (command) emit(command);
-    shell.stripSettling=NO;
-    // The app renders synchronously. Without a render, restore the model.
+    // Browser.m enqueues the model update on the main queue. Leave the live
+    // geometry in place and suppress the regular reorder animation until
+    // that update has run. Escape and synchronous hosts finish immediately.
+    void (^settle)(void)=^{
+        if (shell.stripSettling!=self) return;
+        shell.stripSettling=nil;
+        [self settleFrom:before snapshot:snapshot dropped:command!=nil];
+    };
+    if (command && queuedCommands) dispatch_async(dispatch_get_main_queue(),settle);
+    else settle();
+}
+-(void)settleFrom:(NSMapTable<NSView *, NSValue *> *)before snapshot:(NSArray *)snapshot dropped:(BOOL)committed {
+    ShellView *shell=self.shell;
+    // A rejected or no-op drop produces no render. Restore the model then.
     if (shell.lastSnapshot==snapshot) [shell rebuild];
     // The render scrolls to the selected tab; keep what was dropped in view.
-    if (command && self.attached) {
+    if (committed && self.attached) {
         NSRect dropped=NSZeroRect;
         for (NSView *v in self.block) if (v.superview==shell.strip)
             dropped=NSIsEmptyRect(dropped) ? v.frame : NSUnionRect(dropped,v.frame);
@@ -287,6 +302,11 @@ static void StripDragTrack(NSView *source, NSEvent *down) {
     ShellView *shell=chip ? ((GroupButton *)source).shell : ((TabButton *)source).shell;
     NSWindow *window=source.window;
     if (!shell || !window) return;
+    if (shell.stripSettling) {
+        // Supersede an outstanding completion before capturing a new drag.
+        shell.stripSettling=nil;
+        [shell rebuild];
+    }
     [shell dismissHover];
     NSPoint start=down.locationInWindow, last=start;
     __block StripDrag *drag=nil;

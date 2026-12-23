@@ -3,6 +3,9 @@
 
 typedef void (*ShellCommandSink)(const char *line);
 void ShellSetCommandSink(ShellCommandSink sink);
+// For hosts that enqueue commands and render their result in a single
+// dispatch_async block on the main queue. Drops settle behind that block.
+void ShellSetQueuedCommandSink(ShellCommandSink sink);
 NSView *ShellCreateNewTabView(void);
 // Where a link click opens, as Chrome does on macOS: "bg" for ⌘ or the middle
 // button, "fg" with ⇧ added, "win" for ⇧ alone, nil for the current tab.

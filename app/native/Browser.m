@@ -1853,7 +1853,7 @@ int browser_run(ShellCommandSink sink, PageReport callback, bool (*refresh)(void
         draftAction = draft;
         pages = [NSMutableDictionary dictionary];
         windows = [NSMutableDictionary dictionary];
-        ShellSetCommandSink(enqueue);
+        ShellSetQueuedCommandSink(enqueue);
         NSApplication *app = NSApplication.sharedApplication;
         __attribute__((objc_precise_lifetime)) BrowserHost *host = [BrowserHost new];
         app.delegate = host;
