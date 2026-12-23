@@ -223,18 +223,25 @@ fn native_dark_mode() {
         .status()
         .unwrap()
         .success());
-    let mut run = std::process::Command::new(exe);
-    if let Some(previews) = std::env::var_os("SHELL_PREVIEW_DIR") {
-        run.env("SHELL_PREVIEW_DIR", previews);
+    // Once in this Mac's own appearance, and once with System resolving to
+    // Light for this process only (an argument-domain default; nothing is
+    // written), so a dark Mac covers both. The real setting is never changed.
+    for extra in [&[][..], &["-NSRequiresAquaSystemAppearance", "YES"][..]] {
+        let mut run = std::process::Command::new(&exe);
+        run.args(extra);
+        if let Some(previews) = std::env::var_os("SHELL_PREVIEW_DIR") {
+            run.env("SHELL_PREVIEW_DIR", previews);
+        }
+        let output = run.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{:?} {}\n{}",
+            extra,
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
-    let output = run.output().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 #[cfg(target_os = "macos")]

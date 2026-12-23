@@ -4,7 +4,9 @@
 // an alert, the new-tab and error pages, WebKit and PDFKit are open, and
 // checks the choice persists and is restored. The store is an in-memory
 // dictionary, so no preferences file is written, even on failure. Uses
-// synthetic data only. The system appearance is never changed.
+// synthetic data only. The system appearance is never changed: the switches
+// start from the mode opposite it, and native.rs also runs this with
+// -NSRequiresAquaSystemAppearance YES so System resolves to Light.
 // Set SHELL_PREVIEW_DIR to also write dark-mode-*.png previews.
 #define SHELL_EMBEDDED
 #import "../../native/Shell.m"
@@ -411,12 +413,17 @@ int main(void) {
     assert(s.shell.hoverPanel);
     hover.hovered=NO;
 
-    // Each mode applies live to everything already open, in both directions,
-    // so the result does not depend on this Mac's own setting.
-    ShellAppearanceMode order[]={ShellAppearanceDark,ShellAppearanceLight,ShellAppearanceDark};
+    // Each mode applies live to everything already open, in both directions.
+    // Start from the mode opposite this Mac's own setting, so that every switch
+    // below changes the effective appearance and must repaint; choosing the
+    // mode the system already shows changes nothing on screen.
+    ShellAppearanceMode away=systemDark ? ShellAppearanceLight : ShellAppearanceDark;
+    ShellAppearanceMode back=systemDark ? ShellAppearanceDark : ShellAppearanceLight;
+    ShellAppearanceMode order[]={away,back,away};
     for (int i=0;i<3;i++) {
         ShellAppearanceMode mode=order[i];
         BOOL dark=mode==ShellAppearanceDark;
+        assert(ThemeIsDark(s.shell.effectiveAppearance)!=dark);
         // Nothing is pending before the switch.
         [s.window displayIfNeeded];
         [draws removeAllObjects];
@@ -448,7 +455,7 @@ int main(void) {
             // The hairline survives the scroll view's own redraw.
             [s.window displayIfNeeded];
             assert(s.shell.dropdown && s.shell.dropdown.layer.borderWidth==1);
-            assert(cgNear(s.shell.dropdown.layer.borderColor,ThemePopupEdge,YES));
+            assert(cgNear(s.shell.dropdown.layer.borderColor,ThemePopupEdge,dark));
             [s.shell.dropdown removeFromSuperview];
         }
     }
@@ -456,6 +463,7 @@ int main(void) {
     // PDFKit: the area around the page follows the appearance; the page itself
     // stays as the document draws it. Recorded for the report.
     {
+        choose(ShellAppearanceDark);
         NSBitmapImageRep *rep=render(s.pdf);
         CGFloat darkGutter=luma(sample(rep,s.pdf,4,4));
         CGFloat darkPage=luma(sample(rep,s.pdf,NSMidX(s.pdf.bounds),NSMidY(s.pdf.bounds)));
@@ -467,12 +475,16 @@ int main(void) {
         assert(darkPage>0.9 && lightPage>0.9);
     }
 
-    // System returns NSApp to macOS and removes the stored key.
+    // System returns NSApp to macOS and removes the stored key. Coming from
+    // the opposite mode, this switch changes the effective appearance too.
+    choose(away);
+    [s.window displayIfNeeded];
+    [draws removeAllObjects];
     choose(ShellAppearanceSystem);
     assert(NSApp.appearance==nil && ShellAppearanceCurrent()==ShellAppearanceSystem);
     assert([defaults objectForKey:ShellAppearanceDefaultsKey]==nil);
     expectChecked(ShellAppearanceSystem);
-    expectSurfaces(s,systemDark,NO);
+    expectSurfaces(s,systemDark,YES);
 
     // Previews: the window in System (this Mac's own mode) and in Dark, and
     // the View menu with its Appearance submenu.
