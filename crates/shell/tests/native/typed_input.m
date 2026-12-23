@@ -30,7 +30,7 @@ int main(void) {
     row(@"café naïve", S, q(@"caf%C3%A9+na%C3%AFve"), nil);
     row(@"日本 語", S, q(@"%E6%97%A5%E6%9C%AC+%E8%AA%9E"), nil);
     row(@"a/b?c", S, q(@"a%2Fb%3Fc"), nil);  // no known TLD and no trailing slash
-    row(@"intranet/wiki/", U, @"http://intranet/wiki/", nil);
+    row(@"intranet/wiki/", U, @"https://intranet/wiki/", nil);
     row(@"?example.com", S, q(@"example.com"), nil);
     // F06: hosts Chrome treats as URLs without a scheme.
     row(@"localhost", U, @"http://localhost/", nil);
@@ -40,7 +40,7 @@ int main(void) {
     row(@"127.0.0.1:8080", U, @"http://127.0.0.1:8080/", nil);
     row(@"127.0.0.1", U, @"http://127.0.0.1/", nil);
     row(@"192.168.1.10", U, @"http://192.168.1.10/", nil);
-    row(@"10.0.0.1/admin", U, @"http://10.0.0.1/admin", nil);
+    row(@"10.0.0.1/admin", U, @"https://10.0.0.1/admin", nil);
     row(@"[::1]", U, @"http://[::1]/", nil);
     row(@"[::1]:8080/x", U, @"http://[::1]:8080/x", nil);
     row(@"intranet:8080", U, @"http://intranet:8080/", nil);
@@ -53,9 +53,9 @@ int main(void) {
     row(@"node.js/", U, @"http://node.js/", nil);
     // Known TLDs: https first, then http after a connection or TLS failure.
     row(@"example.com", U, @"https://example.com/", @"http://example.com/");
-    row(@"Example.COM/Path?q=1", U, @"https://example.com/Path?q=1", @"http://example.com/Path?q=1");
+    row(@"Example.COM/Path?q=1", U, @"https://example.com/Path?q=1", nil);
     row(@"neverssl.com", U, @"https://neverssl.com/", @"http://neverssl.com/");
-    row(@"en.wikipedia.org/wiki/C++", U, @"https://en.wikipedia.org/wiki/C++", @"http://en.wikipedia.org/wiki/C++");
+    row(@"en.wikipedia.org/wiki/C++", U, @"https://en.wikipedia.org/wiki/C++", nil);
     row(@"example.com:80", U, @"https://example.com/", @"http://example.com/");
     row(@"example.com:8080", U, @"http://example.com:8080/", nil);
     row(@"main.py", U, @"https://main.py/", @"http://main.py/");
@@ -73,8 +73,8 @@ int main(void) {
     // http, which would send the password in cleartext.
     row(@"user:secret@example.com", U, @"https://user:secret@example.com/", nil);
     row(@"user:secret@example.com/a?b", U, @"https://user:secret@example.com/a?b", nil);
-    row(@"user:secret@intranet", U, @"http://user:secret@intranet", nil);
-    row(@"user:secret@localhost:8000/x", U, @"http://user:secret@localhost:8000/x", nil);
+    row(@"user:secret@intranet", U, @"https://user:secret@intranet", nil);
+    row(@"user:secret@localhost:8000/x", U, @"https://user:secret@localhost:8000/x", nil);
     row(@"user:pa#ss@example.com", U, @"https://user:pa%23ss@example.com/", nil);
     row(@"user:pa/ss@example.com", U, @"https://user:pa%2Fss@example.com/", nil);
     row(@"user:pa?ss@example.com/x", U, @"https://user:pa%3Fss@example.com/x", nil);
@@ -88,7 +88,14 @@ int main(void) {
     row(@"http://user:secret@exa mple.com", E, nil, nil);
     // Text with whitespace is a search, as in Chromium, and mailto: never
     // opens the host after the "@".
-    row(@"user:secret@exa mple.com", S, q(@"user%3Asecret%40exa+mple.com"), nil);
+    row(@"user:secret@exa mple.com", E, nil, nil);
+    row(@"user:secret@", E, nil, nil);
+    row(@":secret@example.com", E, nil, nil);
+    row(@"user:secret@example.com/a b", E, nil, nil);
+    row(@"https://user:secret@-invalid.com/", E, nil, nil);
+    row(@"user:secret@example.com:443", U, @"https://user:secret@example.com:443/", nil);
+    row(@"example.com:8080/private", U, @"https://example.com:8080/private", nil);
+    row(@"example.com?token=demo", U, @"https://example.com/?token=demo", nil);
     row(@"to: bob@example.com", S, q(@"to%3A+bob%40example.com"), nil);
     row(@"meet 10:30 with joe@example.com", S, q(@"meet+10%3A30+with+joe%40example.com"), nil);
     row(@"what does foo:bar@baz mean", S, q(@"what+does+foo%3Abar%40baz+mean"), nil);
@@ -105,12 +112,12 @@ int main(void) {
     row(@"localhost:3000/?email=a@b.com", U, @"http://localhost:3000/?email=a@b.com", nil);
     row(@"[::1]:8080/@x", U, @"http://[::1]:8080/@x", nil);
     row(@"http://[::1]:8080/@x/y", U, @"http://[::1]:8080/@x/y", nil);
-    row(@"example.com/?to=a@b.org", U, @"https://example.com/?to=a@b.org", @"http://example.com/?to=a@b.org");
-    row(@"example.com/#a@b.org", U, @"https://example.com/#a@b.org", @"http://example.com/#a@b.org");
+    row(@"example.com/?to=a@b.org", U, @"https://example.com/?to=a@b.org", nil);
+    row(@"example.com/#a@b.org", U, @"https://example.com/#a@b.org", nil);
     row(@"https://example.com/?to=a@b.org", U, @"https://example.com/?to=a@b.org", nil);
     row(@"https://example.com/#x:y@b.org", U, @"https://example.com/#x:y@b.org", nil);
     row(@"user:8080@example.com", U, @"https://user:8080@example.com/", nil);
-    row(@"user:pa/ss@intranet", U, @"http://user:pa%2Fss@intranet", nil);
+    row(@"user:pa/ss@intranet", U, @"https://user:pa%2Fss@intranet", nil);
     row(@"note:remember", S, q(@"note%3Aremember"), nil);
     row(@"localhost:99999", S, q(@"localhost%3A99999"), nil);
     row(@"example.com is down", S, q(@"example.com+is+down"), nil);
@@ -176,6 +183,16 @@ int main(void) {
     // A generic TLS failure is a certificate error, and never falls back, when
     // a peer trust or chain is attached or the SSL code is a certificate one
     // (-9807 chain invalid, -9813 no root, -9814 expired, -9843 host mismatch).
+    NSError *cert = err(NSURLErrorServerCertificateUntrusted);
+    for (NSNumber *code in @[@(NSURLErrorNetworkConnectionLost), @(NSURLErrorTimedOut),
+                             @(NSURLErrorSecureConnectionFailed), @(NSURLErrorCannotConnectToHost)]) {
+        for (NSDictionary *info in @[@{NSUnderlyingErrorKey:tls(@{NSUnderlyingErrorKey:cert})},
+                                     @{NSMultipleUnderlyingErrorsKey:@[cert]},
+                                     @{NSURLErrorFailingURLPeerTrustErrorKey:@"trust"}]) {
+            NSError *wrapped = [NSError errorWithDomain:NSURLErrorDomain code:code.integerValue userInfo:info];
+            if (ShellHTTPSFallbackError(wrapped)) failures++;
+        }
+    }
     // Other SSL codes (-9806 closed abort, -9824 handshake, -9836 protocol
     // version) still fall back.
     for (NSDictionary *info in @[@{@"_kCFStreamErrorCodeKey": @(-9807)}, @{@"_kCFStreamErrorCodeKey": @(-9813)},

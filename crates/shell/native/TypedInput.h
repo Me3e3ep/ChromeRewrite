@@ -97,6 +97,20 @@ typedef NS_ENUM(NSInteger, ShellInputKind) {
 
 // A leading "?" forces a search, as in Chrome.
 static ShellInputKind ShellSearchKind(NSString *text, NSURL **url) {
+    // A malformed authority (including an empty host) may have failed every
+    // URL parser. Never turn its userinfo into a search or a search-history row.
+    if (![text hasPrefix:@"?"] && [text containsString:@"@"]) {
+        NSRange colon = [text rangeOfString:@":"];
+        if (colon.location != NSNotFound) {
+            NSString *prefix = [text substringToIndex:colon.location];
+            NSString *rest = [text substringFromIndex:NSMaxRange(colon)];
+            if ([rest hasPrefix:@"//"] ||
+                ([prefix rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location == NSNotFound &&
+                 ![rest hasPrefix:@" "] && [rest containsString:@"@"] &&
+                 ![@[@"mailto", @"sip", @"sips", @"xmpp", @"acct"] containsObject:prefix.lowercaseString]))
+                return ShellInputEmpty;
+        }
+    }
     NSString *q = [text hasPrefix:@"?"] ? [[text substringFromIndex:1]
         stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet] : text;
     if (!q.length) return ShellInputEmpty;
@@ -150,11 +164,14 @@ static ShellInputKind ShellCredentialAddress(NSString *scheme, NSString *token, 
     NSString *user = [userinfo substringToIndex:colon.location], *password = [userinfo substringFromIndex:NSMaxRange(colon)];
     NSURL *hostURL = nil;
     if (!scheme && ShellClassifyInput(after, &hostURL, NULL) != ShellInputURL) hostURL = nil;
-    if (!hostURL) hostURL = ShellParseURL([NSString stringWithFormat:@"%@://%@", scheme ?: @"http", after]);
+    if (!hostURL) hostURL = ShellParseURL([NSString stringWithFormat:@"%@://%@", scheme ?: @"https", after]);
     NSString *host = hostURL.host;
     BOOL ip = [host containsString:@":"] || inet_pton(AF_INET, host.UTF8String ?: "", &(struct in_addr){0}) == 1;
     if (!host.length || !(ip || ShellValidHostName(host))) return ShellInputEmpty;
     NSURLComponents *parts = [NSURLComponents componentsWithURL:hostURL resolvingAgainstBaseURL:NO];
+    // An implicit scheme never authorizes a cleartext password, even on
+    // loopback, private hosts, or explicitly numbered ports.
+    if (!scheme) parts.scheme = @"https";
     parts.user = user.stringByRemovingPercentEncoding ?: user;  // The setters encode "/?#@:".
     parts.password = password.stringByRemovingPercentEncoding ?: password;
     if (!parts.URL) return ShellInputEmpty;
@@ -174,10 +191,9 @@ static ShellInputKind ShellClassifyInput(NSString *raw, NSURL **url, NSURL **fal
     if ([text hasPrefix:@"/"] || [text hasPrefix:@"~"] || [lower hasPrefix:@"file:"] || [lower hasPrefix:@"about:"])
         return ShellInputLocal;
     if ([text hasPrefix:@"?"]) return ShellSearchKind(text, url);
-    // Credentials: a single token shaped like "user:password@host" is always
-    // an address or nothing, never a search. Text with whitespace is a search
-    // (Chromium's QUERY for an invalid host), whatever it contains.
+    // Detect credentials before treating spaces or invalid hosts as searches.
     NSRange separator = [text rangeOfString:@"://"];
+    if (separator.location != [text rangeOfString:@":"].location) separator.location = NSNotFound;
     NSString *scheme = separator.location != NSNotFound && separator.location > 0 ?
         [lower substringToIndex:separator.location] : nil;
     NSString *token = scheme ? [text substringFromIndex:NSMaxRange(separator)] : text;
@@ -188,6 +204,11 @@ static ShellInputKind ShellClassifyInput(NSString *raw, NSURL **url, NSURL **fal
     NSURL *strict = web ? [NSURL URLWithString:text] : nil;
     NSUInteger credentials = strict.host.length ? NSNotFound : ShellCredentialsEnd(token);
     BOOL spaced = [text rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location != NSNotFound;
+    if (credentials != NSNotFound && spaced) {
+        NSRange firstSpace = [token rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSRange firstColon = [token rangeOfString:@":"];
+        if (scheme || firstSpace.location > NSMaxRange(firstColon)) return ShellInputEmpty;
+    }
     if (credentials != NSNotFound && !spaced) {
         NSString *user = [[token substringToIndex:[token rangeOfString:@":"].location] lowercaseString];
         if (scheme ? !([scheme isEqual:@"http"] || [scheme isEqual:@"https"]) : ([user isEqual:@"http"] || [user isEqual:@"https"]))
@@ -196,7 +217,8 @@ static ShellInputKind ShellClassifyInput(NSString *raw, NSURL **url, NSURL **fal
     }
     // An explicit scheme keeps spaces in its path, so it may still carry a
     // password: such text loads or does nothing.
-    BOOL password = scheme && credentials != NSNotFound;
+    BOOL password = strict.user != nil || strict.password != nil ||
+        (scheme && (credentials != NSNotFound || [token containsString:@"@"]));
 
     // An explicit http(s) scheme is kept as typed, spaces in the path included.
     NSRange colon = [text rangeOfString:@":"];
@@ -306,11 +328,14 @@ static ShellInputKind ShellClassifyInput(NSString *raw, NSURL **url, NSURL **fal
         if (fallback) *fallback = http;
         return ShellInputURL;
     }
-    if (upgrade) {
+    // A path, query or fragment can contain private tokens. Keep it on
+    // HTTPS even on an intranet or alternate port unless HTTP was explicit.
+    BOOL sensitive = tail.length && ![tail isEqual:@"/"];
+    if (upgrade || (sensitive && !ShellLoopbackHost(host))) {
         NSURLComponents *parts = [NSURLComponents componentsWithURL:http resolvingAgainstBaseURL:NO];
         parts.scheme = @"https";
         if (url) *url = parts.URL;
-        if (fallback) *fallback = http;
+        if (fallback && !sensitive) *fallback = http;
         return ShellInputURL;
     }
     if (url) *url = http;
@@ -324,11 +349,28 @@ static ShellInputKind ShellClassifyInput(NSString *raw, NSURL **url, NSURL **fal
 // errSSLCertNotYetValid -9815, errSSLPeerBadCert … errSSLPeerCertUnknown
 // -9825 … -9829, errSSLHostNameMismatch -9843). Such a failure counts as a
 // certificate error: when unsure, never fall back.
-__attribute__((unused)) static BOOL ShellCertificateEvidence(NSError *error) {
+__attribute__((unused)) static BOOL ShellDirectCertificateEvidence(NSError *error) {
     if (error.userInfo[NSURLErrorFailingURLPeerTrustErrorKey] || error.userInfo[@"NSErrorPeerCertificateChainKey"]) return YES;
     NSInteger ssl = [error.userInfo[@"_kCFStreamErrorCodeKey"] integerValue];
     return (ssl <= -9807 && ssl >= -9815 && ssl != -9809 && ssl != -9810 && ssl != -9811) ||
         (ssl <= -9825 && ssl >= -9829) || ssl == -9843;
+}
+
+// CFNetwork may wrap a trust failure inside a generic transport failure.
+// Bound recursion and veto an ambiguous chain rather than downgrade.
+static BOOL ShellCertificateChain(NSError *error, unsigned depth) {
+    if (!depth || ShellDirectCertificateEvidence(error)) return YES;
+    if (([error.domain isEqual:NSURLErrorDomain] || [error.domain isEqual:@"kCFErrorDomainCFNetwork"]) &&
+        error.code <= NSURLErrorServerCertificateHasBadDate &&
+        error.code >= NSURLErrorClientCertificateRequired) return YES;
+    id underlying = error.userInfo[NSUnderlyingErrorKey];
+    if (underlying && (![underlying isKindOfClass:NSError.class] ||
+                       ShellCertificateChain(underlying, depth - 1))) return YES;
+    id causes = error.userInfo[NSMultipleUnderlyingErrorsKey];
+    if (causes && ![causes isKindOfClass:NSArray.class]) return YES;
+    for (id nested in causes)
+        if (![nested isKindOfClass:NSError.class] || ShellCertificateChain(nested, depth - 1)) return YES;
+    return NO;
 }
 
 // Certificate failures (WebKit reports an untrusted issuer, a bad date and a
@@ -344,7 +386,7 @@ __attribute__((unused)) static BOOL ShellCertificateError(NSError *error) {
         case NSURLErrorServerCertificateNotYetValid:     // -1204
             return YES;
         case NSURLErrorSecureConnectionFailed:           // -1200, see above
-            return ShellCertificateEvidence(error);
+            return ShellCertificateChain(error, 8);
         default:
             return NO;
     }
@@ -356,14 +398,14 @@ __attribute__((unused)) static BOOL ShellCertificateError(NSError *error) {
 // requests, HTTP responses of any status, name resolution and offline errors
 // never do. Every other code does not fall back either.
 __attribute__((unused)) static BOOL ShellHTTPSFallbackError(NSError *error) {
-    if (![error.domain isEqual:NSURLErrorDomain]) return NO;
+    if (![error.domain isEqual:NSURLErrorDomain] || ShellCertificateChain(error, 8)) return NO;
     switch (error.code) {
         case NSURLErrorCannotConnectToHost:    // -1004 refused
         case NSURLErrorNetworkConnectionLost:  // -1005 reset
         case NSURLErrorTimedOut:               // -1001
             return YES;
         case NSURLErrorSecureConnectionFailed:  // -1200 handshake failure, unless a certificate was involved
-            return !ShellCertificateEvidence(error);
+            return YES;
         default:
             return NO;
     }
