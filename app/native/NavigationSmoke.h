@@ -9,7 +9,7 @@ static int navTest;
 static uint64_t navTab, navLoad;
 static WKWebView *navWeb;
 static NSString *unloadedSelection;
-static NSString *fixtureBase, *deadBase;
+static NSString *fixtureBase, *deadBase, *closedBase;
 static uint16_t deadPort;
 
 static int fixtureListen(uint16_t port) {
@@ -143,7 +143,7 @@ static void killWebProcess(BrowserPage *page, WKWebView *web) {
 }
 
 static void checkNavigation(BrowserPage *page) {
-    if (page.tab != navTab && navTest != 1 && navTest != 14 && navTest != 18) return;
+    if (page.tab != navTab && navTest != 1 && navTest != 14 && navTest != 18 && navTest != 22) return;
     WKWebView *web = (WKWebView *)page.view;
     ShellView *shell = (ShellView *)web.window.contentView;
     if (![shell isKindOfClass:ShellView.class]) return;
@@ -201,7 +201,7 @@ static void checkNavigation(BrowserPage *page) {
         savePreview(shell, @"address-error.png");
         // Swiping over the error page goes Back like the toolbar button. Vertical
         // scrolling and a Forward swipe with no forward history do nothing.
-        REQUIRE(web.allowsBackForwardNavigationGestures, 102);
+        REQUIRE(web.allowsBackForwardNavigationGestures && ((NSButton *)[shell viewWithTag:21]).enabled, 102);
         ShellSetSwipeTestingHooks(1, completedSwipe);
         // The overlay keeps unclaimed scrolls too, so WebKit's own gesture
         // never starts underneath it.
@@ -288,8 +288,63 @@ static void checkNavigation(BrowserPage *page) {
         // Restored views, adopted after unload, accept history swipes too.
         REQUIRE(everyWebViewSwipes(), 104);
         puts("Swipe checks passed: WebKit gestures on every page view and Back from the error page");
-        navTest = 0; finishSmoke(0);
+        // A new tab whose first load fails has nothing to go back to. Step 9
+        // revived deadBase, so use another closed port.
+        {
+            int closed = fixtureListen(0);
+            uint16_t port = fixturePort(closed);
+            close(closed);
+            REQUIRE(closed >= 0 && port, 107);
+            closedBase = [NSString stringWithFormat:@"http://127.0.0.1:%u", port];
+        }
+        navTest = 22;
+        command([@"new\t" stringByAppendingString:shell.wid]);
+        navigate(shell, [closedBase stringByAppendingString:@"/first"]);
         break;
+    case 22: {
+        // Late reports from the previous tab's page arrive here too.
+        if (page.tab == navTab || !error) return;
+        NSButton *back = (NSButton *)[shell viewWithTag:21];
+        REQUIRE(error.beforeCommit && !page.committed && !web.canGoBack && !back.enabled, 107);
+        navTab = page.tab; navWeb = web;
+        // Neither a swipe nor the Back command does anything.
+        swipesTracked = 0;
+        ShellSetSwipeTestingHooks(1, completedSwipe);
+        [error scrollWheel:swipeScroll(14, 1)];
+        ShellSetSwipeTestingHooks(-1, NULL);
+        REQUIRE(!swipesTracked, 107);
+        command(control(@"back"));
+        dispatch_async(dispatch_get_main_queue(), ^{
+            REQUIRE(page.errorPage == error && error.superview == web && !web.canGoBack && !web.URL &&
+                    [shell.address.stringValue isEqual:[closedBase stringByAppendingString:@"/first"]], 108);
+            navTest = 23;
+            navigate(shell, [fixtureBase stringByAppendingString:@"/a"]);
+        });
+        break;
+    }
+    case 23:
+        REQUIRE(!error && web == navWeb && listIs(web, @"", @"/a", @""), 109);
+        navTest = 24;
+        navigate(shell, [closedBase stringByAppendingString:@"/y"]);
+        break;
+    case 24: { // Only the error page leads back to /a: Back is enabled and a swipe returns.
+        NSButton *back = (NSButton *)[shell viewWithTag:21];
+        REQUIRE(error.beforeCommit && page.committed && !web.canGoBack && back.enabled, 110);
+        swipesTracked = 0;
+        ShellSetSwipeTestingHooks(1, completedSwipe);
+        [error scrollWheel:swipeScroll(14, 1)];
+        ShellSetSwipeTestingHooks(-1, NULL);
+        REQUIRE(swipesTracked == 1, 110);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            REQUIRE(!page.errorPage && listIs(web, @"", @"/a", @""), 111);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                REQUIRE([shell.address.stringValue isEqual:[fixtureBase stringByAppendingString:@"/a"]], 111);
+                puts("Back availability passed: disabled after a failed first load, enabled when only the error page leads back");
+                navTest = 0; finishSmoke(0);
+            });
+        });
+        break;
+    }
     case 14:
         REQUIRE([path isEqual:@"/a"], 49);
         navTab = page.tab; navWeb = web; navTest = 15;

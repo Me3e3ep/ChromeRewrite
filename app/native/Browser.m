@@ -733,7 +733,8 @@ void page_control(uint64_t load, int action) {
 -(void)refresh {
     ShellView *shell=self.shell;
     if (!shell || shell.navigationObserver!=self || self.page.view!=self.web) return;
-    [shell setNavigationBack:self.web.canGoBack || self.page.errorPage
+    // Back from an error page needs a committed page under a provisional failure. See backFromError.
+    [shell setNavigationBack:self.web.canGoBack || (self.page.errorPage.beforeCommit && self.page.committed && self.web.URL)
                      forward:self.web.canGoForward loading:self.web.loading
                       reload:self.web.URL!=nil || self.page.errorPage];
 }
