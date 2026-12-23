@@ -113,6 +113,7 @@ static NSImage *siteIcon(NSURL *url) {
     });
     return icons[host];
 }
+#import "BookmarkCell.h"
 @interface BookmarkButton : NSButton
 @property(nonatomic,strong) id payload;
 @end
@@ -1766,37 +1767,45 @@ static NSArray *groupMenuFields(NSArray *tabs) {
     BOOL bar=self.bookmarksBarVisible;
     [self viewWithTag:10].hidden=!bar; [self viewWithTag:35].hidden=!bar;
     if (!bar) { if (self.dropdown.anchor.tag==35) [self.dropdown removeFromSuperview]; return; }
-    CGFloat x=58, y=self.bounds.size.height-115;
-    CGFloat limit=MAX(x,self.bounds.size.width-140);
+    // The first button starts one gap after the divider.
+    CGFloat x=45+BookmarkGap, y=self.bounds.size.height-115;
+    CGFloat limit=MAX(x,self.bounds.size.width-137-BookmarkGap);
     NSMutableArray<NSDictionary *> *nodes=[NSMutableArray array];
+    for (NSDictionary *node in self.bookmarkNodes)
+        if ([node isKindOfClass:NSDictionary.class] && [node[@"title"] isKindOfClass:NSString.class]) [nodes addObject:node];
+    // Titles past the end of the bar are never measured.
+    NSFont *font=[NSFont systemFontOfSize:13];
     NSMutableArray<NSNumber *> *widths=[NSMutableArray array];
-    for (NSDictionary *node in self.bookmarkNodes) {
-        if (![node isKindOfClass:NSDictionary.class] || ![node[@"title"] isKindOfClass:NSString.class]) continue;
-        [nodes addObject:node];
-        CGFloat width=MIN(180,ceil([node[@"title"] sizeWithAttributes:@{NSFontAttributeName:[NSFont systemFontOfSize:13]}].width)+36);
+    CGFloat end=x;
+    for (NSDictionary *node in nodes) {
+        CGFloat width=bookmarkWidth(node[@"title"],[node[@"children"] isKindOfClass:NSArray.class],font);
         [widths addObject:@(width)];
+        end+=MIN(BookmarkMaxWidth,width);
+        if (end>limit) break;
+        end+=BookmarkGap;
     }
-    CGFloat total=x;
-    for (NSNumber *width in widths) total+=width.doubleValue+8;
-    BOOL overflow=total>limit;
-    if (overflow) limit-=32;
+    if (end>limit) limit-=32;
     NSUInteger index=0;
     for (;index<nodes.count && index<1000;index++) {
         NSDictionary *node=nodes[index];
-        CGFloat width=widths[index].doubleValue;
+        CGFloat full=widths[index].doubleValue, width=MIN(BookmarkMaxWidth,full);
         if (x+width>limit) break;
         BookmarkButton *button=[BookmarkButton new];
+        BookmarkCell *cell=[BookmarkCell new];
+        cell.lineBreakMode=NSLineBreakByTruncatingTail; cell.usesSingleLineMode=YES;
+        button.cell=cell;
         button.title=node[@"title"]; button.target=self; button.action=@selector(bookmarkClicked:);
         button.tag=1000+index; button.payload=node;
         button.bordered=NO; button.contentTintColor=ThemeColor(ThemeBookmarkText);
-        button.font=[NSFont systemFontOfSize:13]; button.alignment=NSTextAlignmentLeft;
+        button.font=font; button.alignment=NSTextAlignmentLeft;
+        if (full>width) button.toolTip=node[@"title"];
         if ([node[@"children"] isKindOfClass:NSArray.class]) {
             button.image=bookmarkFolderIcon();
             button.imagePosition=NSImageLeft;
         }
         button.frame=NSMakeRect(x,y,width,24);
         [self addSubview:button positioned:NSWindowBelow relativeTo:self.dropdown ?: [self viewWithTag:10]];
-        x+=width+8;
+        x+=width+BookmarkGap;
     }
     if (index<nodes.count) {
         BookmarkButton *more=[BookmarkButton new];
