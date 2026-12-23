@@ -579,7 +579,7 @@ bool web_certified(uint64_t load) {
 }
 
 // The passive check runs once per hidden document. An untouched check, which
-// Rust asks for only under memory pressure, runs at most once a minute.
+// Rust asks for with back-off after ten minutes hidden, runs at most once a minute.
 void web_probe(uint64_t load, bool simulate, bool untouched, WebReady ready) {
     BrowserPage *page = pages[@(load)];
     uint64_t generation = page.generation;

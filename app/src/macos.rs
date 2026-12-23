@@ -185,12 +185,17 @@ impl Browser {
         // Pages the normal deadline handles, which the urgent slot skips.
         let mut handled = Vec::new();
         for key in self.services.candidates(simulate) {
-            // Untouched script pages only after UNTOUCHED_IDLE_THRESHOLD (off).
-            let untouched = self.services.untouched_idle_due(&key);
+            // Memory Saver: untouched script pages after ten minutes hidden,
+            // probed again with back-off while they stay loaded.
+            let untouched = self.services.untouched_idle_offer(&key);
             let released = self.release(key.clone(), &windows, simulate, untouched);
             // A page past the normal deadline that only passed the passive
-            // check stays open to the urgent slot's untouched check.
-            if released == Release::Released || !self.services.untouched_urgent_due(&key) {
+            // check, or whose untouched probe is backed off, stays open to the
+            // urgent slot's untouched check.
+            if untouched
+                || released == Release::Released
+                || !self.services.untouched_urgent_due(&key)
+            {
                 handled.push(key);
             }
         }

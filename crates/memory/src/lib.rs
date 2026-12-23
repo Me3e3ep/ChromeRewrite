@@ -14,9 +14,16 @@ pub const URGENT_INTERVAL: Duration = Duration::from_secs(5);
 /// they have been hidden this long, as Chrome protects recently hidden tabs
 /// from urgent discards (`kNonVisiblePagesUrgentProtectionTime`).
 pub const UNTOUCHED_URGENT_MIN: Duration = Duration::from_secs(600);
-/// Proactive release of untouched script pages without memory pressure.
-/// Off by default. Chrome Memory Saver waits 2 to 6 hours.
-pub const UNTOUCHED_IDLE_THRESHOLD: Option<Duration> = None;
+/// Memory Saver: untouched script pages are released without memory
+/// pressure once hidden this long. Chrome's Memory Saver waits 2 to 6 hours;
+/// this browser trades the reload on return for a smaller footprint sooner.
+pub const UNTOUCHED_IDLE_THRESHOLD: Option<Duration> = Some(Duration::from_secs(600));
+/// After an untouched page is offered for release without pressure, the next
+/// offer waits this long, doubling each time up to `UNTOUCHED_RETRY_MAX`, so
+/// a page that stays loaded is not probed on every tick. Showing the tab or
+/// loading a new page starts over.
+pub const UNTOUCHED_RETRY_FIRST: Duration = Duration::from_secs(120);
+pub const UNTOUCHED_RETRY_MAX: Duration = Duration::from_secs(1800);
 /// An untouched page stays loaded this long after it was last seen playing,
 /// like Chrome's `kTabAudioProtectionTime`.
 pub const AUDIO_GRACE: Duration = Duration::from_secs(60);
@@ -65,7 +72,8 @@ pub enum ReleaseClass {
     /// No script, form, media or frame ever. Released after `IDLE_THRESHOLD`.
     Passive,
     /// Scripts allowed, but no signal that could hold work or playback.
-    /// Released only under memory pressure or after `UNTOUCHED_IDLE_THRESHOLD`.
+    /// Released after `UNTOUCHED_IDLE_THRESHOLD` (Memory Saver), or under
+    /// memory pressure after `UNTOUCHED_URGENT_MIN`.
     Untouched,
 }
 
@@ -125,6 +133,9 @@ struct Entry {
     busy: bool,
     // Last observation that reported playback, for `AUDIO_GRACE`.
     audible_at: Option<Duration>,
+    // Idle offers of this hidden page as untouched, and when the next may come.
+    offers: u32,
+    next_offer: Duration,
 }
 
 /// One entry per tab. B must forget the old page on navigation or close and
@@ -189,13 +200,35 @@ impl MemoryPolicy {
                 .is_some_and(|hidden| hidden > self.pressure.threshold().max(UNTOUCHED_URGENT_MIN))
     }
 
-    /// Whether a normal idle release may treat this page as untouched.
-    /// Never while `UNTOUCHED_IDLE_THRESHOLD` is None.
+    /// Whether a normal idle release may treat this page as untouched: it has
+    /// been hidden longer than `UNTOUCHED_IDLE_THRESHOLD`, at any pressure.
     pub fn untouched_idle_due(&self, page: &PageKey, now: Duration) -> bool {
         self.untouched_idle.is_some_and(|threshold| {
             self.untouched_hidden(page, now)
                 .is_some_and(|hidden| hidden > threshold)
         })
+    }
+
+    /// Whether the idle sweep should probe this page as untouched now. Like
+    /// `untouched_idle_due`, but each yes pushes the next one back, from
+    /// `UNTOUCHED_RETRY_FIRST` doubling to `UNTOUCHED_RETRY_MAX`. Use
+    /// `untouched_due` to recheck the answer, which this does not delay.
+    pub fn untouched_idle_offer(&mut self, page: &PageKey, now: Duration) -> bool {
+        if !self.untouched_idle_due(page, now) {
+            return false;
+        }
+        let Some(entry) = self.pages.get_mut(&page.tab) else {
+            return false;
+        };
+        if now < entry.next_offer {
+            return false;
+        }
+        let wait = UNTOUCHED_RETRY_FIRST
+            .saturating_mul(1 << entry.offers.min(16))
+            .min(UNTOUCHED_RETRY_MAX);
+        entry.offers = entry.offers.saturating_add(1);
+        entry.next_offer = now + wait;
+        true
     }
 
     /// Whether an untouched page may still be released when its probe
@@ -281,6 +314,8 @@ impl IdlePolicy for MemoryPolicy {
             away_since: None,
             busy: false,
             audible_at: None,
+            offers: 0,
+            next_offer: Duration::ZERO,
         };
         let entry = self.pages.entry(page.tab).or_insert_with(fresh);
         if entry.page != *page {
@@ -291,6 +326,8 @@ impl IdlePolicy for MemoryPolicy {
         }
         if visible {
             entry.away_since = None;
+            entry.offers = 0;
+            entry.next_offer = Duration::ZERO;
         } else {
             entry.away_since.get_or_insert(now);
         }

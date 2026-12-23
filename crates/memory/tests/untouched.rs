@@ -2,7 +2,7 @@
 use contracts::{Activity, LoadId, PageKey, TabId};
 use memory::{
     signal, IdlePolicy, MemoryPolicy, Pressure, ReleaseClass, Signals, AUDIO_GRACE,
-    UNTOUCHED_IDLE_THRESHOLD, UNTOUCHED_URGENT_MIN,
+    UNTOUCHED_IDLE_THRESHOLD, UNTOUCHED_RETRY_FIRST, UNTOUCHED_RETRY_MAX, UNTOUCHED_URGENT_MIN,
 };
 use std::time::Duration;
 
@@ -72,34 +72,131 @@ fn unknown_bits_keep_the_page() {
 }
 
 #[test]
-fn proactive_release_is_off_by_default() {
-    assert_eq!(UNTOUCHED_IDLE_THRESHOLD, None);
+fn memory_saver_releases_after_ten_minutes_without_pressure() {
+    assert_eq!(UNTOUCHED_IDLE_THRESHOLD, Some(time(600)));
     let mut policy = MemoryPolicy::new();
+    assert_eq!(policy.pressure(), Pressure::Normal);
     let p = page(1, 1);
-    policy.observe(time(0), &p, false, &Activity::default());
-    assert!(!policy.untouched_idle_due(&p, time(1_000_000)));
-    assert!(!policy.untouched_due(&p, time(1_000_000)));
+    policy.observe(time(100), &p, false, &Activity::default());
     // The passive five-minute rule is unchanged.
-    assert_eq!(policy.candidates(time(301)), vec![p]);
+    assert_eq!(policy.candidates(time(401)), vec![p.clone()]);
+    // Exactly ten minutes is not enough; strictly more is.
+    assert!(!policy.untouched_idle_due(&p, time(400)));
+    assert!(!policy.untouched_idle_due(&p, time(700)));
+    assert!(!policy.untouched_due(&p, time(700)));
+    assert!(policy.untouched_idle_due(&p, time(701)));
+    assert!(policy.untouched_due(&p, time(701)));
+    // Pressure is not needed and does not change the deadline.
+    assert!(!policy.untouched_urgent_due(&p, time(701)));
 }
 
 #[test]
-fn proactive_threshold_when_configured() {
+fn returning_to_the_tab_restarts_the_wait() {
     let mut policy = MemoryPolicy::new();
-    policy.set_untouched_idle(Some(time(4 * 3600)));
     let p = page(1, 1);
-    policy.observe(time(100), &p, false, &Activity::default());
-    assert!(!policy.untouched_idle_due(&p, time(100 + 4 * 3600)));
-    assert!(policy.untouched_idle_due(&p, time(101 + 4 * 3600)));
-    assert!(policy.untouched_due(&p, time(101 + 4 * 3600)));
-    // A return to the tab restarts the wait.
-    policy.observe(time(20_000), &p, true, &Activity::default());
-    assert!(!policy.untouched_idle_due(&p, time(30_000)));
+    policy.observe(time(0), &p, false, &Activity::default());
+    assert!(policy.untouched_idle_due(&p, time(601)));
+    policy.observe(time(1000), &p, true, &Activity::default());
+    assert!(!policy.untouched_idle_due(&p, time(1000)));
+    policy.observe(time(1010), &p, false, &Activity::default());
+    assert!(!policy.untouched_idle_due(&p, time(1610)));
+    assert!(policy.untouched_idle_due(&p, time(1611)));
+}
+
+#[test]
+fn memory_saver_waits_out_the_audio_grace() {
+    let mut policy = MemoryPolicy::new();
+    let p = page(1, 1);
+    let playing = Activity {
+        playing: true,
+        ..Activity::default()
+    };
+    policy.observe(time(0), &p, false, &playing);
+    // Playback ended at 1000 s, long after the ten-minute deadline.
+    policy.observe(time(1000), &p, false, &playing);
+    policy.observe(time(1005), &p, false, &Activity::default());
+    let grace = AUDIO_GRACE.as_secs();
+    assert!(!policy.untouched_idle_due(&p, time(1000 + grace)));
+    assert!(policy.untouched_idle_due(&p, time(1001 + grace)));
+}
+
+#[test]
+fn busy_or_shown_while_the_probe_runs() {
+    let mut policy = MemoryPolicy::new();
+    let p = page(1, 1);
+    policy.observe(time(0), &p, false, &Activity::default());
+    assert!(policy.untouched_idle_offer(&p, time(601)));
+    // The page starts a transfer before the probe answers: keep it.
+    let busy = Activity {
+        transferring: true,
+        ..Activity::default()
+    };
+    policy.observe(time(602), &p, false, &busy);
+    assert!(!policy.untouched_due(&p, time(602)));
+    // Shown before the answer: keep it, and the wait starts over.
+    policy.observe(time(603), &p, false, &Activity::default());
+    policy.observe(time(604), &p, true, &Activity::default());
+    assert!(!policy.untouched_due(&p, time(604)));
+    policy.observe(time(605), &p, false, &Activity::default());
+    assert!(!policy.untouched_due(&p, time(1205)));
+    assert!(policy.untouched_due(&p, time(1206)));
+}
+
+#[test]
+fn kept_pages_are_offered_again_with_back_off() {
+    let mut policy = MemoryPolicy::new();
+    let p = page(1, 1);
+    policy.observe(time(0), &p, false, &Activity::default());
+    assert!(!policy.untouched_idle_offer(&p, time(600)));
+    // Offers at 601 s, then 2, 4, 8, 16 and 30 minutes apart, never closer.
+    let mut at = 601;
+    let mut offers = vec![];
+    for now in 601..20_000 {
+        if policy.untouched_idle_offer(&p, time(now)) {
+            offers.push(now - at);
+            at = now;
+        }
+    }
+    assert_eq!(&offers[..7], &[0, 120, 240, 480, 960, 1800, 1800]);
+    assert!(offers[6..]
+        .iter()
+        .all(|gap| *gap == UNTOUCHED_RETRY_MAX.as_secs()));
+    assert_eq!(UNTOUCHED_RETRY_FIRST, time(120));
+    // The back-off delays only offers, never the recheck of an answer.
+    assert!(policy.untouched_due(&p, time(at + 1)));
+    // Showing the tab starts over.
+    policy.observe(time(30_000), &p, true, &Activity::default());
+    policy.observe(time(30_000), &p, false, &Activity::default());
+    assert!(!policy.untouched_idle_offer(&p, time(30_600)));
+    assert!(policy.untouched_idle_offer(&p, time(30_601)));
+    assert!(!policy.untouched_idle_offer(&p, time(30_602)));
+    // So does a new page in the tab.
+    let q = page(1, 2);
+    policy.observe(time(30_602), &q, false, &Activity::default());
+    assert!(policy.untouched_idle_offer(&q, time(31_203)));
+    // Busy and visible pages are never offered.
+    let r = page(2, 1);
+    policy.observe(time(0), &r, true, &Activity::default());
+    assert!(!policy.untouched_idle_offer(&r, time(5000)));
+}
+
+#[test]
+fn memory_saver_can_be_turned_off() {
+    let mut policy = MemoryPolicy::new();
+    policy.set_untouched_idle(None);
+    let p = page(1, 1);
+    policy.observe(time(0), &p, false, &Activity::default());
+    assert!(!policy.untouched_idle_due(&p, time(1_000_000)));
+    assert!(!policy.untouched_idle_offer(&p, time(1_000_000)));
+    assert!(!policy.untouched_due(&p, time(1_000_000)));
+    assert_eq!(policy.candidates(time(301)), vec![p]);
 }
 
 #[test]
 fn urgent_needs_pressure_and_ten_minutes_hidden() {
     let mut policy = MemoryPolicy::new();
+    // The urgent slot on its own, as with Memory Saver off.
+    policy.set_untouched_idle(None);
     let p = page(1, 1);
     let min = UNTOUCHED_URGENT_MIN.as_secs();
     policy.observe(time(0), &p, false, &Activity::default());

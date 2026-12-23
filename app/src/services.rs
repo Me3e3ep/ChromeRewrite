@@ -664,9 +664,12 @@ impl Services {
         self.policy.untouched_urgent_due(key, self.clock())
     }
     /// A normal idle release may probe this page as an untouched script
-    /// page. Never while `memory::UNTOUCHED_IDLE_THRESHOLD` is None.
-    pub fn untouched_idle_due(&self, key: &PageKey) -> bool {
-        self.policy.untouched_idle_due(key, self.clock())
+    /// page: Memory Saver, after `memory::UNTOUCHED_IDLE_THRESHOLD`. A yes
+    /// backs off the next one, so a kept page is probed again after 2, 4, 8,
+    /// 16 and then every 30 minutes.
+    pub fn untouched_idle_offer(&mut self, key: &PageKey) -> bool {
+        let now = self.clock();
+        self.policy.untouched_idle_offer(key, now)
     }
     pub fn candidates(&self, simulate: bool) -> Vec<PageKey> {
         self.policy.candidates(self.now(simulate))
@@ -759,7 +762,7 @@ impl Services {
         }
         self.metrics
             .record(now, Measurement::Tabs { loaded, unloaded });
-        format!("Loaded tabs: {loaded}\nUnloaded tabs: {unloaded}\nIdle candidates over 5 minutes: {}\nRule string payload: {} bytes\nAutomatic release: passive HTTPS pages and read-only local PDFs. Under memory pressure, also HTTPS pages hidden over 10 minutes with no input, edits, focus, media, transfers or beforeunload handler.",self.policy.candidates(now).len(),self.filter_bytes)
+        format!("Loaded tabs: {loaded}\nUnloaded tabs: {unloaded}\nIdle candidates over 5 minutes: {}\nRule string payload: {} bytes\nAutomatic release: passive HTTPS pages and read-only local PDFs hidden over 5 minutes. Memory Saver: also HTTPS pages hidden over 10 minutes with no input, edits, focus, media, transfers or beforeunload handler.",self.policy.candidates(now).len(),self.filter_bytes)
     }
 }
 impl Drop for Services {
@@ -786,7 +789,7 @@ mod tests {
     }
 
     #[test]
-    fn untouched_pages_need_pressure_and_ten_minutes() {
+    fn untouched_pages_wait_ten_minutes_at_any_pressure() {
         use contracts::{LoadId, TabId};
         use std::time::Duration;
         let mut s = Services::new(true);
@@ -796,21 +799,28 @@ mod tests {
         };
         s.policy
             .observe(Duration::ZERO, &key, false, &Activity::default());
-        s.set_smoke_clock(Duration::from_secs(3600));
-        // Without pressure only the passive class applies.
-        assert!(s.releasable_as(&key, false, ReleaseClass::Passive));
-        assert!(!s.releasable_as(&key, false, ReleaseClass::Untouched));
-        assert!(!s.untouched_urgent_due(&key) && !s.untouched_idle_due(&key));
-        s.pressure(Pressure::Critical);
-        assert!(s.untouched_urgent_due(&key));
-        assert!(s.releasable_as(&key, false, ReleaseClass::Untouched));
         // Hidden five minutes: passive yes, untouched not yet.
         s.set_smoke_clock(Duration::from_secs(300));
         assert!(s.releasable_as(&key, false, ReleaseClass::Passive));
         assert!(!s.releasable_as(&key, false, ReleaseClass::Untouched));
-        // Pressure ends before the probe answers.
+        assert!(!s.untouched_idle_offer(&key));
+        // Memory Saver: after ten minutes, without pressure.
         s.set_smoke_clock(Duration::from_secs(3600));
+        assert!(s.policy.untouched_idle_due(&key, s.clock()) && !s.untouched_urgent_due(&key));
+        assert!(s.releasable_as(&key, false, ReleaseClass::Untouched));
+        // One probe, then the back-off; the answer is still accepted.
+        assert!(s.untouched_idle_offer(&key));
+        assert!(!s.untouched_idle_offer(&key));
+        assert!(s.releasable_as(&key, false, ReleaseClass::Untouched));
+        // Pressure adds the urgent slot and keeps the same answer.
+        s.pressure(Pressure::Critical);
+        assert!(s.untouched_urgent_due(&key));
+        assert!(s.releasable_as(&key, false, ReleaseClass::Untouched));
         s.pressure(Pressure::Normal);
+        assert!(s.releasable_as(&key, false, ReleaseClass::Untouched));
+        // Shown before the probe answers: keep it.
+        s.policy
+            .observe(Duration::from_secs(3600), &key, true, &Activity::default());
         assert!(!s.releasable_as(&key, false, ReleaseClass::Untouched));
     }
 

@@ -117,13 +117,13 @@ static NSString *unloadList(WKWebView *web) {
     return [urls componentsJoinedByString:@" "];
 }
 
-// Each pressure event offers one more page, longest hidden first.
-static void unloadPressure(int events) {
-    if (events <= 0) return;
-    command(@"pressure\tcritical");
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        unloadPressure(events - 1);
-    });
+// Whether every kept page is still the same loaded page.
+static NSString *unloadReleased(NSArray<NSString *> *kept, NSDictionary *opened) {
+    for (NSString *name in kept) {
+        BrowserPage *page = opened[name][1];
+        if (pages[@(page.load)] != page) return name;
+    }
+    return nil;
 }
 
 // Open each named page in its own tab, run its interaction while it is shown,
@@ -401,27 +401,41 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
         // The normal five-minute rule still releases only passive pages.
         command(@"simulate-idle");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-            if (pages[@(read.load)] != read) { unloadFail(149, @"scripted page released without pressure"); return; }
+            if (pages[@(read.load)] != read) { unloadFail(149, @"scripted page released by the five-minute rule"); return; }
             unloadProbeBits(bits.allKeys, bits, opened, ^{
-            // Under critical pressure, eleven minutes later: one urgent release per event.
+            BrowserPage *hist = opened[@"hist-a"][1], *unplayed = opened[@"unplayed"][1];
+            // Memory Saver, at normal pressure. Nine minutes hidden: too early.
+            command(@"smoke-clock\t540");
+            command(@"idle");
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            if (pages[@(read.load)] != read || pages[@(hist.load)] != hist || pages[@(unplayed.load)] != unplayed) {
+                unloadFail(175, @"untouched page released before ten minutes"); return;
+            }
+            // Eleven minutes: every untouched page is probed. The scripted page
+            // is shown again while its probe runs, so it must stay.
             command(@"smoke-clock\t660");
-            unloadPressure(30);
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-                command(@"pressure\tnormal");
+            command(@"idle");
+            command([NSString stringWithFormat:@"select\t%@\t%@", shell.wid, opened[@"read"][0]]);
+            unloadWait(^BOOL { return !pages[@(hist.load)] && !pages[@(unplayed.load)]; }, 5, 150,
+                       @"untouched history or unplayed-media page kept at normal pressure", ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            if (pages[@(read.load)] != read || unloadShown(shell) != read) {
+                unloadFail(176, @"page shown during its probe was released"); return;
+            }
+            NSString *lost = unloadReleased(kept, opened);
+            if (lost) { unloadFail(151, [lost stringByAppendingString:@" was released"]); return; }
+            // Hidden again for over ten minutes: now it goes. The kept pages
+            // are offered again but backed off or held by the once-a-minute gate.
+            command([NSString stringWithFormat:@"select\t%@\t%@", shell.wid, blank]);
+            command(@"smoke-clock\t1300");
+            command(@"idle");
+            unloadWait(^BOOL { return !pages[@(read.load)]; }, 5, 150, @"untouched scripted page kept at normal pressure", ^{
                 command(@"smoke-clock\t0");
-                BrowserPage *hist = opened[@"hist-a"][1], *unplayed = opened[@"unplayed"][1];
-                if (pages[@(read.load)] || pages[@(hist.load)] || pages[@(unplayed.load)]) {
-                    unloadFail(150, [NSString stringWithFormat:@"untouched pages kept: read %d, history %d, unplayed media %d",
-                                     pages[@(read.load)] != nil, pages[@(hist.load)] != nil, pages[@(unplayed.load)] != nil]);
-                    return;
-                }
-                for (NSString *name in kept) {
-                    BrowserPage *kept = opened[name][1];
-                    if (pages[@(kept.load)] != kept) { unloadFail(151, [name stringByAppendingString:@" was released"]); return; }
-                }
+                NSString *lost = unloadReleased(kept, opened);
+                if (lost) { unloadFail(151, [lost stringByAppendingString:@" was released"]); return; }
                 BrowserPage *downloading = opened[@"download"][1];
                 if (!TransferActivity(downloading.load)) { unloadFail(155, @"download finished before the check"); return; }
-                // Reopen: the reading point returns on the scripted page.
+                // Reopen: the address and reading point return on the scripted page.
                 command([NSString stringWithFormat:@"select\t%@\t%@", shell.wid, opened[@"read"][0]]);
                 BrowserPage *again = unloadShown(shell);
                 WKWebView *web = (WKWebView *)again.view;
@@ -429,8 +443,9 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                 __block double y = 0;
                 unloadWait(^BOOL {
                     [web evaluateJavaScript:@"window.scrollY" completionHandler:^(id v, NSError *e) { y = [v doubleValue]; }];
-                    return again.finished && fabs(y - 600) <= 2;
-                }, 5, 153, @"scroll position after reopening", ^{
+                    return again.finished && [web.URL.absoluteString isEqual:@"https://reader.invalid/unload-read"] &&
+                           [again.address isEqual:web.URL.absoluteString] && fabs(y - 600) <= 2;
+                }, 5, 153, @"address and scroll position after reopening", ^{
                     // Reopen: Back and Forward return intact.
                     command([NSString stringWithFormat:@"select\t%@\t%@", shell.wid, opened[@"hist-a"][0]]);
                     BrowserPage *restored = unloadShown(shell);
@@ -453,7 +468,8 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                         }, 3, 156, @"download cancel", ^{
                         center.list.clear();
                         if (center.records.count) { unloadFail(157, @"download records left"); return; }
-                        puts("Untouched page checks passed: scripted page and never-played media released under pressure with scroll and history restored; "
+                        puts("Untouched page checks passed: Memory Saver released the scripted, history and never-played media pages after ten minutes "
+                             "hidden at normal pressure, not after nine, and not while the page was shown during its probe; address, scroll and history restored; "
                              "speaker only for playing media, also in shadow roots, frames and detached elements; Web Audio noted; the probe reports each veto itself; "
                              "typed, focused, edited, key, canvas, frame click, frame typing (also after Back), frame edit, frame body handler, playing, recently played, "
                              "shadow-root and declarative shadow media, downloading, beforeunload, unload, body handler, removed-handler and opener pages kept; "
@@ -462,6 +478,9 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                         });
             });
                     });
+            });
+            });
+            });
                 });
             });
         });
