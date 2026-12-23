@@ -22,11 +22,30 @@ static void scriptedTracker(NSEvent *e, CGFloat min, CGFloat max, ShellSwipeHand
     handler(liftPhase == NSEventPhaseEnded ? (last > 0 ? 1 : -1) : 0, NSEventPhaseNone, YES);
 }
 
+static NSView *swipeArrow(ShellView *shell) {
+    for (NSView *v in shell.content.subviews) if ([v.identifier isEqual:@"swipe-arrow"]) return v;
+    return nil;
+}
 static ShellView *switchTarget;
 static void switchingTracker(NSEvent *e, CGFloat min, CGFloat max, ShellSwipeHandler handler) {
     handler(0.6, NSEventPhaseChanged, NO);
+    assert(swipeArrow(switchTarget));
     switchTarget.selected = @"2";
+    // The next update drops the gesture and takes its arrow off the new tab.
+    handler(0.7, NSEventPhaseChanged, NO);
+    assert(!swipeArrow(switchTarget));
     handler(0.8, NSEventPhaseEnded, NO);
+    assert(!swipeArrow(switchTarget));
+    handler(1, NSEventPhaseNone, YES);
+}
+// The page loses its Back history while the fingers are down.
+static ShellView *disableTarget;
+static void disablingTracker(NSEvent *e, CGFloat min, CGFloat max, ShellSwipeHandler handler) {
+    handler(0.6, NSEventPhaseChanged, NO);
+    [disableTarget setNavigationBack:NO forward:NO loading:NO reload:YES];
+    handler(0.9, NSEventPhaseEnded, NO);
+    // Nothing was sent, so the arrow does not fill.
+    assert(swipeArrow(disableTarget) && ((ShellSwipeArrow *)swipeArrow(disableTarget)).progress == 0);
     handler(1, NSEventPhaseNone, YES);
 }
 
@@ -57,10 +76,11 @@ static NSEvent *scroll(CGFloat dx, CGFloat dy, CGScrollPhase phase, BOOL precise
     CFRelease(ref);
     return e;
 }
-static NSEvent *momentum(CGFloat dx) {
+static NSEvent *momentum(CGFloat dx, CGScrollPhase phase) {
     CGEventRef ref = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, 0, (int32_t)dx);
     CGEventSetIntegerValueField(ref, kCGScrollWheelEventIsContinuous, 1);
-    CGEventSetIntegerValueField(ref, kCGScrollWheelEventMomentumPhase, kCGMomentumScrollPhaseContinue);
+    CGEventSetIntegerValueField(ref, kCGScrollWheelEventScrollPhase, phase);
+    CGEventSetIntegerValueField(ref, kCGScrollWheelEventMomentumPhase, kCGMomentumScrollPhaseBegin);
     NSEvent *e = [NSEvent eventWithCGEvent:ref];
     CFRelease(ref);
     return e;
@@ -87,7 +107,9 @@ int main(void) {
 
         // Direction: content moving right (positive scrollingDeltaX, two
         // fingers moving right with natural scrolling) is Back.
-        assert(ShellSwipeForAmount(0.4) == ShellSwipeBack && ShellSwipeForAmount(-0.4) == ShellSwipeForward);
+        assert(ShellSwipeForAmount(0.4, NO) == ShellSwipeBack && ShellSwipeForAmount(-0.4, NO) == ShellSwipeForward);
+        // Right-to-left layouts swap them, as WebKit does.
+        assert(ShellSwipeForAmount(0.4, YES) == ShellSwipeForward && ShellSwipeForAmount(-0.4, YES) == ShellSwipeBack);
         assert(ShellSwipeForSwipeEvent(1, YES, YES) == ShellSwipeBack);
         assert(ShellSwipeForSwipeEvent(-1, YES, YES) == ShellSwipeForward);
         assert(ShellSwipeForSwipeEvent(1, NO, YES) == ShellSwipeNone);
@@ -136,15 +158,70 @@ int main(void) {
         assert(![shell trackHistorySwipe:scroll(3, 20, kCGScrollPhaseBegan, YES)]);
         assert(![shell trackHistorySwipe:scroll(5, 5, kCGScrollPhaseBegan, YES)]);
         assert(![shell trackHistorySwipe:scroll(12, 0, 0, NO)]);
-        assert(![shell trackHistorySwipe:momentum(30)]);
+        assert(![shell trackHistorySwipe:momentum(30, 0)]);
+        // A momentum event never starts a swipe, even one carrying a scroll phase.
+        NSEvent *phasedMomentum = momentum(30, kCGScrollPhaseBegan);
+        assert(phasedMomentum.phase == NSEventPhaseBegan && phasedMomentum.momentumPhase != NSEventPhaseNone);
+        assert(![shell trackHistorySwipe:phasedMomentum]);
+        // A phased event without precise deltas (a plain wheel) never does either.
+        NSEvent *coarse = scroll(12, 0, kCGScrollPhaseBegan, NO);
+        assert(coarse.phase == NSEventPhaseBegan && !coarse.hasPreciseScrollingDeltas);
+        assert(![shell trackHistorySwipe:coarse]);
         assert(!trackerCalls && !commands.count);
+
+        // Only the toolbar's own buttons count. An enabled button tagged 21 in
+        // the page does not make Back available.
+        [shell setNavigationBack:NO forward:NO loading:NO reload:YES];
+        NSButton *impostor = [NSButton buttonWithTitle:@"x" target:nil action:nil];
+        impostor.tag = 21;
+        [shell.content addSubview:impostor];
+        // Put content first, so a deep tag search would reach the page's button.
+        NSView *content = shell.content;
+        [content removeFromSuperview];
+        [shell addSubview:content positioned:NSWindowBelow relativeTo:nil];
+        assert([shell viewWithTag:21] == impostor && ![shell trackHistorySwipe:right] && !trackerCalls);
+        [impostor removeFromSuperview];
+        [content removeFromSuperview];
+        [shell addSubview:content];
+        [shell setNavigationBack:YES forward:YES loading:NO reload:YES];
+
+        // Back disabled while the fingers are down: the release sends nothing.
+        disableTarget = shell;
+        ShellSetSwipeTestingHooks(1, disablingTracker);
+        assert([shell trackHistorySwipe:right] && !commands.count);
+        [shell setNavigationBack:YES forward:YES loading:NO reload:YES];
+        ShellSetSwipeTestingHooks(1, scriptedTracker);
+        reset();
+
+        // Each window tracks its own gesture start: a Began in one window does
+        // not let a Changed event in another start a swipe.
+        ShellView *other = [[ShellView alloc] initWithFrame:NSMakeRect(0,0,900,640)];
+        [other apply:@[@"S",@"2",@"1",@"1|4e657720546162|61626f75743a626c616e6b||"]];
+        [other setNavigationBack:YES forward:YES loading:NO reload:YES];
+        assert(![shell trackHistorySwipe:scroll(0, 0, kCGScrollPhaseBegan, YES)]);
+        assert(![other trackHistorySwipe:scroll(9, 1, kCGScrollPhaseChanged, YES)] && !trackerCalls);
+        liftPhase = NSEventPhaseEnded; script = @[@0.5];
+        assert([shell trackHistorySwipe:scroll(9, 1, kCGScrollPhaseChanged, YES)]);
+        assert([commands isEqual:@[@"back\t1\t1"]]);
+        reset();
+
+        // Right-to-left: content moving left is Back.
+        shell.userInterfaceLayoutDirection = NSUserInterfaceLayoutDirectionRightToLeft;
+        [shell setNavigationBack:YES forward:NO loading:NO reload:YES];
+        assert(![shell trackHistorySwipe:right] && !trackerCalls);
+        script = @[@-0.5]; liftPhase = NSEventPhaseEnded;
+        assert([shell trackHistorySwipe:scroll(-12, 1, kCGScrollPhaseBegan, YES)]);
+        assert(lastMin == -1 && lastMax == 0 && [commands isEqual:@[@"back\t1\t1"]]);
+        shell.userInterfaceLayoutDirection = NSUserInterfaceLayoutDirectionLeftToRight;
+        reset();
 
         // System Settings → Swipe between pages off: nothing is claimed.
         ShellSetSwipeTestingHooks(0, scriptedTracker);
         assert(![shell trackHistorySwipe:right] && !trackerCalls);
         ShellSetSwipeTestingHooks(1, scriptedTracker);
 
-        // Switching tabs during a gesture drops it.
+        // Switching tabs during a gesture drops it and its arrow.
+        [shell setNavigationBack:YES forward:NO loading:NO reload:YES];
         switchTarget = shell;
         ShellSetSwipeTestingHooks(1, switchingTracker);
         assert([shell trackHistorySwipe:right] && !commands.count);

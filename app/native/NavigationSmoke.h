@@ -95,6 +95,13 @@ static NSEvent *swipeScroll(int32_t dx, int32_t dy) {
     return event;
 }
 static NSUInteger swipesTracked;
+// Stands in for the WebKit view under the error overlay to see what reaches it.
+@interface ScrollRecorder : NSResponder
+@property NSUInteger scrolls;
+@end
+@implementation ScrollRecorder
+- (void)scrollWheel:(NSEvent *)event { self.scrolls++; }
+@end
 static void completedSwipe(NSEvent *event, CGFloat min, CGFloat max, ShellSwipeHandler handler) {
     CGFloat sign = event.scrollingDeltaX > 0 ? 1 : -1;
     swipesTracked++;
@@ -196,12 +203,18 @@ static void checkNavigation(BrowserPage *page) {
         // scrolling and a Forward swipe with no forward history do nothing.
         REQUIRE(web.allowsBackForwardNavigationGestures, 102);
         ShellSetSwipeTestingHooks(1, completedSwipe);
+        // The overlay keeps unclaimed scrolls too, so WebKit's own gesture
+        // never starts underneath it.
+        ScrollRecorder *below = [ScrollRecorder new];
+        error.nextResponder = below;
         [error scrollWheel:swipeScroll(2, 24)];
         [error scrollWheel:swipeScroll(-14, 1)];
+        error.nextResponder = error.superview;
+        REQUIRE(!below.scrolls, 106);
         REQUIRE(page.errorPage == error && !swipesTracked, 103);
         [error scrollWheel:swipeScroll(14, 1)];
         ShellSetSwipeTestingHooks(-1, NULL);
-        REQUIRE(swipesTracked == 1, 103);
+        REQUIRE(swipesTracked == 1, 105);
         // The shell queues its commands for the next run-loop turn.
         dispatch_async(dispatch_get_main_queue(), ^{
             REQUIRE(!page.errorPage && !error.superview && listIs(web, @"/a,/b", @"/new", @""), 40);
