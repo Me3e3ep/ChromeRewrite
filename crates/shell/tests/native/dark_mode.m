@@ -291,17 +291,12 @@ static void expectSurfaces(Surfaces *s, BOOL dark, BOOL invalidated) {
     // Pages see the chosen appearance through prefers-color-scheme.
     assert(prefersDark(s.web)==dark);
     assert(ThemeIsDark(s.pdf.effectiveAppearance)==dark);
-    // Site info follows. Its outline buttons do not yet follow a live switch:
-    // SiteInfo.h resolves them from each button while AppKit still reports the
-    // old appearance for descendants. The fix needs app/ approval, so this is
-    // reported, not failed; outlines built in the new mode are checked below.
+    // Site info and its outline buttons, which hold resolved layer colors.
+    // AppKit still reports the old appearance for descendants while the card
+    // is told of the change, so the card resolves them from its own.
     assert(ThemeIsDark(s.site.view.effectiveAppearance)==dark);
-    NSUInteger outlines=0, stale=staleOutlines(s.site.view,dark,&outlines);
-    assert(outlines>0);
-    if (stale) fprintf(stderr,"known app/ issue: %lu of %lu Site Info outlines kept the old accent\n",(unsigned long)stale,(unsigned long)outlines);
-    [s.site settings:nil];
-    outlines=0;
-    assert(staleOutlines(s.site.view,dark,&outlines)==0 && outlines>0);
+    NSUInteger outlines=0;
+    assert(staleOutlines(s.site.view,dark,&outlines)==0 && outlines==2);
 }
 
 // A drawing of the installed View menu with its Appearance submenu open,
@@ -389,6 +384,7 @@ int main(void) {
 
     // Default: System, which leaves NSApp following macOS.
     NSApp.appearance=nil;
+    ShellAppearanceRestore();
     ShellInstallMainMenu(host,NULL,NULL);
     assert(ShellAppearanceCurrent()==ShellAppearanceSystem && NSApp.appearance==nil);
     NSMenu *menu=appearanceMenu();
@@ -499,8 +495,8 @@ int main(void) {
 
     for (NSWindow *w in @[s.window,s.library,s.webWindow,s.pdfWindow,s.siteWindow]) [w close];
 
-    // Restore at launch: the stored choice is applied when the menu is
-    // installed, before any window exists.
+    // Restore at launch, as Browser.m does from applicationWillFinishLaunching,
+    // before any window exists. Installing the menu leaves NSApp alone.
     choose(ShellAppearanceDark);
     NSApp.appearance=nil;
     // A relaunch: a fresh process state reading the same stored values.
@@ -508,6 +504,8 @@ int main(void) {
     ShellAppearanceSetStore(defaults);
     assert(ShellAppearanceCurrent()==ShellAppearanceDark);
     ShellInstallMainMenu(host,NULL,NULL);
+    assert(NSApp.appearance==nil);
+    ShellAppearanceRestore();
     assert([NSApp.appearance.name isEqualToString:NSAppearanceNameDarkAqua]);
     expectChecked(ShellAppearanceDark);
     {

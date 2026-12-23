@@ -18,13 +18,12 @@ void ShellAppearanceSetStore(id<ShellAppearanceStore> store) {
     appearanceStoreSet=YES;
     appearanceInMemory=ShellAppearanceSystem;
 }
-// The smoke test runs with an isolated profile and must not touch the user's
-// defaults. The coordinator passes --smoke-test on the command line.
+// The host sets the store at launch (nil under its smoke test); until then,
+// the standard user defaults.
 static id<ShellAppearanceStore> appearanceDefaults(void) {
     if (!appearanceStoreSet) {
         appearanceStoreSet=YES;
-        appearanceStore=[NSProcessInfo.processInfo.arguments containsObject:@"--smoke-test"]
-            ? nil : NSUserDefaults.standardUserDefaults;
+        appearanceStore=NSUserDefaults.standardUserDefaults;
     }
     return appearanceStore;
 }

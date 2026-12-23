@@ -9,15 +9,16 @@
     NSRectFill(self.bounds);
 }
 // Outline buttons hold a resolved layer color; refresh it with the appearance.
-static void SiteOutlines(NSView *root) {
+static void SiteOutlines(NSView *root, NSAppearance *appearance) {
     for (NSView *v in root.subviews) {
-        if ([v.identifier isEqual:@"outline"]) v.layer.borderColor=ThemeCGColor(ThemeAccent,v);
-        SiteOutlines(v);
+        if ([v.identifier isEqual:@"outline"]) v.layer.borderColor=ThemeResolved(ThemeAccent,appearance).CGColor;
+        SiteOutlines(v,appearance);
     }
 }
 - (void)viewDidChangeEffectiveAppearance {
     [super viewDidChangeEffectiveAppearance];
-    SiteOutlines(self);
+    // Descendants still report the old appearance during this callback.
+    SiteOutlines(self,self.effectiveAppearance);
 }
 @end
 

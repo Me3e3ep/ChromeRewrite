@@ -10,8 +10,9 @@
 // The choice sets NSApp.appearance (nil, Aqua or DarkAqua), so every window,
 // panel, popover, alert and menu follows it live, and WebKit reports the
 // matching prefers-color-scheme to pages. It is stored in the standard user
-// defaults, or only in memory under --smoke-test. Tests pass a dictionary to
-// ShellAppearanceSetStore. MainMenu.h restores it before the first window.
+// defaults. The host picks the store and calls ShellAppearanceRestore from
+// applicationWillFinishLaunching, before the first window: Browser.m keeps the
+// choice in memory under --smoke-test, and tests pass a dictionary.
 #ifndef SHELL_APPEARANCE_H
 #define SHELL_APPEARANCE_H
 #import <AppKit/AppKit.h>

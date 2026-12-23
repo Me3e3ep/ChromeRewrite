@@ -1,8 +1,8 @@
 // The browser's menu bar in Chrome's order: App, File, Edit, View, History,
 // Bookmarks, Tab, Window and Help. Native tests install the same menu.
 //
-// View → Appearance offers System, Light and Dark (Appearance.h). Installing
-// the menu applies the stored choice, before the host opens any window.
+// View → Appearance offers System, Light and Dark (Appearance.h). The host
+// restores the stored choice at launch; the items only change it.
 //
 // Items with a nil target travel the responder chain. Text editing reaches
 // the field editor or WebKit, and browser actions reach the key ShellView
@@ -56,7 +56,6 @@ static NSString *ShellKey(unichar c) { return [NSString stringWithCharacters:&c 
 static void ShellInstallMainMenu(id<ShellMenuHost> host, NSMenu *__strong *history, NSInteger *historyFixed) {
     const NSEventModifierFlags cmd=NSEventModifierFlagCommand, shift=NSEventModifierFlagShift,
         opt=NSEventModifierFlagOption, ctrl=NSEventModifierFlagControl;
-    ShellAppearanceRestore();
     NSMenu *bar=[NSMenu new];
 
     NSMenu *app=ShellSubmenu(bar, @"Browser");
