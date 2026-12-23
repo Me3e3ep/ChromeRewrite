@@ -1308,6 +1308,11 @@ static NSColor *securityDangerColor(void) {
     _certificateError=certificateError;
     [self updateSiteChip];
 }
+-(void)setErrorURL:(NSString *)errorURL {
+    if (errorURL==_errorURL || [errorURL isEqual:_errorURL]) return;
+    _errorURL=[errorURL copy];
+    [self updateSiteChip];
+}
 -(void)addressEditingChanged:(NSNotification *)note {
     if (note.object!=self.address) return;
     BOOL typing=[note.name isEqual:NSControlTextDidBeginEditingNotification];
@@ -1318,6 +1323,7 @@ static NSColor *securityDangerColor(void) {
 -(void)updateSiteChip {
     NSString *url=@"", *state=@"r";
     for (NSArray *t in self.tabs) if ([t[0] isEqual:self.selected]) { url=t[2]; state=t.count>7 ? t[7] : @"r"; }
+    if (self.errorURL.length) { url=self.errorURL; state=@"f"; }  // An error page.
     BOOL site=url.length && ![url isEqual:@"about:blank"];
     ShellSecurityLevel level=site ? ShellSecurityLevelFor(url,state,self.certificateError) : ShellSecurityNone;
     self.securityLevel=level;
@@ -1984,7 +1990,9 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
 -(void)updateSuggestions {
     NSString *query=[self.address.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!query.length || !self.address.currentEditor) { [self hideSuggestions]; return; }
-    BOOL url=![query containsString:@" "] && ([query containsString:@"."] || [query containsString:@"://"] || [query hasPrefix:@"localhost"]);
+    // Classified as Return would load it (TypedInput.h), so "user:pass@host"
+    // is never offered as a search.
+    BOOL url=ShellClassifyInput(query,NULL,NULL)!=ShellInputSearch;
     NSMutableArray *rows=[NSMutableArray arrayWithObject:@{@"url":query,@"kind":url ? @"history" : @"search",@"label":url ? query : [query stringByAppendingString:@" – Google Search"]}];
     for (NSString *search in self.sessionSearches) {
         if (rows.count>=6) break;
@@ -2054,7 +2062,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
 -(void)navigate:(id)sender {
     [self.addressDrafts removeObjectForKey:self.selected ?: @""];
     NSString *query=[self.address.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (query.length && ![query containsString:@"://"] && ![query containsString:@"."] && ![query hasPrefix:@"localhost"]) {
+    if (query.length && ShellClassifyInput(query,NULL,NULL)==ShellInputSearch) {
         if (!self.sessionSearches) self.sessionSearches=[NSMutableArray array];
         [self.sessionSearches removeObject:query];
         [self.sessionSearches insertObject:query atIndex:0];
@@ -2128,13 +2136,15 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
 // checked 2026-12-22): a borderless field, the "n/m" count
 // (IDS_FIND_IN_PAGE_COUNT), a divider, then previous, next and close. Previous
 // and next are disabled without matches. The count is cleared for an empty
-// field (ClearMatchCount) and reads "0/0" when nothing matches.
+// field (ClearMatchCount) and reads "0/0" when nothing matches. When the
+// active match is outside the counted text (ordinal 0), only the total shows.
 static NSString *findCountText(NSInteger ordinal, NSInteger total, BOOL limited) {
     if (total<0) return @"";
     static NSNumberFormatter *format;
     if (!format) { format=[NSNumberFormatter new]; format.numberStyle=NSNumberFormatterDecimalStyle; }
-    NSString *count=[format stringFromNumber:@(total)];
-    return [NSString stringWithFormat:@"%@/%@%@",[format stringFromNumber:@(MAX(0,MIN(ordinal,total)))],count,limited ? @"+" : @""];
+    NSString *count=[[format stringFromNumber:@(total)] stringByAppendingString:limited ? @"+" : @""];
+    if (total>0 && ordinal<=0) return count;
+    return [NSString stringWithFormat:@"%@/%@",[format stringFromNumber:@(MAX(0,MIN(ordinal,total)))],count];
 }
 -(void)setFindLimitReached:(BOOL)limited {
     _findLimitReached=limited;
@@ -2144,7 +2154,8 @@ static NSString *findCountText(NSInteger ordinal, NSInteger total, BOOL limited)
     if (!self.findBar) return;
     BOOL empty=!self.findField.stringValue.length;
     self.findStatus.stringValue=empty ? @"" : findCountText(ordinal,total,self.findLimitReached);
-    self.findStatus.accessibilityLabel=empty || total<0 ? nil : (total ? [NSString stringWithFormat:@"%ld of %ld",(long)MAX(0,ordinal),(long)total] : @"No results");
+    self.findStatus.accessibilityLabel=empty || total<0 ? nil : (!total ? @"No results" : ordinal>0 ? [NSString stringWithFormat:@"%ld of %ld",(long)ordinal,(long)total] :
+        [NSString stringWithFormat:@"%ld results",(long)total]);
     BOOL navigable=!empty && total!=0;
     for (NSView *v in self.findBar.subviews) if ([v isKindOfClass:NSButton.class] && v.tag<2) ((NSButton *)v).enabled=navigable;
 }

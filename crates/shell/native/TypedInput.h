@@ -75,10 +75,13 @@ static BOOL ShellAllDigits(NSString *s) {
     return [s rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet].location == NSNotFound;
 }
 
-// Host labels: letters (any script), digits and hyphens; no empty labels.
+// Host labels: letters (any script), digits, hyphens and underscores, which
+// GURL canonicalizes as host characters; no empty labels except one final
+// dot ("localhost.").
 static BOOL ShellValidHostName(NSString *host) {
     NSMutableCharacterSet *allowed = [NSMutableCharacterSet alphanumericCharacterSet];
-    [allowed addCharactersInString:@"-."];
+    [allowed addCharactersInString:@"-._"];
+    if ([host hasSuffix:@"."]) host = [host substringToIndex:host.length - 1];
     if (!host.length || [host rangeOfCharacterFromSet:allowed.invertedSet].location != NSNotFound) return NO;
     for (NSString *label in [host componentsSeparatedByString:@"."])
         if (!label.length || label.length > 63 || [label hasPrefix:@"-"] || [label hasSuffix:@"-"]) return NO;
@@ -101,6 +104,17 @@ static ShellInputKind ShellSearchKind(NSString *text, NSURL **url) {
     return ShellInputSearch;
 }
 
+// "user:password@host…": the text carries a password. It is never sent to
+// search, saved as a search or shown as one (Chrome treats it as a URL).
+static BOOL ShellHasPassword(NSString *text) {
+    NSRange start = [text rangeOfString:@"://"];
+    NSString *rest = start.location == NSNotFound ? text : [text substringFromIndex:NSMaxRange(start)];
+    NSRange end = [rest rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/?#"]];
+    NSString *authority = end.location == NSNotFound ? rest : [rest substringToIndex:end.location];
+    NSRange at = [authority rangeOfString:@"@" options:NSBackwardsSearch];
+    return at.location != NSNotFound && [[authority substringToIndex:at.location] containsString:@":"];
+}
+
 // Classifies typed text. For ShellInputURL and ShellInputSearch, *url is the
 // address to load. When a bare host was upgraded to https, *fallback is the
 // http address to try after a connection or TLS failure; otherwise nil.
@@ -113,6 +127,19 @@ __attribute__((unused)) static ShellInputKind ShellClassifyInput(NSString *raw, 
     if ([text hasPrefix:@"/"] || [text hasPrefix:@"~"] || [lower hasPrefix:@"file:"] || [lower hasPrefix:@"about:"])
         return ShellInputLocal;
     if ([text hasPrefix:@"?"]) return ShellSearchKind(text, url);
+    BOOL password = ShellHasPassword(text);
+    if (password && ![lower hasPrefix:@"http:"] && ![lower hasPrefix:@"https:"]) {
+        NSRange at = [text rangeOfString:@"@" options:NSBackwardsSearch];
+        NSString *after = [text substringFromIndex:at.location + 1];
+        // Classify the host as typed; the credentials stay in the address.
+        NSURL *hostURL = nil;
+        ShellInputKind kind = [after containsString:@"@"] ? ShellInputSearch : ShellClassifyInput(after, &hostURL, fallback);
+        NSURL *parsed = ShellParseURL([NSString stringWithFormat:@"%@://%@", kind == ShellInputURL && hostURL ? hostURL.scheme : @"http", text]);
+        if (!parsed.host.length || parsed.password == nil) { if (fallback) *fallback = nil; return ShellInputEmpty; }
+        if (fallback && *fallback) *fallback = ShellParseURL([@"http://" stringByAppendingString:text]);
+        if (url) *url = parsed;
+        return ShellInputURL;
+    }
 
     // An explicit http(s) scheme is kept as typed, spaces in the path included.
     NSRange colon = [text rangeOfString:@":"];
@@ -123,13 +150,13 @@ __attribute__((unused)) static ShellInputKind ShellClassifyInput(NSString *raw, 
         NSString *port = end.location == NSNotFound ? rest : [rest substringToIndex:end.location];
         BOOL hostPort = ShellAllDigits(port);  // "localhost:8000", not a scheme.
         if ([scheme isEqual:@"http"] || [scheme isEqual:@"https"]) {
-            if (![rest hasPrefix:@"//"]) return ShellSearchKind(text, url);
+            if (![rest hasPrefix:@"//"]) return password ? ShellInputEmpty : ShellSearchKind(text, url);
             NSURL *parsed = ShellParseURL(text);
             NSString *host = parsed.host;
             if (!parsed || !host.length || [host rangeOfString:@" "].location != NSNotFound ||
                 (!ShellValidHostName(host) && ![host containsString:@":"] &&
                  inet_pton(AF_INET, host.UTF8String ?: "", &(struct in_addr){0}) != 1))
-                return ShellSearchKind(text, url);
+                return password ? ShellInputEmpty : ShellSearchKind(text, url);
             if (url) *url = parsed;
             return ShellInputURL;
         }
@@ -147,7 +174,7 @@ __attribute__((unused)) static ShellInputKind ShellClassifyInput(NSString *raw, 
     if (!authority.length || [authority containsString:@"@"]) return ShellSearchKind(text, url);
 
     NSString *host = authority, *port = nil;
-    BOOL ipv6 = NO;
+    BOOL ipv6 = NO, hasPort = NO;
     if ([authority hasPrefix:@"["]) {
         NSRange close = [authority rangeOfString:@"]"];
         if (close.location == NSNotFound) return ShellSearchKind(text, url);
@@ -170,6 +197,7 @@ __attribute__((unused)) static ShellInputKind ShellClassifyInput(NSString *raw, 
     if (port) {
         // url_fixer.cc HasPort: digits only, at most 65535.
         if (!ShellAllDigits(port) || port.length > 5 || port.intValue < 1 || port.intValue > 65535) return ShellSearchKind(text, url);
+        hasPort = YES;  // "intranet:80" is a URL even though the port is dropped.
         if (port.intValue == 80) port = nil;  // The default port is dropped by canonicalization.
     }
     while ([host hasSuffix:@"."] && host.length > 1) host = [host substringToIndex:host.length - 1];
@@ -199,7 +227,7 @@ __attribute__((unused)) static ShellInputKind ShellClassifyInput(NSString *raw, 
             BOOL known = labels.count > 1 && ShellKnownTLD(labels.lastObject);
             BOOL localhost = [host isEqual:@"localhost"] || [host hasSuffix:@".localhost"];
             // has_known_tld || DomainIs("localhost") || has_port() → URL
-            isURL = known || localhost || port != nil;
+            isURL = known || localhost || hasPort;
         }
         // ShouldUpgradeToHttps: never IP addresses, non-unique hostnames or
         // non-default ports. A host without a known TLD is non-unique.
@@ -245,12 +273,8 @@ __attribute__((unused)) static BOOL ShellHTTPSFallbackError(NSError *error) {
         case NSURLErrorServerCertificateUntrusted:
         case NSURLErrorServerCertificateHasUnknownRoot:
         case NSURLErrorServerCertificateNotYetValid:
-        case NSURLErrorClientCertificateRejected:
-        case NSURLErrorClientCertificateRequired:
         case NSURLErrorNetworkConnectionLost:
         case NSURLErrorTimedOut:
-        case NSURLErrorBadServerResponse:
-        case NSURLErrorCannotParseResponse:
             return YES;
         default:
             return NO;

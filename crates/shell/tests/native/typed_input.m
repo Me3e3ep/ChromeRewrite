@@ -44,6 +44,11 @@ int main(void) {
     row(@"[::1]", U, @"http://[::1]/", nil);
     row(@"[::1]:8080/x", U, @"http://[::1]:8080/x", nil);
     row(@"intranet:8080", U, @"http://intranet:8080/", nil);
+    row(@"intranet:80", U, @"http://intranet/", nil);  // has_port, then canonicalized away
+    row(@"localhost.", U, @"http://localhost/", nil);
+    row(@"foo_bar.example.com", U, @"https://foo_bar.example.com/", @"http://foo_bar.example.com/");
+    // A non-default port is never upgraded, 443 included (ShouldUpgradeToHttps).
+    row(@"example.com:443", U, @"http://example.com:443/", nil);
     row(@"intranet/", U, @"http://intranet/", nil);
     row(@"node.js/", U, @"http://node.js/", nil);
     // Known TLDs: https first, then http after a connection or TLS failure.
@@ -62,6 +67,14 @@ int main(void) {
     row(@"42", S, q(@"42"), nil);
     row(@"300.1.1.1", S, q(@"300.1.1.1"), nil);
     row(@"user@example.com", S, q(@"user%40example.com"), nil);
+    // A password is never sent to search: "user:password@host" is an address.
+    row(@"user:secret@example.com", U, @"https://user:secret@example.com", @"http://user:secret@example.com");
+    row(@"user:secret@example.com/a?b", U, @"https://user:secret@example.com/a?b", @"http://user:secret@example.com/a?b");
+    row(@"user:secret@intranet", U, @"http://user:secret@intranet", nil);
+    row(@"user:secret@localhost:8000/x", U, @"http://user:secret@localhost:8000/x", nil);
+    row(@"user:secret@exa mple.com", E, nil, nil);
+    row(@"http://user:secret@exa mple.com", E, nil, nil);
+    row(@"http:user:secret@example.com", E, nil, nil);
     row(@"note:remember", S, q(@"note%3Aremember"), nil);
     row(@"localhost:99999", S, q(@"localhost%3A99999"), nil);
     row(@"example.com is down", S, q(@"example.com+is+down"), nil);
@@ -72,6 +85,9 @@ int main(void) {
     row(@"HTTP://localhost:8000/a", U, @"HTTP://localhost:8000/a", nil);
     row(@"https://example.com/a b", U, @"https://example.com/a%20b", nil);
     row(@"http://[::1]:8080/", U, @"http://[::1]:8080/", nil);
+    row(@"http://foo_bar.example.com/", U, @"http://foo_bar.example.com/", nil);
+    row(@"http://localhost.", U, @"http://localhost.", nil);
+    row(@"http://user:secret@example.com/", U, @"http://user:secret@example.com/", nil);
     row(@"http://exa mple.com", S, q(@"http%3A%2F%2Fexa+mple.com"), nil);
     row(@"http:example.com", S, q(@"http%3Aexample.com"), nil);
     // Local and empty input is left to the host.
@@ -95,16 +111,19 @@ int main(void) {
     // Fallback errors: connection and TLS failures only.
     NSError *(^err)(NSInteger) = ^(NSInteger code) { return [NSError errorWithDomain:NSURLErrorDomain code:code userInfo:nil]; };
     for (NSNumber *code in @[@(NSURLErrorCannotConnectToHost), @(NSURLErrorSecureConnectionFailed),
-                              @(NSURLErrorServerCertificateUntrusted), @(NSURLErrorTimedOut)])
+                              @(NSURLErrorServerCertificateUntrusted), @(NSURLErrorTimedOut),
+                              @(NSURLErrorNetworkConnectionLost)])
         if (!ShellHTTPSFallbackError(err(code.integerValue))) { failures++; fprintf(stderr, "FAIL fallback %ld\n", code.longValue); }
     for (NSNumber *code in @[@(NSURLErrorCannotFindHost), @(NSURLErrorDNSLookupFailed), @(NSURLErrorNotConnectedToInternet),
-                              @(NSURLErrorCancelled), @(NSURLErrorBadURL)])
+                              @(NSURLErrorCancelled), @(NSURLErrorBadURL), @(NSURLErrorClientCertificateRequired),
+                              @(NSURLErrorClientCertificateRejected), @(NSURLErrorBadServerResponse),
+                              @(NSURLErrorCannotParseResponse), @(NSURLErrorHTTPTooManyRedirects)])
         if (ShellHTTPSFallbackError(err(code.integerValue))) { failures++; fprintf(stderr, "FAIL no fallback %ld\n", code.longValue); }
     if (ShellHTTPSFallbackError([NSError errorWithDomain:@"WebKitErrorDomain" code:102 userInfo:nil])) failures++;
     if (!ShellCertificateError(err(NSURLErrorServerCertificateHasUnknownRoot)) ||
         ShellCertificateError(err(NSURLErrorSecureConnectionFailed))) { failures++; fprintf(stderr, "FAIL certificate errors\n"); }
     if (!ShellKnownTLD(@"com") || !ShellKnownTLD(@"py") || ShellKnownTLD(@"js") || ShellKnownTLD(@"local") ||
-        !ShellKnownTLD(@"xn--p1ai") || !ShellKnownTLD(@"COM")) { failures++; fprintf(stderr, "FAIL known TLDs\n"); }
+        !ShellKnownTLD(@"xn--p1ai") || !ShellKnownTLD(@"COM") || !ShellKnownTLD(@"kids") || ShellKnownTLD(@"afamilycompany")) { failures++; fprintf(stderr, "FAIL known TLDs\n"); }
 
     if (failures) { fprintf(stderr, "%d typed input rows failed\n", failures); return 1; }
     puts("Typed input classification and search encoding checks passed");

@@ -38,6 +38,9 @@ ShellSecurityLevel ShellSecurityLevelFor(NSString *url, NSString *state, BOOL ce
 // Set by the host for the selected page before apply: when its error page is
 // for a certificate failure. Shows the red "Not secure" chip.
 @property(nonatomic) BOOL certificateError;
+// The address the selected page's error page shows, or nil. A failed load
+// leaves the tab's address unchanged, so the chip classifies this instead.
+@property(nonatomic,copy) NSString *errorURL;
 @property(nonatomic,readonly) ShellSecurityLevel securityLevel;
 @property(nonatomic,strong) id navigationObserver;
 @property(nonatomic,copy) void (^stopNavigation)(void);

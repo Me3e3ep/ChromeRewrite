@@ -101,16 +101,19 @@ void user_notice(const char *message) {
 @property BOOL observingLoading, recheckMedia;
 @property(nonatomic, strong) NSView *view;
 @property(nonatomic, copy) NSString *address;
-// The http address to try if this typed https upgrade fails to connect.
+// HTTPS-Upgrades (TypedInput.h): the http address a typed https upgrade
+// falls back to, held only for the navigation loadRequest: returned for it.
+// Any other navigation, a redirect, a commit or a failure consumes it.
 @property(nonatomic, copy) NSURL *httpFallback;
+@property(nonatomic, strong) WKNavigation *fallbackNavigation;
+// After a fallback, the upgraded and http addresses, so that reloading the
+// http error page tries https again.
+@property(nonatomic, copy) NSURL *upgradedURL, *downgradedURL;
 // The error page is for a certificate failure: the red "Not secure" chip.
 @property BOOL certificateError;
+- (void)loadTyped:(NSURL *)url fallback:(NSURL *)fallback;
 @end
 
-// Typed bare hosts are upgraded to https (TypedInput.h). webURL records the
-// http fallback here, keyed by the https address; the first navigation to
-// start with that address claims it, so only the typed load can fall back.
-static NSMutableDictionary<NSString *, NSURL *> *httpFallbacks;
 static NSUInteger httpFallbackCount;  // For the smoke test.
 
 // Load IDs are unique across all windows. Closing a page removes the only
@@ -179,13 +182,27 @@ static BOOL ignoredFailure(NSError *error);
         if (smoke && visit) checkSmoke(self, title);
     });
 }
-- (void)webView:(WKWebView *)web didStartProvisionalNavigation:(WKNavigation *)navigation {
-    NSString *key = web.URL.absoluteString;
-    self.httpFallback = key ? httpFallbacks[key] : nil;
-    if (key) [httpFallbacks removeObjectForKey:key];
+// A typed address. A fallback is kept only for the navigation started here,
+// so a same-document load, a link or a rewritten URL cannot claim another's.
+- (void)loadTyped:(NSURL *)url fallback:(NSURL *)fallback {
+    if (![self.view isKindOfClass:WKWebView.class]) return;
+    WKNavigation *navigation = [(WKWebView *)self.view loadRequest:[NSURLRequest requestWithURL:url]];
+    self.httpFallback = navigation ? fallback : nil;
+    self.fallbackNavigation = self.httpFallback ? navigation : nil;
+    self.upgradedURL = self.downgradedURL = nil;
+}
+- (void)dropFallback {
+    self.httpFallback = nil;
+    self.fallbackNavigation = nil;
+}
+// https answered, so it worked: a redirect target that then fails is not
+// retried over http (HttpsUpgradesInterceptor falls back only on network errors).
+- (void)webView:(WKWebView *)web didReceiveServerRedirectForProvisionalNavigation:(WKNavigation *)navigation {
+    if (navigation == self.fallbackNavigation) [self dropFallback];
 }
 - (void)webView:(WKWebView *)web didCommitNavigation:(WKNavigation *)navigation {
-    self.httpFallback = nil;
+    [self dropFallback];
+    self.upgradedURL = self.downgradedURL = nil;
     [self.sitePopup close];
     if (self.playbackSuspended) {
         [web setAllMediaPlaybackSuspended:NO completionHandler:nil];
@@ -216,26 +233,30 @@ static BOOL ignoredFailure(NSError *error) {
 }
 - (void)webView:(WKWebView *)web didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     if (TransferInterrupted(self, error) || ignoredFailure(error)) return;
-    // HTTPS-Upgrades: a connection or TLS failure retries the typed address
-    // over http. HTTP responses of any status never reach this callback.
-    NSURL *fallback = self.httpFallback;
-    self.httpFallback = nil;
+    // HTTPS-Upgrades: a connection or TLS failure of the typed upgrade retries
+    // it over http. HTTP responses of any status never reach this callback.
+    NSURL *fallback = navigation && navigation == self.fallbackNavigation ? self.httpFallback : nil;
+    if (navigation == self.fallbackNavigation) [self dropFallback];
     if (fallback && ShellHTTPSFallbackError(error)) {
         httpFallbackCount++;
-        [web loadRequest:[NSURLRequest requestWithURL:fallback]];
+        NSURL *upgraded = error.userInfo[NSURLErrorFailingURLErrorKey];
+        [self loadTyped:fallback fallback:nil];
+        self.upgradedURL = [upgraded isKindOfClass:NSURL.class] ? upgraded : nil;
+        self.downgradedURL = self.upgradedURL ? fallback : nil;
         return;
     }
-    self.certificateError = ShellCertificateError(error);
+    BOOL certificate = ShellCertificateError(error);
     NSURL *url = error.userInfo[NSURLErrorFailingURLErrorKey];
     if (![url isKindOfClass:NSURL.class]) url = [NSURL URLWithString:error.userInfo[NSURLErrorFailingURLStringErrorKey] ?: self.address];
     ErrorPage *overlay = ErrorPageForFailure(error, url ?: web.URL);
     overlay.beforeCommit = YES;
     [self showError:overlay];
+    self.certificateError = certificate;  // showError: resets it.
 }
 - (void)webView:(WKWebView *)web didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     if (ignoredFailure(error)) return;
-    self.certificateError = ShellCertificateError(error);
     [self showError:ErrorPageForFailure(error, web.URL)];
+    self.certificateError = ShellCertificateError(error);  // showError: resets it.
 }
 // Keep the view. WebKit keeps the back/forward list and relaunches on reload.
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)web {
@@ -270,6 +291,11 @@ static BOOL ignoredFailure(NSError *error) {
     ErrorPage *overlay = self.errorPage;
     if (!overlay || ![self.view isKindOfClass:WKWebView.class]) return;
     WKWebView *web = (WKWebView *)self.view;
+    // The http fallback failed too: start again from the https address.
+    if (overlay.beforeCommit && self.upgradedURL && [overlay.failedURL isEqual:self.downgradedURL]) {
+        [self loadTyped:self.upgradedURL fallback:self.downgradedURL];
+        return;
+    }
     if (overlay.beforeCommit && overlay.failedURL) [web loadRequest:[NSURLRequest requestWithURL:overlay.failedURL]];
     else [web reload];
 }
@@ -315,15 +341,12 @@ static BOOL ignoredFailure(NSError *error) {
 @end
 
 // Typed text to an address, as Chrome's omnibox classifies it (TypedInput.h).
-static NSURL *webURL(NSString *input) {
-    NSURL *url = nil, *fallback = nil;
-    ShellInputKind kind = ShellClassifyInput(input, &url, &fallback);
+// A typed https upgrade also returns its http fallback (see loadTyped:).
+static NSURL *webURL(NSString *input, NSURL **fallback) {
+    NSURL *url = nil, *http = nil;
+    ShellInputKind kind = ShellClassifyInput(input, &url, &http);
+    if (fallback) *fallback = http;
     if (kind != ShellInputURL && kind != ShellInputSearch) return nil;
-    if (fallback && url.absoluteString) {
-        if (!httpFallbacks) httpFallbacks = [NSMutableDictionary dictionary];
-        if (httpFallbacks.count >= 16) [httpFallbacks removeAllObjects];
-        httpFallbacks[url.absoluteString] = fallback;
-    }
     return url;
 }
 
@@ -466,9 +489,9 @@ void page_open(uint64_t tab, uint64_t load, const char *raw) {
         [web loadHTMLString:@"<title>Offline test</title><div contenteditable=true id=prompt-textarea>Offline draft</div>" baseURL:[NSURL URLWithString:@"https://chatgpt.com/c/offline-test"]];
         return;
     }
-    NSURL *url = webURL(text);
+    NSURL *fallback = nil, *url = webURL(text, &fallback);
     if (!url) { [page fail:@"Enter an HTTP or HTTPS address, or open a local PDF."]; return; }
-    [web loadRequest:[NSURLRequest requestWithURL:url]];
+    [page loadTyped:url fallback:fallback];
 }
 
 static BOOL sameFile(ReadingPosition a, ReadingPosition b) {
@@ -708,7 +731,7 @@ void page_navigate(uint64_t tab, uint64_t from, uint64_t to, const char *raw) {
     BrowserPage *page = pages[@(from)];
     NSString *text = [@(raw) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     BOOL local = [text hasPrefix:@"/"] || [text hasPrefix:@"file:"] || [text isEqual:@"about:blank"] || !text.length;
-    NSURL *url = local ? nil : webURL(text);
+    NSURL *fallback = nil, *url = local ? nil : webURL(text, &fallback);
     BOOL offline = smoke && !loopbackFixture(text) && ![text hasPrefix:@"https://reader.invalid/"];
     if (!url || offline || page.tab != tab || ![page.view isKindOfClass:WKWebView.class]) {
         page_close(from);
@@ -732,7 +755,7 @@ void page_navigate(uint64_t tab, uint64_t from, uint64_t to, const char *raw) {
                 responseHTMLString:@"<!doctype html><title>Reading</title><article style='height:5000px'>Study</article>"];
         return;
     }
-    [web loadRequest:[NSURLRequest requestWithURL:url]];
+    [page loadTyped:url fallback:fallback];
 }
 
 void page_control(uint64_t load, int action) {
@@ -866,6 +889,7 @@ void present_window(const char *snapshot, uint64_t load) {
     bindNavigation(shell,pages[@(load)]);
     // apply: stashes the previous tab's Find bar while its view is still bound.
     BrowserPage *selectedPage = pages[@(load)];
+    shell.errorURL = selectedPage.errorPage.failedURL.absoluteString;
     shell.certificateError = selectedPage.errorPage && selectedPage.certificateError;
     [shell apply:parts];
     [shell layoutSubtreeIfNeeded];

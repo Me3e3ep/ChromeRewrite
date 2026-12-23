@@ -88,6 +88,9 @@ int main(void) {
     [s showFindResult:3 total:2000];
     assert([s.findStatus.stringValue hasSuffix:@"+"] && s.findStatus.toolTip.length);
     [s setFindLimitReached:NO];
+    // The active match is outside the counted text: the total alone.
+    [s showFindResult:0 total:2];
+    assert([s.findStatus.stringValue isEqual:@"2"] && [s.findStatus.accessibilityLabel isEqual:@"2 results"] && buttons[1].enabled);
     [s runFind:0];
     assert([s.findStatus.stringValue isEqual:@"1/4"]);
 
@@ -183,6 +186,27 @@ int main(void) {
     assert(s.securityLevel==ShellSecurityDangerous && [s.siteButton.title hasSuffix:@"Not secure"]);
     s.certificateError=NO;
     assert(s.securityLevel==ShellSecurityNone);
+    // A bad-certificate link from an http page: the tab keeps its http address,
+    // so the chip classifies the error page's address.
+    s.errorURL=@"https://expired.example/";
+    s.certificateError=YES;
+    [s apply:snapshot(@"1",httpTabs)];
+    assert(s.securityLevel==ShellSecurityDangerous);
+    // Any other error page, even for http, is not "Not secure".
+    s.errorURL=@"http://neverssl.example/";
+    s.certificateError=NO;
+    [s apply:snapshot(@"1",httpTabs)];
+    assert(s.securityLevel==ShellSecurityNone);
+    s.errorURL=nil;
+    [s apply:snapshot(@"1",httpTabs)];
+    assert(s.securityLevel==ShellSecurityWarning);
+    // A password is never kept as a session search (or offered as one).
+    s.address.stringValue=@"user:secret@intranet";
+    [s navigate:nil];
+    assert(![s.sessionSearches containsObject:@"user:secret@intranet"]);
+    s.address.stringValue=@"synthetic words";
+    [s navigate:nil];
+    assert([s.sessionSearches containsObject:@"synthetic words"]);
     // The new-tab page keeps the "G".
     [s apply:snapshot(@"2",@[@[@"2",@"about:blank"]])];
     assert([s.siteButton.title isEqual:@"G"] && s.securityLevel==ShellSecurityNone);

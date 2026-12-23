@@ -2,8 +2,11 @@
 // server stands in for every site; no real host is contacted.
 //   finishSmoke → LinkSmokeOnce → TypedSmokeOnce
 // 110 search encoding, 111 localhost:PORT, 112 refused https falls back,
-// 113 TLS failure falls back, 114 a link to a failing https address never
-// falls back, 115 loopback http shows no "Not secure", 119 setup.
+// 113 TLS failure falls back, 114 a link to the same failing https address
+// never falls back, 115 loopback http shows no "Not secure", 116 a URL WebKit
+// rewrites still falls back, 117 a redirect drops the fallback, 118 the red
+// chip from a certificate failure, 120 Reload after both fail tries https
+// again, 119 setup.
 
 // While set, the generic page check (checkSmoke) ignores this stage's pages.
 static BOOL typedTest;
@@ -37,9 +40,14 @@ static BOOL typedLoaded(ShellView *shell, NSString *address) {
         [web.URL.absoluteString isEqual:address] && page.finished;
 }
 
+static void TypedRewritten(ShellView *shell, int server, uint16_t port, uint16_t refused);
+static void TypedRedirect(ShellView *shell, int server, uint16_t port, uint16_t refused);
+static void TypedCertificate(ShellView *shell, int server, uint16_t port, uint16_t refused);
+static void TypedReload(ShellView *shell, int server, uint16_t port, uint16_t refused);
+
 static void TypedSmoke(ShellView *shell) {
     typedTest = YES;
-    NSString *search = webURL(@"what is c++").absoluteString;
+    NSString *search = webURL(@"what is c++", NULL).absoluteString;
     if (![search isEqual:@"https://www.google.com/search?q=what+is+c%2B%2B"]) { typedFail(110, search ?: @"nil"); return; }
     int server = fixtureListen(0), dead = fixtureListen(0);
     uint16_t port = fixturePort(server), refused = fixturePort(dead);
@@ -67,10 +75,11 @@ static void TypedSmoke(ShellView *shell) {
           if (httpFallbackCount != 2) { typedFail(113, @"loaded without trying https"); return; }
           ShellTypedInputHTTPSPortForTesting = 0;
           if (shell.securityLevel != ShellSecurityNone) { typedFail(115, @"127.0.0.1 shows Not secure"); return; }
-          // A page-initiated https load that fails shows its error page.
+          // A page-initiated load of the very https address the typed load
+          // just tried shows its error page: the record was consumed.
           BrowserPage *page = typedPage(shell);
           WKWebView *web = (WKWebView *)page.view;
-          NSString *link = [NSString stringWithFormat:@"https://127.0.0.1:%u/link", refused];
+          NSString *link = [NSString stringWithFormat:@"https://127.0.0.1:%u/tls", port];
           [web evaluateJavaScript:[NSString stringWithFormat:@"location.href='%@'", link] completionHandler:nil];
           typedWait(^BOOL { return typedPage(shell).errorPage != nil; }, 10, 114, @"link error page", ^{
             BrowserPage *now = typedPage(shell);
@@ -78,14 +87,114 @@ static void TypedSmoke(ShellView *shell) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
               BrowserPage *later = typedPage(shell);
               // Still the error page: no http retry was made for the link.
-              if (!later.errorPage || httpFallbackCount != 2 || [((WKWebView *)later.view).URL.path isEqual:@"/link"]) { typedFail(114, @"link fell back to http"); return; }
-              close(server);
-              typedTest = NO;
-              puts("Typed address checks passed: c++ encoding, localhost:PORT, refused and TLS https fallback, no link fallback");
-              finishSmoke(0);
+              if (!later.errorPage || httpFallbackCount != 2 || ![later.errorPage.failedURL.absoluteString isEqual:link]) { typedFail(114, @"link fell back to http"); return; }
+              if (shell.securityLevel != ShellSecurityNone) { typedFail(118, @"TLS failure page shows Not secure"); return; }
+              TypedRewritten(shell, server, port, refused);
             });
           });
         });
+      });
+    });
+}
+
+// The selected page committed http://127.0.0.1:PORT<path> with no error page.
+static BOOL typedLoadedPath(ShellView *shell, uint16_t port, NSString *path) {
+    BrowserPage *page = typedPage(shell);
+    WKWebView *web = (WKWebView *)page.view;
+    return [web isKindOfClass:WKWebView.class] && !web.loading && !page.errorPage && page.finished &&
+        [web.URL.scheme isEqual:@"http"] && web.URL.port.intValue == port && [web.URL.path isEqual:path];
+}
+
+// WebKit normalizes these addresses before they start, so a record keyed by
+// address would miss them. The fallback follows the navigation instead.
+static void TypedRewritten(ShellView *shell, int server, uint16_t port, uint16_t refused) {
+    ShellTypedInputHTTPSPortForTesting = refused;
+    navigate(shell, [NSString stringWithFormat:@"127.0.0.1:%u/a/../dots", port]);
+    typedWait(^BOOL { return typedLoadedPath(shell, port, @"/dots"); }, 10, 116, @"dot segments fallback", ^{
+      if (httpFallbackCount != 3) { typedFail(116, @"dot segments loaded without trying https"); return; }
+      navigate(shell, [NSString stringWithFormat:@"127.0.0.1:%u/q?x=it's", port]);
+      typedWait(^BOOL { return typedLoadedPath(shell, port, @"/q"); }, 10, 116, @"quote fallback", ^{
+        if (httpFallbackCount != 4) { typedFail(116, @"quote loaded without trying https"); return; }
+        if (typedPage(shell).fallbackNavigation) { typedFail(116, @"record kept after commit"); return; }
+        TypedRedirect(shell, server, port, refused);
+      });
+    });
+}
+
+// https answered with a redirect: a failure after it is not retried over
+// http. The https port accepts and never answers, so the upgrade stays
+// pending while the redirect and failure callbacks are delivered as WebKit
+// would deliver them; a trusted TLS server is not available offline.
+static void TypedRedirect(ShellView *shell, int server, uint16_t port, uint16_t refused) {
+    int silent = fixtureListen(0);
+    uint16_t silentPort = fixturePort(silent);
+    if (silent < 0 || !silentPort) { typedFail(119, @"no silent port"); return; }
+    ShellTypedInputHTTPSPortForTesting = silentPort;
+    navigate(shell, [NSString stringWithFormat:@"127.0.0.1:%u/redirect", port]);
+    typedWait(^BOOL { return typedPage(shell).fallbackNavigation != nil; }, 10, 117, @"pending upgrade", ^{
+      BrowserPage *page = typedPage(shell);
+      WKWebView *web = (WKWebView *)page.view;
+      WKNavigation *upgrade = page.fallbackNavigation;
+      // Another navigation's callbacks never touch this record.
+      [page webView:web didReceiveServerRedirectForProvisionalNavigation:(WKNavigation *)[NSObject new]];
+      if (page.fallbackNavigation != upgrade || !page.httpFallback) { typedFail(117, @"record dropped by another navigation"); return; }
+      [page webView:web didReceiveServerRedirectForProvisionalNavigation:upgrade];
+      if (page.fallbackNavigation || page.httpFallback) { typedFail(117, @"redirect kept the fallback"); return; }
+      NSURL *target = [NSURL URLWithString:@"https://127.0.0.1/redirected"];
+      [page webView:web didFailProvisionalNavigation:upgrade withError:[NSError errorWithDomain:NSURLErrorDomain
+          code:NSURLErrorCannotConnectToHost userInfo:@{NSURLErrorFailingURLErrorKey:target}]];
+      if (httpFallbackCount != 4 || !page.errorPage) { typedFail(117, @"redirect target fell back to http"); return; }
+      [web stopLoading];
+      ShellTypedInputHTTPSPortForTesting = 0;
+      close(silent);
+      TypedCertificate(shell, server, port, refused);
+    });
+}
+
+// A certificate failure from an http page shows the red chip: the navigation
+// delegate sets the flag after showError: and the chip classifies the error
+// page's https address, since the tab keeps its http one. Offline, the
+// failure is WebKit's error for an untrusted certificate, delivered to the
+// delegate.
+static void TypedCertificate(ShellView *shell, int server, uint16_t port, uint16_t refused) {
+    navigate(shell, [NSString stringWithFormat:@"127.0.0.1:%u/cert", port]);
+    typedWait(^BOOL { return typedLoadedPath(shell, port, @"/cert"); }, 10, 118, @"http page", ^{
+      BrowserPage *page = typedPage(shell);
+      WKWebView *web = (WKWebView *)page.view;
+      NSURL *bad = [NSURL URLWithString:[NSString stringWithFormat:@"https://127.0.0.1:%u/cert", refused]];
+      [page webView:web didFailProvisionalNavigation:nil withError:[NSError errorWithDomain:NSURLErrorDomain
+          code:NSURLErrorServerCertificateUntrusted userInfo:@{NSURLErrorFailingURLErrorKey:bad}]];
+      if (!page.errorPage || !page.certificateError) { typedFail(118, @"certificate flag lost"); return; }
+      typedWait(^BOOL { return shell.securityLevel == ShellSecurityDangerous; }, 10, 118, @"red Not secure chip", ^{
+        if (![shell.siteButton.title hasSuffix:@"Not secure"]) { typedFail(118, @"chip label"); return; }
+        TypedReload(shell, server, port, refused);
+      });
+    });
+}
+
+// https and http both refused: Reload starts again from https.
+static void TypedReload(ShellView *shell, int server, uint16_t port, uint16_t refused) {
+    int dead = fixtureListen(0);
+    uint16_t deadPort = fixturePort(dead);
+    close(dead);
+    if (!deadPort) { typedFail(119, @"no second refused port"); return; }
+    ShellTypedInputHTTPSPortForTesting = refused;
+    NSString *http = [NSString stringWithFormat:@"http://127.0.0.1:%u/both", deadPort];
+    navigate(shell, [NSString stringWithFormat:@"127.0.0.1:%u/both", deadPort]);
+    BOOL (^failedHTTP)(void) = ^BOOL {
+        BrowserPage *page = typedPage(shell);
+        return page.errorPage && [page.errorPage.failedURL.absoluteString isEqual:http];
+    };
+    typedWait(^BOOL { return failedHTTP() && httpFallbackCount == 5; }, 10, 120, @"both refused", ^{
+      if (shell.securityLevel != ShellSecurityNone) { typedFail(120, @"error page shows Not secure"); return; }
+      page_control(typedPage(shell).load, 0);
+      typedWait(^BOOL { return failedHTTP() && httpFallbackCount == 6; }, 10, 120, @"Reload tried https", ^{
+        ShellTypedInputHTTPSPortForTesting = 0;
+        close(server);
+        typedTest = NO;
+        puts("Typed address checks passed: c++ encoding, localhost:PORT, refused and TLS https fallback, "
+             "no link fallback, rewritten URLs, redirect, red chip, Reload retries https");
+        finishSmoke(0);
       });
     });
 }

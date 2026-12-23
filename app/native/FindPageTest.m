@@ -94,10 +94,85 @@ int main(void) {
     assert(find(@"FOX",0,&count)>=1 && count==4);
     assert(find(@"quick brown",0,&count)==1 && count==1);
     assert(find(@"wolf",0,&count)==0 && count==0);
+    // Repeating a query (typing, or restoring a tab's Find bar) keeps the
+    // active match instead of moving past it.
+    NSInteger was=find(@"fox",0,&count), moved=find(@"fox",1,&count);
+    assert(was>=1 && moved==was%4+1 && count==4);
+    assert(find(@"fox",0,&count)==moved && count==4);
+    assert(find(@"fox",0,&count)==moved && count==4);
+
+    // WebKit's own matching decides the expected counts (checked 2026-12-23):
+    // accents, quotes and compatibility forms, text fields, a same-origin
+    // frame searched after the page, and no closed <details>.
+    void (^load)(NSString *)=^(NSString *html) {
+        [page loadHTMLString:html baseURL:nil];
+        assert(waitFor(^BOOL{return !page.loading;}));
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode,0.3,false);
+    };
+    void (^unselect)(void)=^{
+        __block BOOL d=NO;
+        [page evaluateJavaScript:@"getSelection().removeAllRanges(); for (const f of document.querySelectorAll('iframe')) f.contentDocument.getSelection().removeAllRanges()"
+               completionHandler:^(id v, NSError *e){d=YES;}];
+        assert(waitFor(^BOOL{return d;}));
+    };
+    NSInteger (^webkitCount)(NSString *)=^NSInteger(NSString *q) {
+        WKFindConfiguration *c=[WKFindConfiguration new]; c.caseSensitive=NO; c.wraps=NO;
+        unselect();
+        NSInteger n=0;
+        for (;n<50;n++) {
+            __block BOOL done=NO, hit=NO;
+            [page findString:q withConfiguration:c completionHandler:^(WKFindResult *r){hit=r.matchFound; done=YES;}];
+            assert(waitFor(^BOOL{return done;}));
+            if (!hit) break;
+        }
+        unselect();
+        return n;
+    };
+    load(@"<html><body><p>A café cafe CAFÉ</p><p>it\u2019s it's</p><p>\uFB01ne fine</p>"
+        "<input value='needle in input'><textarea>needle area</textarea><input type=password value=needle>"
+        "<iframe srcdoc='<p>needle frame</p>'></iframe><details><summary>sum</summary>needle closed</details>"
+        "<p>needle main</p></body></html>");
+    NSMutableDictionary *counted=[NSMutableDictionary dictionary];
+    for (NSString *q in @[@"cafe",@"café",@"it's",@"it\u2019s",@"fine",@"needle"]) {
+        NSInteger expected=webkitCount(q);
+        counted[q]=@(expected);
+        // Next visits every match once, in order, with the right total. WebKit
+        // may start in the frame it last matched in, so the cycle is checked
+        // from wherever the first search lands.
+        NSInteger start=find(q,0,&count);
+        for (NSInteger i=1;i<=expected;i++) {
+            NSInteger want=(start-1+i)%expected+1, o=find(q,1,&count);
+            if (start<1 || o!=want || count!=expected) {
+                fprintf(stderr,"%s: %ld/%ld, want %ld/%ld\n",q.UTF8String,(long)o,(long)count,(long)want,(long)expected); assert(0);
+            }
+        }
+    }
+    // WebKit itself: an unaccented query finds accented text, not the reverse;
+    // two fields, the page and the frame, but no password field or closed <details>.
+    assert([counted[@"cafe"] isEqual:@3] && [counted[@"café"] isEqual:@2] && [counted[@"it's"] isEqual:@2] &&
+           [counted[@"fine"] isEqual:@2] && [counted[@"needle"] isEqual:@4]);
+
+    // Linear in the page: a 2.8 MB page with long whitespace runs. The limit is
+    // generous; the old script took about 22 s here.
+    NSMutableString *big=[NSMutableString stringWithString:@"<html><body>"];
+    while (big.length<2800000) [big appendString:@"<p>lorem   ipsum \n dolor sit amet fox consectetur      adipiscing elit</p>"];
+    [big appendString:@"</body></html>"];
+    load(big);
+    NSDate *t0=[NSDate date];
+    NSInteger opened=find(@"fox",0,&count);
+    NSTimeInterval typed=-t0.timeIntervalSinceNow;
+    assert(opened==1 && count>30000);
+    NSInteger bigTotal=count;
+    t0=[NSDate date];
+    for (int i=0;i<10;i++) assert(find(@"fox",1,&count)==i+2 && count==bigTotal);
+    NSTimeInterval next=-t0.timeIntervalSinceNow;
+    fprintf(stderr,"2.8 MB page: count %.2f s, 10 x Next %.2f s\n",typed,next);
+    assert(typed<8 && next<8);
+
     // The page cannot observe the counting world.
     __block id leaked=@"unset";
-    [page evaluateJavaScript:@"typeof query" completionHandler:^(id v, NSError *e){leaked=v ?: @"error";}];
-    assert(waitFor(^BOOL{return ![leaked isEqual:@"unset"];}) && [leaked isEqual:@"undefined"]);
+    [page evaluateJavaScript:@"typeof query + typeof __chromeRewriteFind" completionHandler:^(id v, NSError *e){leaked=v ?: @"error";}];
+    assert(waitFor(^BOOL{return ![leaked isEqual:@"unset"];}) && [leaked isEqual:@"undefinedundefined"]);
     shell.findHandler(@"",2,^(NSInteger a, NSInteger b){});
     puts("WebKit and PDFKit Find counts passed");
  }

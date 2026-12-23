@@ -92,9 +92,11 @@ The shared interfaces are a first version. Engine-specific checkpoint encoding, 
 
 ## Check Find and typed addresses
 
-Typed text is classified as in Chrome. A bare domain with a known top-level domain tries HTTPS first and falls back to HTTP if the connection or TLS handshake fails. HTTP errors never trigger the fallback. `localhost`, `localhost:8000`, IP addresses, hosts with a port and `intranet/` load over HTTP. Anything with spaces, `3.14`, `node.js` and single words go to Google, with `+`, `&`, `#` and non-ASCII characters encoded. HTTP pages show a grey "Not secure" chip, and certificate errors show a red one. The Find bar shows Chrome's "n/m" match count, and each tab keeps its own Find bar.
+Typed text is classified as in Chrome. A bare domain with a known top-level domain tries HTTPS first and falls back to HTTP if the connection or TLS handshake fails. HTTP errors never trigger the fallback. `localhost`, `localhost:8000`, IP addresses, hosts with a port and `intranet/` load over HTTP. Anything with spaces, `3.14`, `node.js` and single words go to Google, with `+`, `&`, `#` and non-ASCII characters encoded. Text with a password, such as `user:password@host`, is always treated as an address and never sent to search. HTTP pages show a grey "Not secure" chip, and certificate errors show a red one. The Find bar shows Chrome's "n/m" match count, and each tab keeps its own Find bar.
 
-`cargo test --workspace` also builds `app/native/FindPageTest.m` (WebKit and PDFKit counts), `crates/shell/tests/native/find_bar.m` (count, icons, per-tab state and the security chip) and `crates/shell/tests/native/typed_input.m` (a table of typed inputs and search encodings). `--smoke-test` loads `localhost:PORT` and checks the HTTPS-to-HTTP fallback against a loopback server.
+The list of known top-level domains in `crates/shell/native/KnownTLDs.h` comes from the Public Suffix List, which is under the Mozilla Public License 2.0. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for its version and terms.
+
+`cargo test --workspace` also builds `app/native/FindPageTest.m` (WebKit and PDFKit counts), `crates/shell/tests/native/find_bar.m` (count, icons, per-tab state and the security chip) and `crates/shell/tests/native/typed_input.m` (a table of typed inputs and search encodings). `--smoke-test` loads `localhost:PORT` and checks the HTTPS-to-HTTP fallback against a loopback server, including addresses WebKit rewrites, a redirect, Reload after both fail and the red chip.
 
 ## Check tab movement in WebKit
 
