@@ -135,6 +135,9 @@ pub struct MemoryPolicy {
     pressure: Pressure,
     urgent_due: Option<Duration>,
     tried: HashSet<PageKey>,
+    // Offered before the untouched wait was over. Offered once more, as an
+    // untouched page, when it is.
+    early: HashSet<PageKey>,
     untouched_idle: Option<Duration>,
 }
 
@@ -145,6 +148,7 @@ impl Default for MemoryPolicy {
             pressure: Pressure::Normal,
             urgent_due: None,
             tried: HashSet::new(),
+            early: HashSet::new(),
             untouched_idle: UNTOUCHED_IDLE_THRESHOLD,
         }
     }
@@ -227,6 +231,7 @@ impl MemoryPolicy {
         if level == Pressure::Normal {
             self.urgent_due = None;
             self.tried.clear();
+            self.early.clear();
         } else {
             self.urgent_due = Some(now);
         }
@@ -235,8 +240,10 @@ impl MemoryPolicy {
     /// At most one page per pressure event, then one per `URGENT_INTERVAL`
     /// while pressure lasts. The longest hidden eligible page comes first.
     /// Each page is offered once per episode, so a page that cannot be
-    /// released does not block the next one. `exclude` lists pages the
-    /// caller is already releasing through `candidates`.
+    /// released does not block the next one. A page offered before
+    /// `untouched_urgent_due` is offered once more when it becomes due, so it
+    /// still gets its untouched check. `exclude` lists pages the caller is
+    /// already releasing through `candidates`.
     pub fn urgent_candidate(&mut self, now: Duration, exclude: &[PageKey]) -> Option<PageKey> {
         if self.pressure == Pressure::Normal || self.urgent_due.is_none_or(|due| now < due) {
             return None;
@@ -244,8 +251,16 @@ impl MemoryPolicy {
         let page = self
             .candidates_after(now, self.pressure.threshold())
             .into_iter()
-            .find(|page| !self.tried.contains(page) && !exclude.contains(page))?;
-        self.tried.insert(page.clone());
+            .find(|page| {
+                !self.tried.contains(page)
+                    && !exclude.contains(page)
+                    && !(self.early.contains(page) && !self.untouched_urgent_due(page, now))
+            })?;
+        if self.untouched_urgent_due(&page, now) {
+            self.tried.insert(page.clone());
+        } else {
+            self.early.insert(page.clone());
+        }
         self.urgent_due = Some(now + URGENT_INTERVAL);
         Some(page)
     }
@@ -291,6 +306,7 @@ impl IdlePolicy for MemoryPolicy {
             self.pages.remove(&page.tab);
         }
         self.tried.remove(page);
+        self.early.remove(page);
     }
 
     fn candidates(&self, now: Duration) -> Vec<PageKey> {

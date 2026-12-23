@@ -119,6 +119,35 @@ fn urgent_needs_pressure_and_ten_minutes_hidden() {
 }
 
 #[test]
+fn early_urgent_offer_still_gets_its_untouched_check() {
+    let mut policy = MemoryPolicy::new();
+    let (p, q) = (page(1, 1), page(2, 2));
+    let min = UNTOUCHED_URGENT_MIN.as_secs();
+    policy.observe(time(0), &p, false, &Activity::default());
+    policy.observe(time(5), &q, false, &Activity::default());
+    policy.set_pressure(Pressure::Critical, time(20));
+    // Offered early, as a passive page only, and refused.
+    assert_eq!(policy.urgent_candidate(time(20), &[]), Some(p.clone()));
+    policy.urgent_refused(time(20));
+    // It does not hold the slot: the next page gets it.
+    assert_eq!(policy.urgent_candidate(time(20), &[]), Some(q.clone()));
+    policy.urgent_refused(time(20));
+    assert_eq!(policy.urgent_candidate(time(min), &[]), None);
+    // Once ten minutes have passed, each is offered again as untouched.
+    assert_eq!(policy.urgent_candidate(time(min + 1), &[]), Some(p.clone()));
+    policy.urgent_refused(time(min + 1));
+    assert_eq!(policy.urgent_candidate(time(min + 1), &[]), None);
+    assert_eq!(policy.urgent_candidate(time(min + 6), &[]), Some(q.clone()));
+    policy.urgent_refused(time(min + 6));
+    // Then never again in this episode.
+    assert_eq!(policy.urgent_candidate(time(2 * min), &[]), None);
+    // A new episode starts over.
+    policy.set_pressure(Pressure::Normal, time(2 * min));
+    policy.set_pressure(Pressure::Critical, time(2 * min + 1));
+    assert_eq!(policy.urgent_candidate(time(2 * min + 1), &[]), Some(p));
+}
+
+#[test]
 fn busy_visible_replaced_and_unknown_pages_never_qualify() {
     let mut policy = MemoryPolicy::new();
     policy.set_untouched_idle(Some(time(60)));

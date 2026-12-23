@@ -35,7 +35,9 @@ confirms they have been hidden longer than both the pressure wait and
 `UNTOUCHED_URGENT_MIN` (10 minutes), or without pressure after
 `UNTOUCHED_IDLE_THRESHOLD`, which is None (off). They also stay loaded for
 `AUDIO_GRACE` (60 s) after the last observation that reported playback.
-Recheck `untouched_due` when the asynchronous probe returns.
+Recheck `untouched_due` when the asynchronous probe returns. A page the
+urgent slot offers before it is untouched-due is offered once more when it
+becomes due, so an early passive refusal does not skip its untouched check.
 
 Run `cargo test -p memory` and
 `cargo clippy -p memory --all-targets -- -D warnings`.
