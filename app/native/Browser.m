@@ -109,6 +109,7 @@ static NSMutableDictionary<NSString *, NSWindow *> *windows;
 static void checkSmoke(BrowserPage *page, NSString *title);
 static BOOL ignoredFailure(NSError *error);
 #import "Transfers.h"
+#import "PageCommands.h"
 #import "Links.h"
 
 @implementation BrowserPage
@@ -185,6 +186,7 @@ static BOOL ignoredFailure(NSError *error);
     [self stopBackup];
     self.playing = self.streaming = NO;
     self.address = web.URL.absoluteString ?: self.address;
+    PageZoomApply(self, web);
     [self publish:web.URL.host ?: @"Loading…" failed:NO];
 }
 - (void)webView:(WKWebView *)web didFinishNavigation:(WKNavigation *)navigation {
@@ -818,7 +820,7 @@ void present_window(const char *snapshot, uint64_t load) {
         w.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
         w.delegate = (id<NSWindowDelegate>)NSApp.delegate;
         w.contentView = [[ShellView alloc] initWithFrame:w.contentView.bounds];
-        [w center];
+        ShellPlaceNewWindow(w);
         windows[wid] = w;
     }
     ShellView *shell = (ShellView *)w.contentView;
@@ -862,7 +864,8 @@ void present_window(const char *snapshot, uint64_t load) {
         // otherwise the page and its last focused element.
         [shell restoreFocusForSelectedTab];
     }
-    w.title = @"Rust Browser";
+    // ShellView names the window after the selected tab.
+    shell.zoomPercent = PageZoomPercent(page);
     if (created && !smoke) [w makeKeyAndOrderFront:nil];
     if ([page.address isEqual:@"about:blank"] && !shell.address.currentEditor)
         shell.address.stringValue = @"";
@@ -1607,7 +1610,7 @@ static void checkPDF(ShellView *shell, NSView *original) {
     });
 }
 
-@interface BrowserHost : NSObject <NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate,WKNavigationDelegate,ShellMenuHost>
+@interface BrowserHost : NSObject <NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate,WKNavigationDelegate,ShellMenuHost,ShellPageCommands>
 @property(nonatomic, strong) WKWebView *fixture;
 @property(nonatomic, strong) QuitGuard *quitGuard;
 @property(nonatomic) BOOL smokeQuitWarning;
@@ -1743,7 +1746,16 @@ static void checkPDF(ShellView *shell, NSView *original) {
     if (smoke) self.smokeQuitWarning = warn;
     else [NSUserDefaults.standardUserDefaults setBool:warn forKey:@"WarnBeforeQuitting"];
 }
+// Page commands from the menu bar and the ⋮ menu (PageCommands.h).
+- (void)printPage:(id)sender { PageCommandRun(_cmd, PageSelectedIn(PageCommandShell())); }
+- (void)savePageAs:(id)sender { PageCommandRun(_cmd, PageSelectedIn(PageCommandShell())); }
+- (void)viewSource:(id)sender { PageCommandRun(_cmd, PageSelectedIn(PageCommandShell())); }
+- (void)developerTools:(id)sender { PageCommandRun(_cmd, PageSelectedIn(PageCommandShell())); }
+- (void)zoomIn:(id)sender { PageCommandRun(_cmd, PageSelectedIn(PageCommandShell())); }
+- (void)zoomOut:(id)sender { PageCommandRun(_cmd, PageSelectedIn(PageCommandShell())); }
+- (void)zoomReset:(id)sender { PageCommandRun(_cmd, PageSelectedIn(PageCommandShell())); }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (PageCommandHandles(item.action)) return PageCommandEnabled(item.action, PageSelectedIn(PageCommandShell()));
     if (item.action == @selector(toggleQuitWarning:))
         item.state = self.warnBeforeQuitting ? NSControlStateValueOn : NSControlStateValueOff;
     return YES;
@@ -1853,6 +1865,8 @@ int browser_run(ShellCommandSink sink, PageReport callback, bool (*refresh)(void
         draftAction = draft;
         pages = [NSMutableDictionary dictionary];
         windows = [NSMutableDictionary dictionary];
+        // Bookmarks bar and window frame. Tests keep them in memory.
+        if (!smoke) ShellUsePreferences(NSUserDefaults.standardUserDefaults);
         ShellSetCommandSink(enqueue);
         NSApplication *app = NSApplication.sharedApplication;
         __attribute__((objc_precise_lifetime)) BrowserHost *host = [BrowserHost new];

@@ -1,0 +1,446 @@
+// Page zoom, Print, Save Page As, View Source and Developer Tools for the
+// selected tab, and the page context-menu items for them. Imported once in
+// Browser.m before Links.h. The menu bar and the ⋮ menu send these commands
+// with a nil target (MainMenu.h, ShellMenus.h); BrowserHost forwards them here.
+//
+// Zoom follows Chrome (checked 2026-12-22): Blink's preset factors
+// (third_party/blink/common/page/page_zoom.cc) from 25 % to 500 %, remembered
+// per host and applied to every tab on that host (Chrome Help 96810).
+
+#pragma mark Zoom levels
+
+static const double PageZoomLevels[] = {0.25, 1/3.0, 0.5, 2/3.0, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25,
+                                        1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0};
+static const NSUInteger PageZoomLevelCount = sizeof(PageZoomLevels) / sizeof(PageZoomLevels[0]);
+static const double PageZoomEpsilon = 0.001;
+
+// The next preset above (+1) or below (−1) the current factor, which need
+// not be a preset itself. Returns the current factor at either end.
+static double PageZoomStep(double current, int direction) {
+    if (direction > 0) {
+        for (NSUInteger i = 0; i < PageZoomLevelCount; i++)
+            if (PageZoomLevels[i] > current + PageZoomEpsilon) return PageZoomLevels[i];
+    } else if (direction < 0) {
+        for (NSUInteger i = PageZoomLevelCount; i > 0; i--)
+            if (PageZoomLevels[i-1] < current - PageZoomEpsilon) return PageZoomLevels[i-1];
+    }
+    return current;
+}
+
+#pragma mark Per-host store
+
+// Bounded, most recent first. Only levels other than 100 % are kept.
+static const NSUInteger PageZoomMaxHosts = 200;
+static NSMutableArray<NSArray *> *pageZoomEntries;   // @[host, factor]
+static NSString *pageZoomDirectory;                  // Tests point this at a temporary directory.
+static BOOL pageZoomLoaded;
+
+// The private profile directory the coordinator created with mode 0700.
+// Smoke runs and an unexpected directory keep zoom levels in memory only.
+static NSString *PageZoomFile(void) {
+    NSString *dir = pageZoomDirectory;
+    if (!dir) {
+        if (smoke) return nil;
+        dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/ChromeRewrite"];
+    }
+    struct stat info;
+    if (lstat(dir.fileSystemRepresentation, &info) != 0 || !S_ISDIR(info.st_mode) ||
+        (info.st_mode & 077) || info.st_uid != getuid()) return nil;
+    return [dir stringByAppendingPathComponent:@"site-zoom.plist"];
+}
+static void PageZoomLoad(void) {
+    if (pageZoomLoaded) return;
+    pageZoomLoaded = YES;
+    pageZoomEntries = [NSMutableArray array];
+    NSString *file = PageZoomFile();
+    NSData *data = file ? [NSData dataWithContentsOfFile:file] : nil;
+    if (!data || data.length > 1024 * 1024) return;
+    id plist = [NSPropertyListSerialization propertyListWithData:data options:0 format:NULL error:nil];
+    NSArray *hosts = [plist isKindOfClass:NSDictionary.class] ? plist[@"hosts"] : nil;
+    if (![hosts isKindOfClass:NSArray.class]) return;
+    NSMutableSet *seen = [NSMutableSet set];
+    for (NSArray *entry in hosts) {
+        if (pageZoomEntries.count >= PageZoomMaxHosts) break;
+        if (![entry isKindOfClass:NSArray.class] || entry.count != 2 || ![entry[0] isKindOfClass:NSString.class] ||
+            ![entry[1] isKindOfClass:NSNumber.class] || [seen containsObject:entry[0]]) continue;
+        double factor = [entry[1] doubleValue];
+        if (!(factor >= PageZoomLevels[0] - PageZoomEpsilon && factor <= PageZoomLevels[PageZoomLevelCount-1] + PageZoomEpsilon))
+            continue;
+        [seen addObject:entry[0]];
+        [pageZoomEntries addObject:@[entry[0], @(factor)]];
+    }
+}
+static void PageZoomSave(void) {
+    NSString *file = PageZoomFile();
+    if (!file) return;
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:@{@"version":@1, @"hosts":pageZoomEntries}
+        format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+    if (!data) return;
+    // Write a private temporary file, then rename it over the old one.
+    NSString *temp = [file stringByAppendingFormat:@".%@", NSUUID.UUID.UUIDString];
+    int fd = open(temp.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) return;
+    BOOL ok = write(fd, data.bytes, data.length) == (ssize_t)data.length;
+    ok = close(fd) == 0 && ok;
+    if (!ok || rename(temp.fileSystemRepresentation, file.fileSystemRepresentation) != 0)
+        unlink(temp.fileSystemRepresentation);
+}
+// Web pages only: local files and PDFs keep no zoom record.
+static NSString *PageZoomHost(NSURL *url) {
+    NSString *scheme = url.scheme.lowercaseString;
+    if (!([scheme isEqual:@"http"] || [scheme isEqual:@"https"]) || !url.host.length) return nil;
+    return url.host.lowercaseString;
+}
+static double PageZoomForHost(NSString *host) {
+    if (!host) return 1.0;
+    PageZoomLoad();
+    for (NSArray *entry in pageZoomEntries) if ([entry[0] isEqual:host]) return [entry[1] doubleValue];
+    return 1.0;
+}
+static void PageZoomRemember(NSString *host, double factor) {
+    if (!host) return;
+    PageZoomLoad();
+    NSUInteger index = [pageZoomEntries indexOfObjectPassingTest:^BOOL(NSArray *entry, NSUInteger i, BOOL *stop) {
+        return [entry[0] isEqual:host];
+    }];
+    if (index != NSNotFound) [pageZoomEntries removeObjectAtIndex:index];
+    if (fabs(factor - 1.0) > PageZoomEpsilon) [pageZoomEntries insertObject:@[host, @(factor)] atIndex:0];
+    while (pageZoomEntries.count > PageZoomMaxHosts) [pageZoomEntries removeLastObject];
+    PageZoomSave();
+}
+
+#pragma mark Selected page
+
+static ShellView *PageShellOf(NSView *view) {
+    NSView *root = view.window.contentView;
+    return [root isKindOfClass:ShellView.class] && view.superview == ((ShellView *)root).content ? (ShellView *)root : nil;
+}
+static BrowserPage *PageSelectedIn(ShellView *shell) {
+    NSView *view = shell.content.subviews.firstObject;
+    if (!view) return nil;
+    for (BrowserPage *page in pages.allValues) if (page.view == view) return page;
+    return nil;
+}
+static BrowserPage *PageForWebView(WKWebView *web) {
+    for (BrowserPage *page in pages.allValues) if (page.view == web) return page;
+    return nil;
+}
+// Commands from the menu bar and the ⋮ menu act on the key browser window.
+static ShellView *PageCommandShell(void) {
+    NSView *root = NSApp.keyWindow.contentView;
+    return [root isKindOfClass:ShellView.class] ? (ShellView *)root : nil;
+}
+static WKWebView *PageWeb(BrowserPage *page) {
+    return [page.view isKindOfClass:WKWebView.class] && !page.errorPage ? (WKWebView *)page.view : nil;
+}
+static PDFView *PagePDF(BrowserPage *page) {
+    return [page.view isKindOfClass:PDFView.class] && ((PDFView *)page.view).document ? (PDFView *)page.view : nil;
+}
+static NSInteger PageZoomPercent(BrowserPage *page) {
+    if (PageWeb(page)) return lround(PageWeb(page).pageZoom * 100);
+    if (PagePDF(page)) return lround(PagePDF(page).scaleFactor * 100);
+    return 0;
+}
+static void PageZoomRefresh(BrowserPage *page) {
+    ShellView *shell = PageShellOf(page.view);
+    if (shell && PageSelectedIn(shell) == page) shell.zoomPercent = PageZoomPercent(page);
+}
+
+#pragma mark Zoom
+
+// After a main-frame commit: the host's remembered level, or 100 %. Restored
+// tabs load on selection, so they pick up their level the same way.
+static void PageZoomApply(BrowserPage *page, WKWebView *web) {
+    double factor = PageZoomForHost(PageZoomHost(web.URL));
+    if (fabs(web.pageZoom - factor) > PageZoomEpsilon) web.pageZoom = factor;
+    PageZoomRefresh(page);
+}
+static double PageZoomCurrent(BrowserPage *page) {
+    if (PageWeb(page)) return PageWeb(page).pageZoom;
+    PDFView *pdf = PagePDF(page);
+    return pdf ? pdf.scaleFactor : 1.0;
+}
+static BOOL PageZoomCan(BrowserPage *page, int direction) {
+    if (!PageWeb(page) && !PagePDF(page)) return NO;
+    if (!direction) return PagePDF(page) ? !PagePDF(page).autoScales : fabs(PageWeb(page).pageZoom - 1.0) > PageZoomEpsilon;
+    double current = PageZoomCurrent(page);
+    return fabs(PageZoomStep(current, direction) - current) > PageZoomEpsilon;
+}
+// +1 zooms in, −1 out, 0 returns to 100 % (fit width for a PDF, as it opened).
+static void PageZoomBy(BrowserPage *page, int direction) {
+    if (!PageZoomCan(page, direction)) return;
+    if (PagePDF(page)) {
+        PDFView *pdf = PagePDF(page);
+        if (direction) { double next = PageZoomStep(pdf.scaleFactor, direction); pdf.autoScales = NO; pdf.scaleFactor = next; }
+        else pdf.autoScales = YES;
+        PageZoomRefresh(page);
+        return;
+    }
+    WKWebView *web = PageWeb(page);
+    double next = direction ? PageZoomStep(web.pageZoom, direction) : 1.0;
+    NSString *host = PageZoomHost(web.URL);
+    if (!host) { web.pageZoom = next; PageZoomRefresh(page); return; }
+    PageZoomRemember(host, next);
+    for (BrowserPage *other in pages.allValues) {
+        WKWebView *view = PageWeb(other);
+        if (view && [PageZoomHost(view.URL) isEqual:host]) { view.pageZoom = next; PageZoomRefresh(other); }
+    }
+}
+
+#pragma mark Print
+
+static NSPrintOperation *PagePrintOperation(BrowserPage *page, NSPrintInfo *info) {
+    // PDFKit lays out its own pages. Fit pagination there clips them.
+    if (PagePDF(page))
+        return [PagePDF(page).document printOperationForPrintInfo:info scalingMode:kPDFPrintPageScaleToFit autoRotate:YES];
+    WKWebView *web = PageWeb(page);
+    if (!web) return nil;
+    // Web pages fit the paper's width and flow down from the top.
+    info.horizontalPagination = NSPrintingPaginationModeFit;
+    info.verticallyCentered = NO;
+    NSPrintOperation *operation = [web printOperationWithPrintInfo:info];
+    // WebKit prints blank pages from a print view with no frame.
+    operation.view.frame = web.bounds;
+    return operation;
+}
+static void PagePrint(BrowserPage *page) {
+    NSPrintOperation *operation = PagePrintOperation(page, [NSPrintInfo.sharedPrintInfo copy]);
+    NSWindow *window = page.view.window;
+    if (!operation || !window) return;
+    [operation runOperationModalForWindow:window delegate:nil didRunSelector:nil contextInfo:nil];
+}
+
+#pragma mark Save Page As and View Source
+
+// The page's main resource as WebKit received it: no new request.
+static void PageMainResource(WKWebView *web, void (^done)(NSDictionary *resource, NSData *archive)) {
+    [web createWebArchiveDataWithCompletionHandler:^(NSData *archive, NSError *error) {
+        id plist = archive ? [NSPropertyListSerialization propertyListWithData:archive options:0 format:NULL error:nil] : nil;
+        NSDictionary *main = [plist isKindOfClass:NSDictionary.class] ? plist[@"WebMainResource"] : nil;
+        if (![main isKindOfClass:NSDictionary.class] || ![main[@"WebResourceData"] isKindOfClass:NSData.class]) main = nil;
+        dispatch_async(dispatch_get_main_queue(), ^{ done(main, main ? archive : nil); });
+    }];
+}
+static NSString *PageFileName(NSString *title, NSString *fallback, NSString *extension) {
+    NSMutableString *name = [[title ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] mutableCopy];
+    [name replaceOccurrencesOfString:@"/" withString:@"-" options:0 range:NSMakeRange(0, name.length)];
+    [name replaceOccurrencesOfString:@":" withString:@"-" options:0 range:NSMakeRange(0, name.length)];
+    while ([name hasPrefix:@"."]) [name deleteCharactersInRange:NSMakeRange(0, 1)];
+    if (!name.length) [name setString:fallback.length ? fallback : @"Untitled"];
+    if (name.length > 200) [name setString:[name substringToIndex:200]];
+    return [name stringByAppendingPathExtension:extension];
+}
+// A web archive for pages, the PDF's own bytes for PDFs.
+static void PageSaveData(BrowserPage *page, void (^done)(NSData *data, NSString *name)) {
+    PDFView *pdf = PagePDF(page);
+    if (pdf) {
+        NSURL *url = pdf.document.documentURL;
+        NSString *base = url.lastPathComponent.stringByDeletingPathExtension;
+        done(pdf.document.dataRepresentation, PageFileName(base, @"Document", @"pdf"));
+        return;
+    }
+    WKWebView *web = PageWeb(page);
+    if (!web) { done(nil, nil); return; }
+    NSString *title = web.title, *host = web.URL.host;
+    PageMainResource(web, ^(NSDictionary *main, NSData *archive) {
+        if (!main) { done(nil, nil); return; }
+        if ([main[@"WebResourceMIMEType"] isEqual:@"application/pdf"]) {
+            NSString *base = web.URL.lastPathComponent.stringByDeletingPathExtension;
+            done(main[@"WebResourceData"], PageFileName(base.length ? base : title, host, @"pdf"));
+        } else done(archive, PageFileName(title, host, @"webarchive"));
+    });
+}
+static void PageSaveAs(BrowserPage *page) {
+    NSWindow *window = page.view.window;
+    if (!window) return;
+    PageSaveData(page, ^(NSData *data, NSString *name) {
+        if (!data) { user_notice("This page can’t be saved."); return; }
+        NSSavePanel *panel = [NSSavePanel savePanel];
+        panel.nameFieldStringValue = name;
+        panel.allowedContentTypes = @[[name.pathExtension isEqual:@"pdf"] ? UTTypePDF : UTTypeWebArchive];
+        [panel beginSheetModalForWindow:window completionHandler:^(NSModalResponse response) {
+            if (response != NSModalResponseOK) return;
+            if (![data writeToURL:panel.URL options:NSDataWritingAtomic error:nil]) user_notice("Could not save the page.");
+        }];
+    });
+}
+
+static const NSUInteger PageSourceLimit = 8 * 1024 * 1024;
+static BOOL PageSourceIsText(NSString *mime) {
+    mime = mime.lowercaseString;
+    return [mime hasPrefix:@"text/"] || [mime hasSuffix:@"+xml"] || [mime hasSuffix:@"/xml"] ||
+           [mime hasSuffix:@"json"] || [mime hasSuffix:@"javascript"];
+}
+static NSString *PageSourceDecode(NSData *bytes, NSString *charset) {
+    NSString *text = nil;
+    if ([charset isKindOfClass:NSString.class] && charset.length) {
+        CFStringEncoding cf = CFStringConvertIANACharSetNameToEncoding((__bridge CFStringRef)charset);
+        if (cf != kCFStringEncodingInvalidId)
+            text = [[NSString alloc] initWithData:bytes encoding:CFStringConvertEncodingToNSStringEncoding(cf)];
+    }
+    if (!text) text = [[NSString alloc] initWithData:bytes encoding:NSUTF8StringEncoding];
+    return text ?: [[NSString alloc] initWithData:bytes encoding:NSISOLatin1StringEncoding];
+}
+// The page's source as the server sent it. Like Chrome's view-source, this
+// reads the address again from the HTTP cache with the page's cookies, so a
+// cached page makes no new request. When that fails, the serialized page
+// stands in, marked as such.
+static void PageSourceText(WKWebView *web, void (^done)(NSString *text)) {
+    NSString *script =
+        @"const r = await fetch(location.href, {cache: 'force-cache', credentials: 'include'});"
+         "const type = r.headers.get('content-type') || '';"
+         "if (type && !/^text\\/|[/+](xml|json|javascript)\\b/i.test(type)) return null;"
+         "const text = await r.text();"
+         "return text.length > limit ? text.slice(0, limit) + '\\n\\n[Source truncated at 8 MB]' : text;";
+    // An isolated world keeps page scripts from replacing fetch.
+    [web callAsyncJavaScript:script arguments:@{@"limit":@(PageSourceLimit)} inFrame:nil
+        inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id value, NSError *error) {
+        if ([value isKindOfClass:NSString.class]) { done(value); return; }
+        if (!error) { done(nil); return; }
+        PageMainResource(web, ^(NSDictionary *main, NSData *archive) {
+            if (!main || !PageSourceIsText(main[@"WebResourceMIMEType"])) { done(nil); return; }
+            NSData *bytes = main[@"WebResourceData"];
+            BOOL cut = bytes.length > PageSourceLimit;
+            if (cut) bytes = [bytes subdataWithRange:NSMakeRange(0, PageSourceLimit)];
+            NSString *text = PageSourceDecode(bytes, main[@"WebResourceTextEncodingName"]);
+            if (cut) text = [text stringByAppendingString:@"\n\n[Source truncated at 8 MB]"];
+            done([@"<!-- The original source could not be read again. This is the page as it is now. -->\n"
+                  stringByAppendingString:text ?: @""]);
+        });
+    }];
+}
+static NSMutableSet<NSWindow *> *pageSourceWindows;
+// A read-only window, as WebKit offers no view-source: tab.
+static NSWindow *PageShowSource(NSString *address, NSString *text, NSWindow *parent) {
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,820,640)
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
+        backing:NSBackingStoreBuffered defer:NO];
+    window.releasedWhenClosed = NO;
+    window.title = [@"view-source:" stringByAppendingString:address ?: @""];
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:window.contentView.bounds];
+    scroll.hasVerticalScroller = scroll.hasHorizontalScroller = YES;
+    scroll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    NSTextView *view = [[NSTextView alloc] initWithFrame:scroll.bounds];
+    view.editable = NO; view.selectable = YES; view.richText = NO;
+    view.font = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightRegular];
+    view.textContainerInset = NSMakeSize(8, 8);
+    // Long lines scroll sideways instead of wrapping, as in Chrome's source view.
+    view.horizontallyResizable = YES;
+    view.maxSize = NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX);
+    view.textContainer.widthTracksTextView = NO;
+    view.textContainer.containerSize = NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX);
+    view.string = text ?: @"";
+    scroll.documentView = view;
+    window.contentView = scroll;
+    if (!pageSourceWindows) pageSourceWindows = [NSMutableSet set];
+    [pageSourceWindows addObject:window];
+    __block id token = [NSNotificationCenter.defaultCenter addObserverForName:NSWindowWillCloseNotification object:window
+        queue:nil usingBlock:^(NSNotification *note) {
+            [pageSourceWindows removeObject:note.object];
+            [NSNotificationCenter.defaultCenter removeObserver:token];
+        }];
+    if (parent) ShellPlaceNewWindow(window); else [window center];
+    if (!smoke) [window makeKeyAndOrderFront:nil];
+    return window;
+}
+static void PageViewSource(BrowserPage *page) {
+    WKWebView *web = PageWeb(page);
+    if (!web) return;
+    NSString *address = web.URL.absoluteString;
+    NSWindow *parent = web.window;
+    PageSourceText(web, ^(NSString *text) {
+        if (!text) { user_notice("Source isn’t available for this page."); return; }
+        PageShowSource(address, text, parent);
+    });
+}
+
+#pragma mark Developer Tools
+
+// WebKit has no public in-window inspector. Allowing Safari's Web Inspector
+// to attach is the supported route, and only for the tab that asked.
+static void PageDeveloperTools(BrowserPage *page) {
+    WKWebView *web = PageWeb(page);
+    if (!web) return;
+    if (@available(macOS 13.3, *)) {
+        web.inspectable = YES;
+        user_notice("Web Inspector can now attach to this tab. In Safari, turn on Settings → Advanced → "
+                    "Show features for web developers, then choose Develop → this Mac → the page.");
+    }
+}
+
+#pragma mark Commands
+
+static BOOL PageCommandHandles(SEL action) {
+    return action == @selector(printPage:) || action == @selector(savePageAs:) || action == @selector(viewSource:) ||
+           action == @selector(developerTools:) || action == @selector(zoomIn:) || action == @selector(zoomOut:) ||
+           action == @selector(zoomReset:);
+}
+static BOOL PageCommandEnabled(SEL action, BrowserPage *page) {
+    if (!page) return NO;
+    if (action == @selector(zoomIn:)) return PageZoomCan(page, 1);
+    if (action == @selector(zoomOut:)) return PageZoomCan(page, -1);
+    if (action == @selector(zoomReset:)) return PageZoomCan(page, 0);
+    if (action == @selector(printPage:) || action == @selector(savePageAs:)) return PageWeb(page) || PagePDF(page);
+    if (action == @selector(viewSource:)) return PageWeb(page) != nil;
+    if (action == @selector(developerTools:)) {
+        if (@available(macOS 13.3, *)) return PageWeb(page) != nil;
+        return NO;
+    }
+    return NO;
+}
+static void PageCommandRun(SEL action, BrowserPage *page) {
+    if (!PageCommandEnabled(action, page)) { NSBeep(); return; }
+    if (action == @selector(zoomIn:)) PageZoomBy(page, 1);
+    else if (action == @selector(zoomOut:)) PageZoomBy(page, -1);
+    else if (action == @selector(zoomReset:)) PageZoomBy(page, 0);
+    else if (action == @selector(printPage:)) PagePrint(page);
+    else if (action == @selector(savePageAs:)) PageSaveAs(page);
+    else if (action == @selector(viewSource:)) PageViewSource(page);
+    else if (action == @selector(developerTools:)) PageDeveloperTools(page);
+}
+
+#pragma mark Page context menu
+
+// Items in WebKit's page menu act on the page that was right-clicked, which
+// may be in a window that is not key.
+@interface PageMenuTarget : NSObject
+@end
+@implementation PageMenuTarget
+static SEL PageMenuAction(NSMenuItem *item) {
+    NSString *name = @{@"ChromeRewriteSaveAs":@"savePageAs:", @"ChromeRewritePrint":@"printPage:",
+                       @"ChromeRewriteViewSource":@"viewSource:"}[item.identifier ?: @""];
+    return name ? NSSelectorFromString(name) : NULL;
+}
+- (void)run:(NSMenuItem *)item {
+    SEL action = PageMenuAction(item);
+    if (action) PageCommandRun(action, PageForWebView(item.representedObject));
+}
+// The context menu enables its items automatically.
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    SEL action = PageMenuAction(item);
+    return action && PageCommandEnabled(action, PageForWebView(item.representedObject));
+}
+@end
+static PageMenuTarget *pageMenuTarget;
+
+// Chrome's page menu: Back, Forward, Reload, then Save As… and Print…, then
+// View Page Source. Only WebKit's page menu has a Reload item; link, image
+// and selection menus are left alone.
+static void PageCommandsExtendMenu(WKWebView *web, NSMenu *menu) {
+    NSInteger reload = [menu.itemArray indexOfObjectPassingTest:^BOOL(NSMenuItem *item, NSUInteger i, BOOL *stop) {
+        return [item.identifier isEqual:@"WKMenuItemIdentifierReload"];
+    }];
+    if (reload == NSNotFound || [menu indexOfItemWithTitle:@"View Page Source"] >= 0) return;
+    if (!pageMenuTarget) pageMenuTarget = [PageMenuTarget new];
+    NSInteger at = reload + 1;
+    NSMenuItem *(^add)(NSString *, NSString *) = ^NSMenuItem *(NSString *title, NSString *identifier) {
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:@selector(run:) keyEquivalent:@""];
+        item.target = pageMenuTarget; item.identifier = identifier; item.representedObject = web;
+        return item;
+    };
+    [menu insertItem:NSMenuItem.separatorItem atIndex:at++];
+    [menu insertItem:add(@"Save As…", @"ChromeRewriteSaveAs") atIndex:at++];
+    [menu insertItem:add(@"Print…", @"ChromeRewritePrint") atIndex:at++];
+    [menu insertItem:NSMenuItem.separatorItem atIndex:at++];
+    [menu insertItem:add(@"View Page Source", @"ChromeRewriteViewSource") atIndex:at];
+}
