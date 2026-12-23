@@ -342,3 +342,24 @@ fn native_keyboard() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+// Two-finger history swipes on native page surfaces: direction, the system
+// setting, vertical and momentum scrolling, and Back/Forward availability.
+#[cfg(target_os = "macos")]
+#[test]
+fn native_swipe_navigation() {
+    let _appkit_guard = APPKIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("shell-swipe-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("swipe");
+    let status = std::process::Command::new("xcrun")
+        .args(["clang", "-fobjc-arc", "-fblocks", "-framework", "AppKit"])
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/native/swipe.m"))
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(std::process::Command::new(exe).status().unwrap().success());
+    std::fs::remove_dir_all(dir).unwrap();
+}

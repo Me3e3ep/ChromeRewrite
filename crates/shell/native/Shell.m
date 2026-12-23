@@ -2240,6 +2240,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
 -(BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { return YES; }
 @end
 #import "ShellKeyboard.h"
+#import "Swipe.h"
 #import "DownloadList.m"
 #import "Library.m"
 #ifndef SHELL_EMBEDDED

@@ -47,6 +47,19 @@ void ShellSetDownloadsHandler(ShellDownloadsHandler handler);
 -(void)groupCurrentTab:(id)sender;
 @end
 
+// Two-finger history swipes for native page surfaces. See Swipe.h.
+typedef void (^ShellSwipeHandler)(CGFloat amount, NSEventPhase phase, BOOL complete);
+typedef void (*ShellSwipeTracker)(NSEvent *event, CGFloat min, CGFloat max, ShellSwipeHandler handler);
+// Tests only: enabled overrides the system setting (-1 restores it) and
+// tracker replaces -[NSEvent trackSwipeEventWithOptions:…] (NULL restores it).
+void ShellSetSwipeTestingHooks(int enabled, ShellSwipeTracker tracker);
+@interface ShellView (Swipe)
+// YES when the scroll event began a Back or Forward swipe. Swallow it then.
+-(BOOL)trackHistorySwipe:(NSEvent *)e;
+// Three-finger swipe events. YES when one sent Back or Forward.
+-(BOOL)historySwipeWithEvent:(NSEvent *)e;
+@end
+
 // Menu bar actions (nil target) and keyboard focus. See ShellKeyboard.h.
 @interface ShellView (Keyboard)
 -(void)browserBack:(id)sender;
