@@ -294,7 +294,7 @@ static void checkNavigation(BrowserPage *page) {
             int closed = fixtureListen(0);
             uint16_t port = fixturePort(closed);
             close(closed);
-            REQUIRE(closed >= 0 && port, 107);
+            REQUIRE(closed >= 0 && port, 112);
             closedBase = [NSString stringWithFormat:@"http://127.0.0.1:%u", port];
         }
         navTest = 22;
@@ -312,7 +312,7 @@ static void checkNavigation(BrowserPage *page) {
         ShellSetSwipeTestingHooks(1, completedSwipe);
         [error scrollWheel:swipeScroll(14, 1)];
         ShellSetSwipeTestingHooks(-1, NULL);
-        REQUIRE(!swipesTracked, 107);
+        REQUIRE(!swipesTracked, 113);
         command(control(@"back"));
         dispatch_async(dispatch_get_main_queue(), ^{
             REQUIRE(page.errorPage == error && error.superview == web && !web.canGoBack && !web.URL &&
@@ -334,11 +334,11 @@ static void checkNavigation(BrowserPage *page) {
         ShellSetSwipeTestingHooks(1, completedSwipe);
         [error scrollWheel:swipeScroll(14, 1)];
         ShellSetSwipeTestingHooks(-1, NULL);
-        REQUIRE(swipesTracked == 1, 110);
+        REQUIRE(swipesTracked == 1, 114);
         dispatch_async(dispatch_get_main_queue(), ^{
             REQUIRE(!page.errorPage && listIs(web, @"", @"/a", @""), 111);
             dispatch_async(dispatch_get_main_queue(), ^{
-                REQUIRE([shell.address.stringValue isEqual:[fixtureBase stringByAppendingString:@"/a"]], 111);
+                REQUIRE([shell.address.stringValue isEqual:[fixtureBase stringByAppendingString:@"/a"]], 115);
                 puts("Back availability passed: disabled after a failed first load, enabled when only the error page leads back");
                 navTest = 0; finishSmoke(0);
             });
