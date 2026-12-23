@@ -89,6 +89,9 @@ static NSString *UnloadSmokeHTML(NSString *address) {
         // Playback outside the document, which only WebKit can hear.
         @"detached": [plain stringByAppendingFormat:@"<script>window.a = new Audio('%@'); a.loop = true; a.play()</script>", silence],
         @"declarative": [plain stringByAppendingFormat:@"<div><template shadowrootmode=closed>%@</template></div>", shadowAudio],
+        // The same beside an unplayed element that would explain WebKit's answer.
+        @"declarative-video": [plain stringByAppendingFormat:@"<video src='%@'></video><div><template shadowrootmode=closed>%@</template></div>",
+                               silence, shadowAudio],
         @"webaudio": [read stringByAppendingString:@"<script>window.context = new AudioContext()</script>"],
         @"played": [read stringByAppendingFormat:@"<audio id=a src='%@'></audio>"
                     "<script>const a = document.getElementById('a'); a.onplaying = () => a.pause(); a.play()</script>", unloadSilence()],
@@ -378,10 +381,10 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
     };
     NSArray *names = @[@"read", @"hist-a", @"unplayed", @"webaudio", @"typed", @"focus", @"playing", @"played", @"download",
                        @"beforeunload", @"unload", @"removed", @"opener", @"edited", @"keys", @"canvas", @"body-attr",
-                       @"frame-click", @"frame-typed", @"frame-back", @"frame-edited", @"frame-attr", @"shadow-frame", @"closed-shadow", @"detached", @"declarative"];
+                       @"frame-click", @"frame-typed", @"frame-back", @"frame-edited", @"frame-attr", @"shadow-frame", @"closed-shadow", @"detached", @"declarative", @"declarative-video"];
     NSArray *kept = @[@"typed", @"focus", @"playing", @"played", @"download", @"beforeunload", @"unload", @"removed", @"opener",
                       @"edited", @"keys", @"canvas", @"body-attr", @"frame-click", @"frame-typed", @"frame-back", @"frame-edited",
-                      @"frame-attr", @"shadow-frame", @"closed-shadow", @"detached", @"declarative"];
+                      @"frame-attr", @"shadow-frame", @"closed-shadow", @"detached", @"declarative", @"declarative-video"];
     NSDictionary<NSString *, NSNumber *> *bits = @{
         @"read": @0, @"unplayed": @0, @"typed": @(UnloadInput), @"focus": @(UnloadFocus), @"playing": @(UnloadMedia),
         @"played": @(UnloadMedia), @"download": @(UnloadTransfer), @"beforeunload": @(UnloadBeforeUnload),
@@ -389,7 +392,7 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
         @"edited": @(UnloadEdited), @"keys": @(UnloadKeys), @"canvas": @(UnloadInput), @"body-attr": @(UnloadBeforeUnload),
         @"frame-click": @(UnloadFrameClick), @"frame-typed": @(UnloadInput), @"frame-back": @(UnloadInput),
         @"frame-edited": @(UnloadEdited), @"frame-attr": @(UnloadBeforeUnload), @"shadow-frame": @(UnloadMedia), @"closed-shadow": @(UnloadMedia), @"detached": @(UnloadMedia),
-        @"declarative": @(UnloadMedia),
+        @"declarative": @(UnloadMedia), @"declarative-video": @(UnloadMedia),
     };
     unloadOpen(shell, names, steps, opened, ^{
         command([@"new\t" stringByAppendingString:shell.wid]);

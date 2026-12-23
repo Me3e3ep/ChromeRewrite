@@ -154,8 +154,10 @@ static NSString *const UnloadLedgerSource =
      "  }"
     // WebKit hears media this walk cannot see: in a subframe, in a closed shadow
     // root or outside the document. Keep the page unless an element here explains
-    // WebKit's answer and no subframe could hide another.
-     "  if (webkitPlaying && (window.length || !sourced)) bits |= 128;"
+    // WebKit's answer and no subframe could hide another. WebKit's media session
+    // says playing only while something plays, also in a declarative closed root.
+     "  const session = navigator.mediaSession?.playbackState === 'playing';"
+     "  if (webkitPlaying && (window.length || !sourced || session)) bits |= 128;"
      "  if (handlers()) bits |= 1024;"
      "  return [location.href, scrollX, scrollY, bits];"
      "};"
@@ -186,9 +188,13 @@ static NSString *const UnloadRegistrationSource =
      "  const native = natives.get(self);"
      "  if (native) return apply(f, native, args);"
     // A wrapper from another frame of this page: that frame's own mask knows it.
-     "  let realm = typeof self === 'function' ? protoOf(self) : null;"
-     "  while (typeof realm === 'function' && typeof protoOf(realm) === 'function') realm = protoOf(realm);"
-     "  const other = typeof realm === 'function' && realm !== own ? describe(realm, 'toString')?.value : null;"
+    // A throwing proxy trap or a revoked proxy gets the native answer.
+     "  let other = null;"
+     "  try {"
+     "    let realm = typeof self === 'function' ? protoOf(self) : null;"
+     "    while (typeof realm === 'function' && typeof protoOf(realm) === 'function') realm = protoOf(realm);"
+     "    if (typeof realm === 'function' && realm !== own) other = describe(realm, 'toString')?.value;"
+     "  } catch (e) {}"
      "  if (asking || typeof other !== 'function') return apply(f, self, args);"
      "  asking = true;"
      "  try { return apply(other, self, args); } finally { asking = false; }"
@@ -342,8 +348,9 @@ static void UnloadAskFrames(WKWebView *web, NSArray<WKFrameInfo *> *frames, uint
 // never played or is paused. Believe it only when a frame's ledger sees real
 // playback, or for Web Audio and media outside the document, which the
 // ledger cannot inspect. This drives the speaker. Autoplay inside a shadow
-// root the page did not attach through script (declarative shadow DOM) is
-// missed here; UnloadProbe still keeps such a page.
+// root the page did not attach through script (declarative shadow DOM) shows
+// no speaker. UnloadProbe keeps such a page through WebKit's media session
+// state, which a page can overwrite only to hide its own sound.
 API_AVAILABLE(macos(12.0))
 static BOOL UnloadAudible(BrowserPage *page, WKMediaPlaybackState webkit) {
     if (webkit != WKMediaPlaybackStatePlaying) return NO;
