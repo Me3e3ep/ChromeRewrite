@@ -350,18 +350,30 @@ static void checkPrint(BrowserPage *web, BrowserPage *pdf, NSString *dir) {
     puts("Print to PDF passed for a web page and a PDF");
 }
 
-static void checkSave(BrowserPage *web, BrowserPage *pdf) {
+static void checkDownload(NSData *data, NSString *name, NSString *dir) {
+    NSURL *file=[NSURL fileURLWithPath:[dir stringByAppendingPathComponent:name]];
+    NSURL *source=[NSURL URLWithString:@"https://example.test/private?token=test"];
+    assert([@"existing" writeToURL:file atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    assert(PageWriteDownload(data,file,source));
+    assert([[NSData dataWithContentsOfURL:file] isEqual:data]);
+    NSDictionary *q=nil;
+    assert([file getResourceValue:&q forKey:NSURLQuarantinePropertiesKey error:nil]);
+    assert([q[(__bridge NSString *)kLSQuarantineAgentNameKey] isEqual:@"ChromeRewrite"]);
+}
+static void checkSave(BrowserPage *web, BrowserPage *pdf, NSString *dir) {
     __block NSData *data=nil; __block NSString *name=nil; __block BOOL done=NO;
     PageSaveData(web,^(NSData *d, NSString *n){ data=d; name=n; done=YES; });
     waitUntil(@"web archive",^BOOL{ return done; });
     NSDictionary *archive=[NSPropertyListSerialization propertyListWithData:data options:0 format:NULL error:nil];
     NSString *html=[[NSString alloc] initWithData:archive[@"WebMainResource"][@"WebResourceData"] encoding:NSUTF8StringEncoding];
     assert([name isEqual:@"Fixture page.webarchive"] && [html containsString:@"<!-- original source -->"]);
+    checkDownload(data,name,dir);
     done=NO;
     PageSaveData(pdf,^(NSData *d, NSString *n){ data=d; name=n; done=YES; });
     assert(done && [name isEqual:@"Document.pdf"] && [[[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(0,4)] encoding:NSASCIIStringEncoding] isEqual:@"%PDF"]);
     assert([PageFileName(@" a/b:c ",@"host",@"pdf") isEqual:@"a-b-c.pdf"] && [PageFileName(@"..",@"host",@"webarchive") isEqual:@"host.webarchive"]);
-    puts("Save Page As data passed");
+    checkDownload(data,name,dir);
+    puts("Save Page As data and quarantine passed");
 }
 
 static NSString *sourceOf(BrowserPage *page) {
@@ -406,16 +418,6 @@ static void checkSource(void) {
     while (line.length<PageSourceLimit+100000) [line appendString:@"<span class=a>x</span>"];
     server.routes[@"/long"]=@[Cached,[line dataUsingEncoding:NSUTF8StringEncoding]];
 
-    // A run that stopped at a failed check could not remove its store. Every
-    // store this program has is such a leftover.
-    __block NSArray<NSUUID *> *leftovers=nil;
-    if (@available(macOS 14.0, *)) [WKWebsiteDataStore fetchAllDataStoreIdentifiers:^(NSArray<NSUUID *> *ids) { leftovers=ids ?: @[]; }];
-    waitUntil(@"data store list",^BOOL{ return leftovers!=nil; });
-    for (NSUUID *old in leftovers) {
-        __block BOOL answered=NO;
-        if (@available(macOS 14.0, *)) [WKWebsiteDataStore removeDataStoreForIdentifier:old completionHandler:^(NSError *e) { answered=YES; }];
-        waitUntil(@"leftover store removal",^BOOL{ return answered; });
-    }
     NSUUID *storeID=NSUUID.UUID;
     @autoreleasepool {
         sourceConfig=[WKWebViewConfiguration new];
@@ -427,6 +429,11 @@ static void checkSource(void) {
         NSString *text=sourceOf(page);
         if (![text isEqual:SourceHTML]) NSLog(@"Source: %@",text);
         assert([text isEqual:SourceHTML] && server.requestLog.count==requests);
+        // A same-address reload changes generation even if the URL is identical.
+        __block BOOL staleDone=NO;
+        PageSourceText(page,(WKWebView *)page.view,^(NSString *source){assert(!source); staleDone=YES;});
+        page.generation++;
+        waitUntil(@"discard stale source",^BOOL{return staleDone;});
         // Decoded as the page was: a meta charset, and a header charset.
         BrowserPage *japanese=httpPage(82,[server url:@"/japanese"]);
         assert([sourceOf(japanese) isEqual:JapaneseHTML]);
@@ -719,7 +726,7 @@ int main(void) {
 
     printWindow=w;
     checkPrint(a,pdf,dir);
-    checkSave(a,pdf);
+    checkSave(a,pdf,dir);
     checkSource();
     checkDeveloperTools(a);
     checkContextMenu(a);

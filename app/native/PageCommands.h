@@ -249,6 +249,18 @@ static void PagePrint(BrowserPage *page) {
 
 #pragma mark Save Page As and View Source
 
+// A single WKWebView can serve many loads, including reloads of the same URL.
+// Check the page registry as well, since an async completion can outlive Close.
+typedef BOOL (^PageStillCurrent)(void);
+static PageStillCurrent PageCaptureDocument(BrowserPage *page, WKWebView *web) {
+    uint64_t load = page.load, generation = page.generation;
+    NSURL *url = web.URL;
+    return ^BOOL {
+        return pages[@(load)] == page && page.load == load && page.generation == generation &&
+               PageWeb(page) == web && [web.URL isEqual:url];
+    };
+}
+
 // The page's main resource as WebKit received it: no new request.
 static void PageMainResource(WKWebView *web, void (^done)(NSDictionary *resource, NSData *archive)) {
     [web createWebArchiveDataWithCompletionHandler:^(NSData *archive, NSError *error) {
@@ -278,26 +290,58 @@ static void PageSaveData(BrowserPage *page, void (^done)(NSData *data, NSString 
     }
     WKWebView *web = PageWeb(page);
     if (!web) { done(nil, nil); return; }
+    PageStillCurrent current = PageCaptureDocument(page, web);
     NSString *title = web.title, *host = web.URL.host;
     PageMainResource(web, ^(NSDictionary *main, NSData *archive) {
-        if (!main) { done(nil, nil); return; }
+        if (!main || !current()) { done(nil, nil); return; }
         if ([main[@"WebResourceMIMEType"] isEqual:@"application/pdf"]) {
             NSString *base = web.URL.lastPathComponent.stringByDeletingPathExtension;
             done(main[@"WebResourceData"], PageFileName(base.length ? base : title, host, @"pdf"));
         } else done(archive, PageFileName(title, host, @"webarchive"));
     });
 }
+// Publish a web download only after quarantine succeeds. A failed write or
+// quarantine leaves the user's existing destination untouched.
+static BOOL PageWriteDownload(NSData *data, NSURL *destination, NSURL *source) {
+    if (!destination.isFileURL || !data) return NO;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *directory = [fm URLForDirectory:NSItemReplacementDirectory inDomain:NSUserDomainMask
+                        appropriateForURL:destination create:YES error:nil];
+    if (!directory) return NO;
+    NSURL *file = [directory URLByAppendingPathComponent:@"download"];
+    NSMutableDictionary *properties = [@{
+        (__bridge NSString *)kLSQuarantineAgentNameKey: @"ChromeRewrite",
+        (__bridge NSString *)kLSQuarantineTypeKey: (__bridge NSString *)kLSQuarantineTypeWebDownload,
+    } mutableCopy];
+    // Include only the origin. Never store credentials, path or query.
+    if (source.host.length && [@[@"http", @"https"] containsObject:source.scheme.lowercaseString]) {
+        NSURLComponents *origin = [NSURLComponents new];
+        origin.scheme = source.scheme; origin.host = source.host; origin.port = source.port; origin.path = @"/";
+        if (origin.URL) properties[(__bridge NSString *)kLSQuarantineOriginURLKey] = origin.URL;
+    }
+    BOOL ok = [data writeToURL:file options:NSDataWritingWithoutOverwriting error:nil] &&
+              [file setResourceValue:properties forKey:NSURLQuarantinePropertiesKey error:nil] &&
+              rename(file.fileSystemRepresentation, destination.fileSystemRepresentation) == 0;
+    [fm removeItemAtURL:directory error:nil];
+    return ok;
+}
 static void PageSaveAs(BrowserPage *page) {
     NSWindow *window = page.view.window;
     if (!window) return;
+    WKWebView *web = PageWeb(page);
+    NSURL *source = web.URL;
+    BOOL remote = web != nil;
     PageSaveData(page, ^(NSData *data, NSString *name) {
+        if (page.view.window != window) return;
         if (!data) { user_notice("This page can’t be saved."); return; }
         NSSavePanel *panel = [NSSavePanel savePanel];
         panel.nameFieldStringValue = name;
         panel.allowedContentTypes = @[[name.pathExtension isEqual:@"pdf"] ? UTTypePDF : UTTypeWebArchive];
         [panel beginSheetModalForWindow:window completionHandler:^(NSModalResponse response) {
             if (response != NSModalResponseOK) return;
-            if (![data writeToURL:panel.URL options:NSDataWritingAtomic error:nil]) user_notice("Could not save the page.");
+            BOOL saved = remote ? PageWriteDownload(data, panel.URL, source)
+                                : [data writeToURL:panel.URL options:NSDataWritingAtomic error:nil];
+            if (!saved) user_notice("Could not save the page.");
         }];
     });
 }
@@ -370,7 +414,9 @@ static void PageSourceStandInText(WKWebView *web, void (^done)(NSString *text)) 
 // stand-in. The bytes are decoded with the encoding the page was decoded
 // with (header, meta or byte order mark), which document.characterSet names.
 static void PageSourceText(BrowserPage *page, WKWebView *web, void (^done)(NSString *text)) {
-    if (!PageSourceRereadable(page, web)) { PageSourceStandInText(web, done); return; }
+    PageStillCurrent current = PageCaptureDocument(page, web);
+    void (^finish)(NSString *) = ^(NSString *text) { done(current() ? text : nil); };
+    if (!PageSourceRereadable(page, web)) { PageSourceStandInText(web, finish); return; }
     NSString *script =
         // A document restored by Back or Forward may have moved with pushState.
         @"const doc = window.chromeRewriteDocument;"
@@ -386,12 +432,13 @@ static void PageSourceText(BrowserPage *page, WKWebView *web, void (^done)(NSStr
     // An isolated world keeps page scripts from replacing fetch.
     [web callAsyncJavaScript:script arguments:@{@"limit":@(PageSourceLimit)} inFrame:nil
         inContentWorld:PageSourceWorld() completionHandler:^(id value, NSError *error) {
+        if (!current()) { done(nil); return; }
         if ([value isKindOfClass:NSArray.class] && [value count] == 2 && [value[0] isKindOfClass:NSString.class]) {
             done([value[1] boolValue] ? [value[0] stringByAppendingString:PageSourceCut] : value[0]);
             return;
         }
         if (!error && ![value isEqual:@"stand-in"]) { done(nil); return; }
-        PageSourceStandInText(web, done);
+        PageSourceStandInText(web, finish);
     }];
 }
 static NSMutableSet<NSWindow *> *pageSourceWindows;
@@ -429,7 +476,9 @@ static void PageViewSource(BrowserPage *page) {
     if (!web) return;
     NSString *address = web.URL.absoluteString;
     NSWindow *parent = web.window;
+    PageStillCurrent current = PageCaptureDocument(page, web);
     PageSourceText(page, web, ^(NSString *text) {
+        if (!current() || web.window != parent) return;
         if (!text) { user_notice("Source isn’t available for this page."); return; }
         PageShowSource(address, text, parent);
     });
