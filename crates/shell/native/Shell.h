@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import "DownloadList.h"
+#import "Appearance.h"
 
 typedef void (*ShellCommandSink)(const char *line);
 void ShellSetCommandSink(ShellCommandSink sink);

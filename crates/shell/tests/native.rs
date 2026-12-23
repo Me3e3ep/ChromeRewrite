@@ -197,6 +197,48 @@ fn native_lossy_utf8() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn native_dark_mode() {
+    let _appkit_guard = APPKIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("shell-dark-mode-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("dark-mode");
+    assert!(std::process::Command::new("xcrun")
+        .args(["clang", "-fobjc-arc", "-fblocks"])
+        .args([
+            "-framework",
+            "AppKit",
+            "-framework",
+            "WebKit",
+            "-framework",
+            "PDFKit"
+        ])
+        .arg("-I")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/native"))
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native/dark_mode.m"
+        ))
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .unwrap()
+        .success());
+    let mut run = std::process::Command::new(exe);
+    if let Some(previews) = std::env::var_os("SHELL_PREVIEW_DIR") {
+        run.env("SHELL_PREVIEW_DIR", previews);
+    }
+    let output = run.output().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn native_appearance() {
     let _appkit_guard = APPKIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("shell-appearance-{}", std::process::id()));
