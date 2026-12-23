@@ -9,7 +9,7 @@ static int navTest;
 static uint64_t navTab, navLoad;
 static WKWebView *navWeb;
 static NSString *unloadedSelection;
-static NSString *fixtureBase, *deadBase;
+static NSString *fixtureBase, *deadBase, *closedBase;
 static uint16_t deadPort;
 
 static int fixtureListen(uint16_t port) {
@@ -84,6 +84,32 @@ static void savePreview(ShellView *shell, NSString *name) {
         writeToFile:[dir stringByAppendingPathComponent:name] atomically:YES];
 }
 
+// A synthetic trackpad scroll that begins a gesture, and a tracker standing in
+// for -[NSEvent trackSwipeEventWithOptions:…] that completes it.
+static NSEvent *swipeScroll(int32_t dx, int32_t dy) {
+    CGEventRef ref = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, dy, dx);
+    CGEventSetIntegerValueField(ref, kCGScrollWheelEventIsContinuous, 1);
+    CGEventSetIntegerValueField(ref, kCGScrollWheelEventScrollPhase, kCGScrollPhaseBegan);
+    NSEvent *event = [NSEvent eventWithCGEvent:ref];
+    CFRelease(ref);
+    return event;
+}
+static NSUInteger swipesTracked;
+// Stands in for the WebKit view under the error overlay to see what reaches it.
+@interface ScrollRecorder : NSResponder
+@property NSUInteger scrolls;
+@end
+@implementation ScrollRecorder
+- (void)scrollWheel:(NSEvent *)event { self.scrolls++; }
+@end
+static void completedSwipe(NSEvent *event, CGFloat min, CGFloat max, ShellSwipeHandler handler) {
+    CGFloat sign = event.scrollingDeltaX > 0 ? 1 : -1;
+    swipesTracked++;
+    handler(0.4 * sign, NSEventPhaseChanged, NO);
+    handler(0.8 * sign, NSEventPhaseEnded, NO);
+    handler(sign, NSEventPhaseNone, YES);
+}
+
 static void startNavigation(ShellView *shell) {
     int server = fixtureListen(0), dead = fixtureListen(0);
     deadPort = fixturePort(dead);
@@ -117,7 +143,7 @@ static void killWebProcess(BrowserPage *page, WKWebView *web) {
 }
 
 static void checkNavigation(BrowserPage *page) {
-    if (page.tab != navTab && navTest != 1 && navTest != 14 && navTest != 18) return;
+    if (page.tab != navTab && navTest != 1 && navTest != 14 && navTest != 18 && navTest != 22) return;
     WKWebView *web = (WKWebView *)page.view;
     ShellView *shell = (ShellView *)web.window.contentView;
     if (![shell isKindOfClass:ShellView.class]) return;
@@ -173,12 +199,30 @@ static void checkNavigation(BrowserPage *page) {
                 listIs(web, @"/a,/b", @"/new", @"") &&
                 [shell.address.stringValue isEqual:[deadBase stringByAppendingString:@"/x"]], 39);
         savePreview(shell, @"address-error.png");
-        command(control(@"back"));
-        REQUIRE(!page.errorPage && !error.superview && listIs(web, @"/a,/b", @"/new", @""), 40);
+        // Swiping over the error page goes Back like the toolbar button. Vertical
+        // scrolling and a Forward swipe with no forward history do nothing.
+        REQUIRE(web.allowsBackForwardNavigationGestures && ((NSButton *)[shell viewWithTag:21]).enabled, 102);
+        ShellSetSwipeTestingHooks(1, completedSwipe);
+        // The overlay keeps unclaimed scrolls too, so WebKit's own gesture
+        // never starts underneath it.
+        ScrollRecorder *below = [ScrollRecorder new];
+        error.nextResponder = below;
+        [error scrollWheel:swipeScroll(2, 24)];
+        [error scrollWheel:swipeScroll(-14, 1)];
+        error.nextResponder = error.superview;
+        REQUIRE(!below.scrolls, 106);
+        REQUIRE(page.errorPage == error && !swipesTracked, 103);
+        [error scrollWheel:swipeScroll(14, 1)];
+        ShellSetSwipeTestingHooks(-1, NULL);
+        REQUIRE(swipesTracked == 1, 105);
+        // The shell queues its commands for the next run-loop turn.
         dispatch_async(dispatch_get_main_queue(), ^{
-            REQUIRE([shell.address.stringValue isEqual:[fixtureBase stringByAppendingString:@"/new"]], 41);
-            navTest = 9;
-            navigate(shell, [deadBase stringByAppendingString:@"/x"]);
+            REQUIRE(!page.errorPage && !error.superview && listIs(web, @"/a,/b", @"/new", @""), 40);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                REQUIRE([shell.address.stringValue isEqual:[fixtureBase stringByAppendingString:@"/new"]], 41);
+                navTest = 9;
+                navigate(shell, [deadBase stringByAppendingString:@"/x"]);
+            });
         });
         break;
     }
@@ -241,8 +285,66 @@ static void checkNavigation(BrowserPage *page) {
         puts("Original navigation and unload restoration checks passed");
         // Typed navigation replaced and unloaded pages without leaking observers.
         REQUIRE(checkLoadingObservers(), 64);
-        navTest = 0; finishSmoke(0);
+        // Restored views, adopted after unload, accept history swipes too.
+        REQUIRE(everyWebViewSwipes(), 104);
+        puts("Swipe checks passed: WebKit gestures on every page view and Back from the error page");
+        // A new tab whose first load fails has nothing to go back to. Step 9
+        // revived deadBase, so use another closed port.
+        {
+            int closed = fixtureListen(0);
+            uint16_t port = fixturePort(closed);
+            close(closed);
+            REQUIRE(closed >= 0 && port, 112);
+            closedBase = [NSString stringWithFormat:@"http://127.0.0.1:%u", port];
+        }
+        navTest = 22;
+        command([@"new\t" stringByAppendingString:shell.wid]);
+        navigate(shell, [closedBase stringByAppendingString:@"/first"]);
         break;
+    case 22: {
+        // Late reports from the previous tab's page arrive here too.
+        if (page.tab == navTab || !error) return;
+        NSButton *back = (NSButton *)[shell viewWithTag:21];
+        REQUIRE(error.beforeCommit && !page.committed && !web.canGoBack && !back.enabled, 107);
+        navTab = page.tab; navWeb = web;
+        // Neither a swipe nor the Back command does anything.
+        swipesTracked = 0;
+        ShellSetSwipeTestingHooks(1, completedSwipe);
+        [error scrollWheel:swipeScroll(14, 1)];
+        ShellSetSwipeTestingHooks(-1, NULL);
+        REQUIRE(!swipesTracked, 113);
+        command(control(@"back"));
+        dispatch_async(dispatch_get_main_queue(), ^{
+            REQUIRE(page.errorPage == error && error.superview == web && !web.canGoBack && !web.URL &&
+                    [shell.address.stringValue isEqual:[closedBase stringByAppendingString:@"/first"]], 108);
+            navTest = 23;
+            navigate(shell, [fixtureBase stringByAppendingString:@"/a"]);
+        });
+        break;
+    }
+    case 23:
+        REQUIRE(!error && web == navWeb && listIs(web, @"", @"/a", @""), 109);
+        navTest = 24;
+        navigate(shell, [closedBase stringByAppendingString:@"/y"]);
+        break;
+    case 24: { // Only the error page leads back to /a: Back is enabled and a swipe returns.
+        NSButton *back = (NSButton *)[shell viewWithTag:21];
+        REQUIRE(error.beforeCommit && page.committed && !web.canGoBack && back.enabled, 110);
+        swipesTracked = 0;
+        ShellSetSwipeTestingHooks(1, completedSwipe);
+        [error scrollWheel:swipeScroll(14, 1)];
+        ShellSetSwipeTestingHooks(-1, NULL);
+        REQUIRE(swipesTracked == 1, 114);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            REQUIRE(!page.errorPage && listIs(web, @"", @"/a", @""), 111);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                REQUIRE([shell.address.stringValue isEqual:[fixtureBase stringByAppendingString:@"/a"]], 115);
+                puts("Back availability passed: disabled after a failed first load, enabled when only the error page leads back");
+                navTest = 0; finishSmoke(0);
+            });
+        });
+        break;
+    }
     case 14:
         REQUIRE([path isEqual:@"/a"], 49);
         navTab = page.tab; navWeb = web; navTest = 15;

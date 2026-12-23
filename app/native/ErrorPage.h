@@ -45,6 +45,18 @@ static NSString *errorDetail(NSString *code, NSString *host, NSError *error) {
 
 @implementation ErrorPage
 - (BOOL)isFlipped { return YES; }
+// WebKit's own swipe would skip the page committed underneath a provisional
+// failure, or do nothing when only the error page leads back. Swipes over the
+// overlay send the toolbar's Back and Forward commands instead. The overlay
+// keeps every scroll event, so WebKit never starts a second gesture.
+- (void)scrollWheel:(NSEvent *)e {
+    ShellView *shell = (ShellView *)self.window.contentView;
+    if ([shell isKindOfClass:ShellView.class]) [shell trackHistorySwipe:e];
+}
+- (void)swipeWithEvent:(NSEvent *)e {
+    ShellView *shell = (ShellView *)self.window.contentView;
+    if ([shell isKindOfClass:ShellView.class]) [shell historySwipeWithEvent:e];
+}
 // Follows the window's appearance, like the new-tab page and Chrome's error page.
 - (void)drawRect:(NSRect)dirty {
     [ThemeColor(ThemeToolbar) setFill];
