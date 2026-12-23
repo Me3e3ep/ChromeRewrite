@@ -409,6 +409,11 @@ void page_open(uint64_t tab, uint64_t load, const char *raw) {
     // hint already. installMediaHint skips a controller it has seen.
     installMediaHint(config.userContentController);
     WKWebView *web = [[BrowserWebView alloc] initWithFrame:NSMakeRect(0,0,800,600) configuration:config];
+    // Two-finger swipes go Back and Forward with WebKit's sliding preview. WebKit
+    // follows Swipe between pages and natural scrolling, begins only once the
+    // page cannot scroll further sideways, and navigates through the same
+    // back/forward list and delegate callbacks as goBack and goForward.
+    web.allowsBackForwardNavigationGestures = YES;
     web.navigationDelegate = page;
     TransferAttach(page, web);
     page.view = web;
@@ -1226,6 +1231,7 @@ static void finishSmoke(int code) {
 }
 
 static BOOL checkLoadingObservers(void);
+static BOOL everyWebViewSwipes(void);
 #import "NavigationSmoke.h"
 
 // The speaker must clear when a page stops playing, visible or not. These
@@ -1260,6 +1266,12 @@ static void checkMediaHints(BrowserPage *page, void (^next)(void)) {
 }
 
 // Every live web view has exactly one loading observer and nothing else does.
+// Every live WebKit page accepts history swipes.
+static BOOL everyWebViewSwipes(void) {
+    for (BrowserPage *page in pages.allValues)
+        if ([page.view isKindOfClass:WKWebView.class] && !((WKWebView *)page.view).allowsBackForwardNavigationGestures) return NO;
+    return YES;
+}
 static BOOL checkLoadingObservers(void) {
     NSUInteger web = 0;
     for (BrowserPage *page in pages.allValues) {

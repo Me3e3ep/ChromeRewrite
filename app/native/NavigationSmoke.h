@@ -84,6 +84,25 @@ static void savePreview(ShellView *shell, NSString *name) {
         writeToFile:[dir stringByAppendingPathComponent:name] atomically:YES];
 }
 
+// A synthetic trackpad scroll that begins a gesture, and a tracker standing in
+// for -[NSEvent trackSwipeEventWithOptions:…] that completes it.
+static NSEvent *swipeScroll(int32_t dx, int32_t dy) {
+    CGEventRef ref = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, dy, dx);
+    CGEventSetIntegerValueField(ref, kCGScrollWheelEventIsContinuous, 1);
+    CGEventSetIntegerValueField(ref, kCGScrollWheelEventScrollPhase, kCGScrollPhaseBegan);
+    NSEvent *event = [NSEvent eventWithCGEvent:ref];
+    CFRelease(ref);
+    return event;
+}
+static NSUInteger swipesTracked;
+static void completedSwipe(NSEvent *event, CGFloat min, CGFloat max, ShellSwipeHandler handler) {
+    CGFloat sign = event.scrollingDeltaX > 0 ? 1 : -1;
+    swipesTracked++;
+    handler(0.4 * sign, NSEventPhaseChanged, NO);
+    handler(0.8 * sign, NSEventPhaseEnded, NO);
+    handler(sign, NSEventPhaseNone, YES);
+}
+
 static void startNavigation(ShellView *shell) {
     int server = fixtureListen(0), dead = fixtureListen(0);
     deadPort = fixturePort(dead);
@@ -173,12 +192,24 @@ static void checkNavigation(BrowserPage *page) {
                 listIs(web, @"/a,/b", @"/new", @"") &&
                 [shell.address.stringValue isEqual:[deadBase stringByAppendingString:@"/x"]], 39);
         savePreview(shell, @"address-error.png");
-        command(control(@"back"));
-        REQUIRE(!page.errorPage && !error.superview && listIs(web, @"/a,/b", @"/new", @""), 40);
+        // Swiping over the error page goes Back like the toolbar button. Vertical
+        // scrolling and a Forward swipe with no forward history do nothing.
+        REQUIRE(web.allowsBackForwardNavigationGestures, 102);
+        ShellSetSwipeTestingHooks(1, completedSwipe);
+        [error scrollWheel:swipeScroll(2, 24)];
+        [error scrollWheel:swipeScroll(-14, 1)];
+        REQUIRE(page.errorPage == error && !swipesTracked, 103);
+        [error scrollWheel:swipeScroll(14, 1)];
+        ShellSetSwipeTestingHooks(-1, NULL);
+        REQUIRE(swipesTracked == 1, 103);
+        // The shell queues its commands for the next run-loop turn.
         dispatch_async(dispatch_get_main_queue(), ^{
-            REQUIRE([shell.address.stringValue isEqual:[fixtureBase stringByAppendingString:@"/new"]], 41);
-            navTest = 9;
-            navigate(shell, [deadBase stringByAppendingString:@"/x"]);
+            REQUIRE(!page.errorPage && !error.superview && listIs(web, @"/a,/b", @"/new", @""), 40);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                REQUIRE([shell.address.stringValue isEqual:[fixtureBase stringByAppendingString:@"/new"]], 41);
+                navTest = 9;
+                navigate(shell, [deadBase stringByAppendingString:@"/x"]);
+            });
         });
         break;
     }
@@ -241,6 +272,9 @@ static void checkNavigation(BrowserPage *page) {
         puts("Original navigation and unload restoration checks passed");
         // Typed navigation replaced and unloaded pages without leaking observers.
         REQUIRE(checkLoadingObservers(), 64);
+        // Restored views, adopted after unload, accept history swipes too.
+        REQUIRE(everyWebViewSwipes(), 104);
+        puts("Swipe checks passed: WebKit gestures on every page view and Back from the error page");
         navTest = 0; finishSmoke(0);
         break;
     case 14:
