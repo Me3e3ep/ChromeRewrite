@@ -59,6 +59,9 @@ static NSString *UnloadSmokeHTML(NSString *address) {
         @"typed": [read stringByAppendingString:@"<textarea id=t style='position:fixed;left:0;top:60px;width:200px;height:60px'></textarea>"],
         @"focus": [read stringByAppendingString:@"<textarea id=t></textarea><script>document.getElementById('t').focus()</script>"],
         @"playing": [read stringByAppendingFormat:@"<audio id=a loop src='%@'></audio><script>document.getElementById('a').play()</script>", unloadSilence()],
+        // WebKit reports this never-played element as playing.
+        @"unplayed": [read stringByAppendingFormat:@"<video src='%@'></video>", unloadSilence()],
+        @"webaudio": [read stringByAppendingString:@"<script>window.context = new AudioContext()</script>"],
         @"played": [read stringByAppendingFormat:@"<audio id=a src='%@'></audio>"
                     "<script>const a = document.getElementById('a'); a.onplaying = () => a.pause(); a.play()</script>", unloadSilence()],
         @"download": [read stringByAppendingString:@"<a id=slow download>slow</a>"],
@@ -190,6 +193,33 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                 });
             });
         },
+        // F01: the speaker shows only for media that really plays.
+        @"playing": ^(BrowserPage *page, WKWebView *web, dispatch_block_t next) {
+            unloadWait(^BOOL { return page.playing && (page_activity(page.load) & 1); }, 3, 158, @"no speaker while playing", next);
+        },
+        @"unplayed": ^(BrowserPage *page, WKWebView *web, dispatch_block_t next) {
+            __block BOOL webkitPlaying = NO;
+            [web requestMediaPlaybackStateWithCompletionHandler:^(WKMediaPlaybackState state) {
+                webkitPlaying = state == WKMediaPlaybackStatePlaying;
+                sampleMedia(page, nil);
+            }];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                if (!webkitPlaying) { unloadFail(159, @"WebKit no longer reports unplayed media as playing; revisit F01"); return; }
+                if (page.playing || (page_activity(page.load) & 1)) { unloadFail(160, @"speaker for media that never played"); return; }
+                next();
+            });
+        },
+        // Web Audio stays with WebKit's own answer, and the page sees a native constructor.
+        @"webaudio": ^(BrowserPage *page, WKWebView *web, dispatch_block_t next) {
+            [web evaluateJavaScript:@"[new AudioContext() instanceof AudioContext, context.constructor === AudioContext,"
+                 " Function.prototype.toString.call(AudioContext).replace(/\\s+/g, ' ')].join('|')"
+                completionHandler:^(id seen, NSError *e) {
+                if (![seen isEqual:@"true|true|function AudioContext() { [native code] }"]) {
+                    unloadFail(161, [NSString stringWithFormat:@"AudioContext looks wrapped: %@", seen ?: e]); return;
+                }
+                unloadWait(^BOOL { return UnloadStateFor(page).rawMedia; }, 3, 162, @"Web Audio not noted", next);
+            }];
+        },
         @"download": ^(BrowserPage *page, WKWebView *web, dispatch_block_t next) {
             NSString *slow = [NSString stringWithFormat:@"http://127.0.0.1:%d/unload-slow", port];
             [web evaluateJavaScript:[NSString stringWithFormat:@"const a = document.getElementById('slow'); a.href = '%@'; a.click()", slow]
@@ -206,7 +236,7 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
             });
         },
     };
-    NSArray *names = @[@"read", @"hist-a", @"typed", @"focus", @"playing", @"played", @"download", @"beforeunload", @"unload", @"removed", @"opener"];
+    NSArray *names = @[@"read", @"hist-a", @"unplayed", @"webaudio", @"typed", @"focus", @"playing", @"played", @"download", @"beforeunload", @"unload", @"removed", @"opener"];
     unloadOpen(shell, names, steps, opened, ^{
         command([@"new\t" stringByAppendingString:shell.wid]);
         NSString *blank = shell.selected;
@@ -221,10 +251,10 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
                 command(@"pressure\tnormal");
                 command(@"smoke-clock\t0");
-                BrowserPage *hist = opened[@"hist-a"][1];
-                if (pages[@(read.load)] || pages[@(hist.load)]) {
-                    unloadFail(150, [NSString stringWithFormat:@"untouched pages kept: read %d, history %d",
-                                     pages[@(read.load)] != nil, pages[@(hist.load)] != nil]);
+                BrowserPage *hist = opened[@"hist-a"][1], *unplayed = opened[@"unplayed"][1];
+                if (pages[@(read.load)] || pages[@(hist.load)] || pages[@(unplayed.load)]) {
+                    unloadFail(150, [NSString stringWithFormat:@"untouched pages kept: read %d, history %d, unplayed media %d",
+                                     pages[@(read.load)] != nil, pages[@(hist.load)] != nil, pages[@(unplayed.load)] != nil]);
                     return;
                 }
                 for (NSString *name in @[@"typed", @"focus", @"playing", @"played", @"download", @"beforeunload", @"unload", @"removed", @"opener"]) {
@@ -265,7 +295,8 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                         }, 3, 156, @"download cancel", ^{
                         center.list.clear();
                         if (center.records.count) { unloadFail(157, @"download records left"); return; }
-                        puts("Untouched page checks passed: scripted page released under pressure with scroll and history restored; "
+                        puts("Untouched page checks passed: scripted page and never-played media released under pressure with scroll and history restored; "
+                             "speaker only for playing media; Web Audio noted; "
                              "typed, focused, playing, recently played, downloading, beforeunload, unload, removed-handler and opener pages kept; page script cannot clear a veto");
                         done();
                         });

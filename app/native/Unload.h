@@ -48,9 +48,27 @@ static NSString *const UnloadLedgerSource =
      "  }, {capture: true, passive: true});"
      // Set by the page-world registration hook below. A page can only add it.
      "addEventListener('chromerewrite-unload-veto', () => mark('beforeunload'), true);"
+     // Raw WebKit playback is trusted for Web Audio and media outside the DOM.
+     "addEventListener('chromerewrite-unload-rawmedia', () => mark('raw-media'), true);"
+     // Whether this frame really plays media now. WebKit also reports elements
+     // that never played or are paused as playing.
+     "const frame = Math.random().toString(36).slice(2);"
+     "let playing = false;"
+     "const send = body => { try { window.webkit.messageHandlers.unloadSignal.postMessage(body); } catch (e) {} };"
+     "const nowPlaying = () => {"
+     "  const roots = [document];"
+     "  for (let i = 0; i < roots.length; i++)"
+     "    for (const e of roots[i].querySelectorAll('*')) {"
+     "      if (e.shadowRoot) roots.push(e.shadowRoot);"
+     "      if ((e.localName === 'video' || e.localName === 'audio') && !e.paused && !e.ended) return true;"
+     "    }"
+     "  return false;"
+     "};"
+     "const report = () => { const now = nowPlaying(); if (now !== playing) { playing = now; send({frame, playing}); } };"
+     "addEventListener('pagehide', () => { if (playing) { playing = false; send({frame, playing}); } }, true);"
      "let media = -Infinity;"
-     "for (const type of ['play','playing','pause','ended','volumechange','seeking'])"
-     "  addEventListener(type, e => { if (e.isTrusted) { media = performance.now(); mark('media'); } }, true);"
+     "for (const type of ['play','playing','pause','ended','emptied','volumechange','seeking'])"
+     "  addEventListener(type, e => { if (e.isTrusted) { media = performance.now(); mark('media'); report(); } }, true);"
      "if (top !== self) return;"
      "const text = /^(text|search|email|url|tel|password|number|date|datetime-local|month|week|time)$/;"
      "const edited = e => {"
@@ -98,7 +116,9 @@ static NSString *const UnloadLedgerSource =
 
 // Page world, every frame, document start. Notes beforeunload and unload
 // handlers: addEventListener on the window and the onbeforeunload and onunload
-// setters, including the body forms. It can only add a mark, which the
+// setters, including the body forms. Also notes media the ledger cannot see:
+// Web Audio, play() outside the document or in a shadow root, and closed
+// shadow roots. It can only add a mark, which the
 // ledger keeps; removing the handler later does not clear it. Wrapped
 // natives keep their names and print as native code.
 static NSString *const UnloadRegistrationSource =
@@ -124,6 +144,26 @@ static NSString *const UnloadRegistrationSource =
      "return;"
      "}"
      "};"
+     "const raw = () => { try { fire.call(target, new Ev('chromerewrite-unload-rawmedia')); } catch (e) {} };"
+     "for (const name of ['AudioContext', 'webkitAudioContext']) {"
+     "const C = window[name];"
+     "if (typeof C !== 'function') continue;"
+     "const P = new Proxy(C, {construct(f, args, next) { raw(); return Reflect.construct(f, args, next); }});"
+     "natives.set(P, C);"
+     "if (C.prototype && C.prototype.constructor === C) C.prototype.constructor = P;"
+     "window[name] = P;"
+     "}"
+     "const media = window.HTMLMediaElement && HTMLMediaElement.prototype;"
+     "if (media) media.play = wrap(media.play, (play, self, args) => {"
+     "if (self && (!self.isConnected || self.getRootNode() !== document)) raw();"
+     "return apply(play, self, args);"
+     "});"
+     // The ledger cannot look inside a closed shadow root.
+     "const shadow = Element.prototype;"
+     "if (shadow.attachShadow) shadow.attachShadow = wrap(shadow.attachShadow, (attach, self, args) => {"
+     "if (args[0] && args[0].mode === 'closed') raw();"
+     "return apply(attach, self, args);"
+     "});"
      "for (const name of ['onbeforeunload', 'onunload']) {"
      "hook(window, name);"
      "if (window.HTMLBodyElement) hook(HTMLBodyElement.prototype, name);"
@@ -137,7 +177,9 @@ static NSString *const UnloadRegistrationSource =
 @interface UnloadState : NSObject
 @property uint32_t marks;
 @property NSTimeInterval mediaAt, probedAt;
-@property BOOL probing;
+@property BOOL probing, rawMedia;
+// Frames whose ledger reports media really playing.
+@property(nonatomic, strong) NSMutableSet<NSString *> *playingFrames;
 @end
 @implementation UnloadState
 @end
@@ -145,10 +187,16 @@ static NSMapTable<BrowserPage *, UnloadState *> *unloadStates;
 static UnloadState *UnloadStateFor(BrowserPage *page) {
     if (!unloadStates) unloadStates = [NSMapTable weakToStrongObjectsMapTable];
     UnloadState *state = [unloadStates objectForKey:page];
-    if (!state) { state = [UnloadState new]; state.mediaAt = -INFINITY; state.probedAt = -INFINITY; [unloadStates setObject:state forKey:page]; }
+    if (!state) {
+        state = [UnloadState new];
+        state.mediaAt = state.probedAt = -INFINITY;
+        state.playingFrames = [NSMutableSet set];
+        [unloadStates setObject:state forKey:page];
+    }
     return state;
 }
 
+static void sampleMedia(BrowserPage *page, dispatch_group_t checks);
 @interface UnloadSignalHandler : NSObject <WKScriptMessageHandler>
 @end
 @implementation UnloadSignalHandler
@@ -156,6 +204,14 @@ static UnloadState *UnloadStateFor(BrowserPage *page) {
     for (BrowserPage *page in pages.allValues) {
         if (page.view != message.webView) continue;
         UnloadState *state = UnloadStateFor(page);
+        NSDictionary *body = [message.body isKindOfClass:NSDictionary.class] ? message.body : nil;
+        if ([body[@"frame"] isKindOfClass:NSString.class] && [body[@"playing"] isKindOfClass:NSNumber.class]) {
+            if ([body[@"playing"] boolValue]) [state.playingFrames addObject:body[@"frame"]];
+            else [state.playingFrames removeObject:body[@"frame"]];
+            sampleMedia(page, nil);
+            return;
+        }
+        if ([message.body isEqual:@"raw-media"]) { state.rawMedia = YES; sampleMedia(page, nil); return; }
         NSDictionary *bits = @{@"input": @(UnloadInput), @"keys": @(UnloadKeys), @"frame-click": @(UnloadFrameClick),
                                @"beforeunload": @(UnloadBeforeUnload), @"media": @0};
         NSNumber *bit = [message.body isKindOfClass:NSString.class] ? bits[message.body] : nil;
@@ -182,6 +238,20 @@ static void UnloadInstall(WKUserContentController *controller) {
 static void UnloadReset(BrowserPage *page) {
     UnloadState *state = [unloadStates objectForKey:page];
     state.marks = 0;
+    state.rawMedia = NO;
+    [state.playingFrames removeAllObjects];
+}
+
+// WebKit reports any media element with a source as playing, even one that
+// never played or is paused. Believe it only when a frame's ledger sees real
+// playback, or for Web Audio and media outside the document, which the
+// ledger cannot inspect.
+API_AVAILABLE(macos(12.0))
+static BOOL UnloadAudible(BrowserPage *page, WKMediaPlaybackState webkit) {
+    if (webkit != WKMediaPlaybackStatePlaying) return NO;
+    // Every web view runs the ledger, so no report means no real playback.
+    UnloadState *state = UnloadStateFor(page);
+    return state.rawMedia || state.playingFrames.count;
 }
 
 static void UnloadMediaSeen(BrowserPage *page) {

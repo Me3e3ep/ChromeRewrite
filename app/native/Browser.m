@@ -339,8 +339,8 @@ static BOOL restoreHistory(BrowserPage *page, WKWebView *web, NSString *address)
 static void sampleMedia(BrowserPage *page, dispatch_group_t checks);
 // Trusted media events in any frame ask the host to re-sample playback, so a
 // background tab's speaker appears when it starts and clears when a media key
-// pauses it. The message carries nothing, the page's own scripts cannot reach
-// this world, and WebKit's playback state stays the only source of truth.
+// pauses it. The message carries nothing and the page's own scripts cannot
+// reach this world. WebKit's playback state is confirmed by UnloadAudible.
 // Idle pages cost nothing. Media that never enters the document, such as a
 // detached Audio object or Web Audio, is only seen by the visible-tab poll.
 @interface MediaHintHandler : NSObject <WKScriptMessageHandler>
@@ -600,9 +600,9 @@ void web_probe(uint64_t load, bool simulate, bool untouched, WebReady ready) {
     };
     if (@available(macOS 12.0, *)) {
         [web requestMediaPlaybackStateWithCompletionHandler:^(WKMediaPlaybackState state) {
-            // Playing media, including Web Audio, keeps every page. Paused
-            // media keeps only a passive one.
-            BOOL quiet = state == WKMediaPlaybackStateNone || (untouched && state == WKMediaPlaybackStatePaused);
+            // Audible media, including Web Audio, keeps every page. Any media
+            // element keeps a passive one.
+            BOOL quiet = state == WKMediaPlaybackStateNone || (untouched && !UnloadAudible(page, state));
             if (!quiet || !canProbe(page, generation)) return;
             [web evaluateJavaScript:@"globalThis.readOnlyPosition?.()"
                 inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld
@@ -1014,7 +1014,7 @@ static void sampleMedia(BrowserPage *page, dispatch_group_t checks) {
             page.checkingMedia = NO;
             if (checks) dispatch_group_leave(checks);
             if (generation != page.generation || pages[@(page.load)] != page) return;
-            BOOL playing = state == WKMediaPlaybackStatePlaying;
+            BOOL playing = UnloadAudible(page, state);
             if (playing != page.playing) { page.playing = playing; scheduleRefresh(); }
             if (page.recheckMedia) sampleMedia(page, nil);
         }];
