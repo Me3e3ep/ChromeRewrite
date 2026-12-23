@@ -285,6 +285,21 @@ static void checkKeys(NSWindow *w, ShellView *shell, BrowserPage *a) {
     const NSEventModifierFlags cmd=NSEventModifierFlagCommand, shift=NSEventModifierFlagShift;
     [w makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
+    // Activation arrives as AppKit events, which a bare run loop does not
+    // dispatch. The launch event comes with them; BrowserHost's launch handler
+    // starts the Rust coordinator, which this fixture does not link.
+    __block BOOL launched=NO;
+    id token=[NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidFinishLaunchingNotification
+        object:NSApp queue:nil usingBlock:^(NSNotification *note){ launched=YES; }];
+    id<NSApplicationDelegate> delegate=NSApp.delegate;
+    NSApp.delegate=nil;
+    NSDate *end=[NSDate dateWithTimeIntervalSinceNow:10];
+    while (!(w.keyWindow && launched) && end.timeIntervalSinceNow>0) {
+        NSEvent *e=[NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate dateWithTimeIntervalSinceNow:0.02] inMode:NSDefaultRunLoopMode dequeue:YES];
+        if (e) [NSApp sendEvent:e];
+    }
+    NSApp.delegate=delegate;
+    [NSNotificationCenter.defaultCenter removeObserver:token];
     waitUntil(@"key window (needs an unlocked desktop session)",^BOOL{ return w.keyWindow; });
     [w makeFirstResponder:web];
     key(w,24,@"=",@"=",cmd);

@@ -253,15 +253,16 @@ static void checkPlacement(NSUserDefaults *suite) {
     NSWindow *first=browserWindow();
     ShellPlaceNewWindow(first);
     assert(NSEqualRects(first.frame,saved));
-    [first orderFront:nil];
+    [first orderFrontRegardless];
     spin(0.05);
     assert(first.visible);
+    // orderFrontRegardless, because the test process may not be the active app.
     // The next one cascades from it, at its size.
     NSWindow *second=browserWindow();
     ShellPlaceNewWindow(second);
     assert(NSEqualSizes(second.frame.size,saved.size));
     assert(NSMinX(second.frame)==NSMinX(saved)+22 && NSMaxY(second.frame)==NSMaxY(saved)-22);
-    [second orderFront:nil];
+    [second orderFrontRegardless];
     spin(0.05);
     NSWindow *third=browserWindow();
     ShellPlaceNewWindow(third);
