@@ -150,20 +150,45 @@ int main(void) {
     for (NSString *h in @[@"example.com", @"10.0.0.1", @"128.0.0.1", @"localhost.example.com", @"[::2]"])
         if (ShellLoopbackHost(h)) { failures++; fprintf(stderr, "FAIL not loopback %s\n", h.UTF8String); }
 
-    // Fallback errors: connection and TLS failures only.
+    // Fallback errors: refused, reset, timed out and TLS handshake failures
+    // only. Certificate errors never fall back.
     NSError *(^err)(NSInteger) = ^(NSInteger code) { return [NSError errorWithDomain:NSURLErrorDomain code:code userInfo:nil]; };
+    NSError *(^tls)(NSDictionary *) = ^(NSDictionary *info) {
+        return [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorSecureConnectionFailed userInfo:info];
+    };
     for (NSNumber *code in @[@(NSURLErrorCannotConnectToHost), @(NSURLErrorSecureConnectionFailed),
-                              @(NSURLErrorServerCertificateUntrusted), @(NSURLErrorTimedOut),
-                              @(NSURLErrorNetworkConnectionLost)])
+                              @(NSURLErrorTimedOut), @(NSURLErrorNetworkConnectionLost)])
         if (!ShellHTTPSFallbackError(err(code.integerValue))) { failures++; fprintf(stderr, "FAIL fallback %ld\n", code.longValue); }
     for (NSNumber *code in @[@(NSURLErrorCannotFindHost), @(NSURLErrorDNSLookupFailed), @(NSURLErrorNotConnectedToInternet),
                               @(NSURLErrorCancelled), @(NSURLErrorBadURL), @(NSURLErrorClientCertificateRequired),
                               @(NSURLErrorClientCertificateRejected), @(NSURLErrorBadServerResponse),
-                              @(NSURLErrorCannotParseResponse), @(NSURLErrorHTTPTooManyRedirects)])
+                              @(NSURLErrorCannotParseResponse), @(NSURLErrorHTTPTooManyRedirects),
+                              @(NSURLErrorServerCertificateHasBadDate), @(NSURLErrorServerCertificateUntrusted),
+                              @(NSURLErrorServerCertificateHasUnknownRoot), @(NSURLErrorServerCertificateNotYetValid),
+                              @(NSURLErrorAppTransportSecurityRequiresSecureConnection), @(NSURLErrorUnknown)])
         if (ShellHTTPSFallbackError(err(code.integerValue))) { failures++; fprintf(stderr, "FAIL no fallback %ld\n", code.longValue); }
     if (ShellHTTPSFallbackError([NSError errorWithDomain:@"WebKitErrorDomain" code:102 userInfo:nil])) failures++;
-    if (!ShellCertificateError(err(NSURLErrorServerCertificateHasUnknownRoot)) ||
-        ShellCertificateError(err(NSURLErrorSecureConnectionFailed))) { failures++; fprintf(stderr, "FAIL certificate errors\n"); }
+    for (NSNumber *code in @[@(NSURLErrorServerCertificateHasBadDate), @(NSURLErrorServerCertificateUntrusted),
+                              @(NSURLErrorServerCertificateHasUnknownRoot), @(NSURLErrorServerCertificateNotYetValid)])
+        if (!ShellCertificateError(err(code.integerValue))) { failures++; fprintf(stderr, "FAIL certificate %ld\n", code.longValue); }
+    if (ShellCertificateError(err(NSURLErrorSecureConnectionFailed)) || ShellCertificateError(err(NSURLErrorCannotConnectToHost)) ||
+        ShellCertificateError(err(NSURLErrorClientCertificateRequired))) { failures++; fprintf(stderr, "FAIL not certificate errors\n"); }
+    // A generic TLS failure is a certificate error, and never falls back, when
+    // a peer trust or chain is attached or the SSL code is a certificate one
+    // (-9807 chain invalid, -9813 no root, -9814 expired, -9843 host mismatch).
+    // Other SSL codes (-9806 closed abort, -9824 handshake, -9836 protocol
+    // version) still fall back.
+    for (NSDictionary *info in @[@{@"_kCFStreamErrorCodeKey": @(-9807)}, @{@"_kCFStreamErrorCodeKey": @(-9813)},
+                                 @{@"_kCFStreamErrorCodeKey": @(-9814)}, @{@"_kCFStreamErrorCodeKey": @(-9843)},
+                                 @{@"_kCFStreamErrorCodeKey": @(-9828)}, @{@"NSErrorPeerCertificateChainKey": @[]},
+                                 @{NSURLErrorFailingURLPeerTrustErrorKey: @"trust"}])
+        if (!ShellCertificateError(tls(info)) || ShellHTTPSFallbackError(tls(info))) {
+            failures++; fprintf(stderr, "FAIL certificate TLS failure %s\n", info.description.UTF8String);
+        }
+    for (NSNumber *ssl in @[@(-9806), @(-9824), @(-9836), @(-9809)])
+        if (ShellCertificateError(tls(@{@"_kCFStreamErrorCodeKey": ssl})) || !ShellHTTPSFallbackError(tls(@{@"_kCFStreamErrorCodeKey": ssl}))) {
+            failures++; fprintf(stderr, "FAIL handshake failure %ld\n", ssl.longValue);
+        }
     if (!ShellKnownTLD(@"com") || !ShellKnownTLD(@"py") || ShellKnownTLD(@"js") || ShellKnownTLD(@"local") ||
         !ShellKnownTLD(@"xn--p1ai") || !ShellKnownTLD(@"COM") || !ShellKnownTLD(@"kids") || ShellKnownTLD(@"afamilycompany")) { failures++; fprintf(stderr, "FAIL known TLDs\n"); }
 

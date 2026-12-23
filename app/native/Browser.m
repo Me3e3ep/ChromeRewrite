@@ -117,7 +117,8 @@ void user_notice(const char *message) {
 - (WKNavigation *)loadTyped:(NSURL *)url fallback:(NSURL *)fallback;
 @end
 
-static NSUInteger httpFallbackCount;  // For the smoke test.
+static NSUInteger httpFallbackCount;  // For the smoke test, with the last
+static NSInteger httpFallbackCode;    // error that caused a fallback.
 
 // Load IDs are unique across all windows. Closing a page removes the only
 // owning entry and makes any queued callbacks for that generation harmless.
@@ -246,8 +247,10 @@ static BOOL ignoredFailure(NSError *error) {
     // it over http. HTTP responses of any status never reach this callback.
     NSURL *fallback = navigation && navigation == self.fallbackNavigation ? self.httpFallback : nil;
     if (navigation == self.fallbackNavigation) [self dropFallback];
+    // A certificate error never falls back: it shows the privacy error page.
     if (fallback && ShellHTTPSFallbackError(error)) {
         httpFallbackCount++;
+        httpFallbackCode = error.code;
         NSURL *upgraded = error.userInfo[NSURLErrorFailingURLErrorKey];
         WKNavigation *downgrade = [self loadTyped:fallback fallback:nil];
         if ([upgraded isKindOfClass:NSURL.class] && downgrade) {

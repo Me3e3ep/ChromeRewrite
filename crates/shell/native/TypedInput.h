@@ -317,37 +317,53 @@ static ShellInputKind ShellClassifyInput(NSString *raw, NSURL **url, NSURL **fal
     return ShellInputURL;
 }
 
-// Errors after which an upgraded https load falls back to http, mirroring
-// HttpsUpgradesInterceptor::MaybeCreateLoaderForResponse: connection and TLS
-// failures fall back. An HTTP response of any status never does, and neither
-// do name resolution or offline errors, which http would hit as well.
-__attribute__((unused)) static BOOL ShellHTTPSFallbackError(NSError *error) {
+// A generic TLS failure (-1200) that still shows a certificate was
+// evaluated: a peer trust is attached or the SSL error is a certificate one
+// (errSSLXCertChainInvalid -9807, errSSLBadCert -9808, errSSLUnknownRootCert
+// -9812, errSSLNoRootCert -9813, errSSLCertExpired -9814,
+// errSSLCertNotYetValid -9815, errSSLPeerBadCert … errSSLPeerCertUnknown
+// -9825 … -9829, errSSLHostNameMismatch -9843). Such a failure counts as a
+// certificate error: when unsure, never fall back.
+__attribute__((unused)) static BOOL ShellCertificateEvidence(NSError *error) {
+    if (error.userInfo[NSURLErrorFailingURLPeerTrustErrorKey] || error.userInfo[@"NSErrorPeerCertificateChainKey"]) return YES;
+    NSInteger ssl = [error.userInfo[@"_kCFStreamErrorCodeKey"] integerValue];
+    return (ssl <= -9807 && ssl >= -9815 && ssl != -9809 && ssl != -9810 && ssl != -9811) ||
+        (ssl <= -9825 && ssl >= -9829) || ssl == -9843;
+}
+
+// Certificate failures (WebKit reports an untrusted issuer, a bad date and a
+// hostname mismatch all as -1202): Chrome's "Your connection is not private"
+// page and red "Not secure" chip (security_state.cc HasMajorCertificateError
+// → DANGEROUS). A typed upgrade never falls back to http after one.
+__attribute__((unused)) static BOOL ShellCertificateError(NSError *error) {
     if (![error.domain isEqual:NSURLErrorDomain]) return NO;
     switch (error.code) {
-        case NSURLErrorCannotConnectToHost:
-        case NSURLErrorSecureConnectionFailed:
-        case NSURLErrorServerCertificateHasBadDate:
-        case NSURLErrorServerCertificateUntrusted:
-        case NSURLErrorServerCertificateHasUnknownRoot:
-        case NSURLErrorServerCertificateNotYetValid:
-        case NSURLErrorNetworkConnectionLost:
-        case NSURLErrorTimedOut:
+        case NSURLErrorServerCertificateHasBadDate:      // -1201
+        case NSURLErrorServerCertificateUntrusted:       // -1202
+        case NSURLErrorServerCertificateHasUnknownRoot:  // -1203
+        case NSURLErrorServerCertificateNotYetValid:     // -1204
             return YES;
+        case NSURLErrorSecureConnectionFailed:           // -1200, see above
+            return ShellCertificateEvidence(error);
         default:
             return NO;
     }
 }
 
-// Certificate failures show Chrome's red "Not secure" (security_state.cc
-// HasMajorCertificateError → DANGEROUS).
-__attribute__((unused)) static BOOL ShellCertificateError(NSError *error) {
+// Errors after which an upgraded https load falls back to http, mirroring
+// HttpsUpgradesInterceptor::MaybeCreateLoaderForResponse: connection and TLS
+// handshake failures fall back. Certificate errors, client certificate
+// requests, HTTP responses of any status, name resolution and offline errors
+// never do. Every other code does not fall back either.
+__attribute__((unused)) static BOOL ShellHTTPSFallbackError(NSError *error) {
     if (![error.domain isEqual:NSURLErrorDomain]) return NO;
     switch (error.code) {
-        case NSURLErrorServerCertificateHasBadDate:
-        case NSURLErrorServerCertificateUntrusted:
-        case NSURLErrorServerCertificateHasUnknownRoot:
-        case NSURLErrorServerCertificateNotYetValid:
+        case NSURLErrorCannotConnectToHost:    // -1004 refused
+        case NSURLErrorNetworkConnectionLost:  // -1005 reset
+        case NSURLErrorTimedOut:               // -1001
             return YES;
+        case NSURLErrorSecureConnectionFailed:  // -1200 handshake failure, unless a certificate was involved
+            return !ShellCertificateEvidence(error);
         default:
             return NO;
     }

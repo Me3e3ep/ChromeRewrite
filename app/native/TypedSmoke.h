@@ -6,7 +6,8 @@
 // never falls back, 115 loopback http shows no "Not secure", 116 a URL WebKit
 // rewrites still falls back, 117 a redirect drops the fallback, 118 the red
 // chip from a certificate failure, 120 Reload after both fail tries https
-// again, 121 typed credentials never fall back to http, 119 setup.
+// again, 121 typed credentials never fall back to http, 122 a certificate
+// error never falls back and shows the privacy error, 119 setup.
 
 // While set, the generic page check (checkSmoke) ignores this stage's pages.
 static BOOL typedTest;
@@ -45,6 +46,8 @@ static void TypedRedirect(ShellView *shell, int server, uint16_t port, uint16_t 
 static void TypedCertificate(ShellView *shell, int server, uint16_t port, uint16_t refused);
 static void TypedReload(ShellView *shell, int server, uint16_t port, uint16_t refused, NSArray<NSString *> *paths, NSUInteger count);
 static void TypedCredentials(ShellView *shell, int server, uint16_t port, uint16_t refused);
+static void TypedNoCertificateFallback(ShellView *shell, int server, uint16_t port, uint16_t refused);
+static NSInteger typedHandshakeCode;
 
 static void TypedSmoke(ShellView *shell) {
     typedTest = YES;
@@ -74,6 +77,7 @@ static void TypedSmoke(ShellView *shell) {
         navigate(shell, [NSString stringWithFormat:@"127.0.0.1:%u/tls", port]);
         typedWait(^BOOL { return typedLoaded(shell, tls); }, 10, 113, @"TLS failure fallback", ^{
           if (httpFallbackCount != 2) { typedFail(113, @"loaded without trying https"); return; }
+          typedHandshakeCode = httpFallbackCode;
           ShellTypedInputHTTPSPortForTesting = 0;
           if (shell.securityLevel != ShellSecurityNone) { typedFail(115, @"127.0.0.1 shows Not secure"); return; }
           // A page-initiated load of the very https address the typed load
@@ -168,7 +172,78 @@ static void TypedCertificate(ShellView *shell, int server, uint16_t port, uint16
       if (!page.errorPage || !page.certificateError) { typedFail(118, @"certificate flag lost"); return; }
       typedWait(^BOOL { return shell.securityLevel == ShellSecurityDangerous; }, 10, 118, @"red Not secure chip", ^{
         if (![shell.siteButton.title hasSuffix:@"Not secure"]) { typedFail(118, @"chip label"); return; }
-        TypedReload(shell, server, port, refused, @[@"/both", @"/a/../both2", @"/q?x=it's"], 5);
+        TypedNoCertificateFallback(shell, server, port, refused);
+      });
+    });
+}
+
+// A typed upgrade whose certificate fails never falls back to http: it shows
+// "Your connection is not private" with the red chip, and Reload tries https
+// again. A generic TLS failure that carries a certificate counts as one; a
+// plain handshake failure still falls back, and an explicit http:// address
+// still loads. The https port accepts and never answers, so the upgrade stays
+// pending while each failure is delivered to the navigation delegate as
+// WebKit delivers it (WebKit reports untrusted, expired and mismatched
+// certificates as -1202; a trusted TLS server is not available offline).
+static void TypedNoCertificateFallback(ShellView *shell, int server, uint16_t port, uint16_t refused) {
+    int silent = fixtureListen(0);
+    uint16_t silentPort = fixturePort(silent);
+    if (silent < 0 || !silentPort) { typedFail(119, @"no silent port"); return; }
+    NSUInteger before = httpFallbackCount;
+    // Starts a typed upgrade and fails it with this error once it is pending.
+    void (^fail)(NSString *, NSInteger, NSDictionary *, dispatch_block_t) = ^(NSString *path, NSInteger code, NSDictionary *extra, dispatch_block_t then) {
+        ShellTypedInputHTTPSPortForTesting = silentPort;
+        navigate(shell, [NSString stringWithFormat:@"127.0.0.1:%u%@", port, path]);
+        typedWait(^BOOL { return typedPage(shell).fallbackNavigation != nil; }, 10, 122, [@"pending upgrade " stringByAppendingString:path], ^{
+            BrowserPage *page = typedPage(shell);
+            WKWebView *web = (WKWebView *)page.view;
+            NSMutableDictionary *info = [NSMutableDictionary dictionaryWithDictionary:extra ?: @{}];
+            info[NSURLErrorFailingURLErrorKey] = [NSURL URLWithString:[NSString stringWithFormat:@"https://127.0.0.1:%u%@", refused, path]];
+            [page webView:web didFailProvisionalNavigation:page.fallbackNavigation withError:[NSError errorWithDomain:NSURLErrorDomain code:code userInfo:info]];
+            then();
+        });
+    };
+    BOOL (^privacyPage)(NSString *) = ^BOOL(NSString *code) {
+        BrowserPage *page = typedPage(shell);
+        return page.errorPage && page.certificateError && [page.errorPage.code isEqual:code] &&
+            [page.errorPage.accessibilityLabel isEqual:@"Your connection is not private"] &&
+            [page.errorPage.failedURL.scheme isEqual:@"https"];
+    };
+    fail(@"/untrusted", NSURLErrorServerCertificateUntrusted, nil, ^{
+      [(WKWebView *)typedPage(shell).view stopLoading];
+      if (httpFallbackCount != before || !privacyPage(@"NET::ERR_CERT_AUTHORITY_INVALID")) { typedFail(122, @"untrusted certificate fell back or no privacy page"); return; }
+      typedWait(^BOOL { return shell.securityLevel == ShellSecurityDangerous; }, 10, 122, @"red chip on the privacy page", ^{
+        // Reload retries the https address (refused here), never http.
+        page_control(typedPage(shell).load, 0);
+        typedWait(^BOOL {
+            BrowserPage *page = typedPage(shell);
+            return [page.errorPage.code isEqual:@"ERR_CONNECTION_REFUSED"] && [page.errorPage.failedURL.scheme isEqual:@"https"];
+        }, 10, 122, @"Reload retried https", ^{
+          if (httpFallbackCount != before) { typedFail(122, @"Reload fell back to http"); return; }
+          fail(@"/expired", NSURLErrorServerCertificateHasBadDate, nil, ^{
+            [(WKWebView *)typedPage(shell).view stopLoading];
+            if (httpFallbackCount != before || !privacyPage(@"NET::ERR_CERT_DATE_INVALID")) { typedFail(122, @"expired certificate fell back"); return; }
+            // A generic TLS failure with a certificate attached: unsure, so no fallback.
+            fail(@"/generic-cert", NSURLErrorSecureConnectionFailed, @{@"_kCFStreamErrorCodeKey": @(-9807)}, ^{
+              [(WKWebView *)typedPage(shell).view stopLoading];
+              if (httpFallbackCount != before || !privacyPage(@"NET::ERR_CERT_INVALID")) { typedFail(122, @"certificate TLS failure fell back"); return; }
+              // A plain handshake failure still falls back.
+              fail(@"/handshake", NSURLErrorSecureConnectionFailed, nil, ^{
+                typedWait(^BOOL { return typedLoadedPath(shell, port, @"/handshake"); }, 10, 122, @"handshake failure fallback", ^{
+                  if (httpFallbackCount != before + 1) { typedFail(122, @"handshake failure did not fall back"); return; }
+                  // An explicit http:// address loads as typed, never upgraded.
+                  navigate(shell, [NSString stringWithFormat:@"http://127.0.0.1:%u/explicit", port]);
+                  typedWait(^BOOL { return typedLoadedPath(shell, port, @"/explicit"); }, 10, 122, @"explicit http", ^{
+                    if (httpFallbackCount != before + 1) { typedFail(122, @"explicit http was upgraded"); return; }
+                    ShellTypedInputHTTPSPortForTesting = 0;
+                    close(silent);
+                    TypedReload(shell, server, port, refused, @[@"/both", @"/a/../both2", @"/q?x=it's"], httpFallbackCount + 1);
+                  });
+                });
+              });
+            });
+          });
+        });
       });
     });
 }
@@ -243,8 +318,9 @@ static void TypedCredentials(ShellView *shell, int server, uint16_t port, uint16
           close(auth);
           close(server);
           typedTest = NO;
-          puts("Typed address checks passed: c++ encoding, localhost:PORT, refused and TLS https fallback, "
-               "no link fallback, rewritten URLs, redirect, red chip, Reload retries https, no cleartext credentials");
+          printf("Typed address checks passed: c++ encoding, localhost:PORT, refused and TLS https fallback "
+                 "(handshake error %ld), no link fallback, rewritten URLs, redirect, red chip, no certificate fallback, "
+                 "Reload retries https, no cleartext credentials\n", (long)typedHandshakeCode);
           finishSmoke(0);
         });
       });
