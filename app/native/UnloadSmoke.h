@@ -272,7 +272,7 @@ static void unloadProbeBits(NSArray<NSString *> *names, NSDictionary<NSString *,
     // The host's grace period would answer for media on its own.
     state.mediaAt = -INFINITY;
     __block BOOL answered = NO;
-    UnloadProbe(page, (WKWebView *)page.view, ^BOOL { return YES; }, ^(uint32_t bits, double x, double y, NSArray *entries) {
+    UnloadProbe(page, (WKWebView *)page.view, ^BOOL { return YES; }, ^(uint32_t bits, double x, double y, NSArray *entries, NSString *origin) {
         answered = YES;
         state.probedAt = -INFINITY;
         uint32_t want = expected[name].unsignedIntValue;
@@ -654,20 +654,17 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                 if (lost) { unloadFail(151, [lost stringByAppendingString:@" was released"]); return; }
                 BrowserPage *downloading = opened[@"download"][1];
                 if (!TransferActivity(downloading.load)) { unloadFail(155, @"download finished before the check"); return; }
-                // Tab data goes back before the page's first script, once.
+                // A reopened tab confirms its data, which is only then zeroed
+                // and dropped. The first script seeing it is checked in
+                // TabDataSmoke, where the restored page can load.
                 uint64_t dataTab = ((BrowserPage *)opened[@"tabdata"][1]).tab;
                 TabData *held = tabData[@(dataTab)];
                 NSArray<NSMutableData *> *buffers = held.items;
+                [smokeSeedLog removeAllObjects];
                 command([NSString stringWithFormat:@"select\t%@\t%@", shell.wid, opened[@"tabdata"][0]]);
                 BrowserPage *back = unloadShown(shell);
-                __block BOOL seen = NO;
-                unloadWait(^BOOL {
-                    [(WKWebView *)back.view evaluateJavaScript:
-                        @"(() => { const want = [['__proto__', 'proto'], ['lines', 'a\\u2028b\\u2029c\\nd'], ['lone', '\\ud800x'], ['quote', `it's \"q\"`]];"
-                         "const got = (window.first || []).slice().sort((a, b) => a[0] < b[0] ? -1 : 1);"
-                         "return JSON.stringify(got) === JSON.stringify(want) })()" completionHandler:^(id v, NSError *e) { seen = [v boolValue]; }];
-                    return back.finished && seen;
-                }, 8, 194, @"restored tab data not seen by the first script", ^{
+                if (!back.tabDataSeeder || tabData[@(dataTab)] != held || !held.items) { unloadFail(194, @"tab data taken before the page confirmed it"); return; }
+                unloadWait(^BOOL { return [smokeSeedLog containsObject:@"ok"]; }, 8, 194, @"tab data not confirmed by the reopened tab", ^{
                 if (tabData[@(dataTab)] || held.items) { unloadFail(194, @"tab data held after use"); return; }
                 for (NSData *b in buffers) for (NSUInteger i = 0; i < b.length; i++) if (((const uint8_t *)b.bytes)[i]) { unloadFail(194, @"tab data not zeroed"); return; }
                 WKBackForwardList *list = ((WKWebView *)back.view).backForwardList;
@@ -686,12 +683,19 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                     return moved.finished && empty;
                 }, 8, 195, @"tab data applied at another address", ^{
                 if (tabData[@(movedTab)]) { unloadFail(195, @"tab data held after its address changed"); return; }
-                // Closing the tab drops its data.
+                // Closing the tab during its restore zeroes the data at once.
                 uint64_t closedTab = ((BrowserPage *)opened[@"session"][1]).tab;
+                NSArray<NSMutableData *> *closing = tabData[@(closedTab)].items;
+                command([NSString stringWithFormat:@"select\t%@\t%@", shell.wid, opened[@"session"][0]]);
+                if (!unloadShown(shell).tabDataSeeder) { unloadFail(196, @"session tab not restoring"); return; }
                 command([NSString stringWithFormat:@"close\t%@\t%@", shell.wid, opened[@"session"][0]]);
-                unloadWait(^BOOL { return !tabData[@(closedTab)]; }, 3, 196, @"tab data held after its tab closed", ^{
-                // Clearing site data drops all of it.
+                if (tabData[@(closedTab)]) { unloadFail(196, @"tab data held after its tab closed"); return; }
+                for (NSData *b in closing) for (NSUInteger i = 0; i < b.length; i++) if (((const uint8_t *)b.bytes)[i]) { unloadFail(196, @"closed tab's data not zeroed"); return; }
+                // Clearing only caches keeps held data; clearing session storage drops it.
                 if (!tabData.count) { unloadFail(197, @"no tab data left to clear"); return; }
+                NSUInteger before = tabData.count;
+                ClearSiteData(WKWebsiteDataStore.nonPersistentDataStore, [NSSet setWithObject:WKWebsiteDataTypeDiskCache], NSDate.distantPast, ^{});
+                if (tabData.count != before) { unloadFail(197, @"tab data dropped by a cache-only clear"); return; }
                 ClearSiteData(WKWebsiteDataStore.nonPersistentDataStore, [NSSet setWithObject:WKWebsiteDataTypeSessionStorage], NSDate.distantPast, ^{});
                 if (tabData.count || tabDataBytes) { unloadFail(197, @"tab data held after clearing site data"); return; }
                 command([NSString stringWithFormat:@"select\t%@\t%@", shell.wid, blank]);
@@ -739,17 +743,15 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                     // Clearing history also forgets the list Retry would reapply.
                     NSMutableDictionary *flags = [NSMutableDictionary dictionary];
                     for (BrowserPage *p in pages.allValues) flags[@(p.load)] = @[@(p.historyCleared), @(p.approved)];
-                    // It drops held tab data too.
-                    tabData[@(999998)] = TabDataFrom(@"https://reader.invalid/unload-history", @[@"k", @"v"]);
-                    tabDataBytes += tabData[@(999998)].bytes;
+                    // Held tab data stays, as a loaded tab keeps its storage.
+                    TabDataHold(999998, TabDataFrom(@"https://reader.invalid/unload-history", @"https://reader.invalid", @[@"k", @"v"]));
                     web_invalidate_history();
-                    if (tabData.count || tabDataBytes) { unloadFail(198, @"tab data held after clearing history"); return; }
+                    if (!tabData[@(999998)].items) { unloadFail(198, @"tab data dropped by clearing history"); return; }
                     BOOL kept = restored.restoredHistory != nil;
                     for (BrowserPage *p in pages.allValues) { p.historyCleared = [flags[@(p.load)][0] boolValue]; p.approved = [flags[@(p.load)][1] boolValue]; }
                     if (kept) { unloadFail(187, @"cleared history kept for Retry"); return; }
                     // Quitting drops held tab data.
-                    tabData[@(999999)] = TabDataFrom(@"https://reader.invalid/unload-quit", @[@"k", @"v"]);
-                    tabDataBytes += tabData[@(999999)].bytes;
+                    TabDataHold(999999, TabDataFrom(@"https://reader.invalid/unload-quit", @"https://reader.invalid", @[@"k", @"v"]));
                     command(@"session-quit-save");
                     if (tabData.count || tabDataBytes) { unloadFail(198, @"tab data held after quit"); return; }
                     tabDataLimit = 4 << 20;
@@ -780,7 +782,6 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                              "Retry also after Back keeps the saved list, and clearing history forgets it; page script cannot clear any other veto");
                         done();
                         });
-                });
                 });
                 });
             });

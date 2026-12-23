@@ -82,6 +82,12 @@ void user_notice(const char *message) {
 }
 
 
+// A released tab's sessionStorage on its way back into the reopened tab.
+@interface TabDataSeeder : NSObject <WKNavigationDelegate>
+@property BOOL failed;
+- (void)restart;
+- (void)cancel;
+@end
 @interface BrowserPage : NSObject <WKNavigationDelegate, NSPopoverDelegate>
 @property uint64_t tab, load, generation;
 @property BOOL historyCleared;
@@ -105,7 +111,10 @@ void user_notice(const char *message) {
 // commits. Retry after a failed load applies it again.
 @property(nonatomic, strong) NSArray *restoredHistory;
 // Navigation delegate while the tab's data goes back in before the real load.
-@property(nonatomic, strong) id<WKNavigationDelegate> tabDataSeeder;
+@property(nonatomic, strong) TabDataSeeder *tabDataSeeder;
+// The address whose saved list replaced a restored tab's seed document, until
+// a document commits. See decidePolicyForNavigationAction.
+@property(nonatomic, strong) NSURL *seedListURL;
 @end
 
 // Load IDs are unique across all windows. Closing a page removes the only
@@ -130,6 +139,7 @@ static BOOL ignoredFailure(NSError *error);
 - (void)detachWebView {
     [self.sitePopup close];
     [self stopBackup];
+    [self.tabDataSeeder cancel];
     if (![self.view isKindOfClass:WKWebView.class]) return;
     WKWebView *web = (WKWebView *)self.view;
     [self hideError];
@@ -184,6 +194,7 @@ static BOOL ignoredFailure(NSError *error);
     self.generation++;
     self.finished = NO;
     self.restoredHistory = nil;
+    self.seedListURL = nil;
     // Safety is per main-frame document, so history no longer blocks unloading.
     // Until a navigation commits, the current document stays marked unsafe.
     self.unsafeNavigation = self.pendingUnsafe;
@@ -207,6 +218,7 @@ static BOOL ignoredFailure(NSError *error) {
     return [error.domain isEqual:@"WebKitErrorDomain"] && (error.code == 102 || error.code == 204);
 }
 - (void)webView:(WKWebView *)web didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    self.seedListURL = nil;
     if (TransferInterrupted(self, error) || ignoredFailure(error)) return;
     NSURL *url = error.userInfo[NSURLErrorFailingURLErrorKey];
     if (![url isKindOfClass:NSURL.class]) url = [NSURL URLWithString:error.userInfo[NSURLErrorFailingURLStringErrorKey] ?: self.address];
@@ -247,6 +259,8 @@ static BOOL ignoredFailure(NSError *error) {
 // Reload retries the address that failed. A provisional failure was never
 // committed, so loading it again adds the entry Chrome's error page held.
 - (void)retryError {
+    // The tab's data could not be put back: try again before the page loads.
+    if (self.tabDataSeeder.failed) { [self.tabDataSeeder restart]; return; }
     ErrorPage *overlay = self.errorPage;
     if (!overlay || ![self.view isKindOfClass:WKWebView.class]) return;
     WKWebView *web = (WKWebView *)self.view;
@@ -290,6 +304,17 @@ static BOOL ignoredFailure(NSError *error) {
 }
 - (void)webView:(WKWebView *)web decidePolicyForNavigationAction:(WKNavigationAction *)action
   decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
+    // WebKit stalls when a saved list applied over a live document (the seed
+    // document) redirects to another site. Follow such a redirect as a plain
+    // load instead, which leaves the tab's own address as a Back entry.
+    NSURL *listed = self.seedListURL, *next = action.request.URL;
+    if (listed && action.targetFrame.mainFrame && action.navigationType == WKNavigationTypeBackForward &&
+        (![next.scheme.lowercaseString isEqual:listed.scheme.lowercaseString] || ![next.host.lowercaseString isEqual:listed.host.lowercaseString])) {
+        self.seedListURL = nil;
+        decide(WKNavigationActionPolicyCancel);
+        [web loadRequest:[NSURLRequest requestWithURL:next]];
+        return;
+    }
     // The document this navigation commits starts with its own safety. See didCommit.
     if (action.targetFrame.mainFrame) self.pendingUnsafe = ![action.request.HTTPMethod isEqual:@"GET"] ||
         action.request.HTTPBody || action.request.HTTPBodyStream || action.shouldPerformDownload;
@@ -334,12 +359,20 @@ static BOOL loopbackFixture(NSString *text) {
 // Tab data: the top frame's sessionStorage of each released tab, in memory
 // only, never in live.enc, session files, logs or diagnostics. It goes back
 // once, before page scripts run, into the first load of the same address, and
-// only into empty storage. Closing the tab, sending it elsewhere, quitting and
-// clearing history or site data drop it. Strings are kept as UTF-16 buffers,
-// zeroed on drop. The NSStrings WebKit hands over and is given are immutable
-// and cannot be zeroed, nor can WebKit's own copies.
+// only into empty storage. It stays held until the reopened tab confirms every
+// entry; a restore that fails twice shows an error page and keeps it for
+// Reload. Closing the tab, sending it elsewhere, quitting, and clearing
+// session storage (all of it, or the site's) drop it. Strings are kept as
+// UTF-16 buffers, zeroed on drop. The NSStrings WebKit hands over and is
+// given are immutable and cannot be zeroed, nor can WebKit's own copies.
 @interface TabData : NSObject
 @property(nonatomic, copy) NSString *address;
+// The page's own location.origin, as the probe read it.
+@property(nonatomic, copy) NSString *origin;
+// For a page with no Back or Forward entries, which the coordinator does not
+// save, WebKit's state of its one entry, so the restore can replace the seed
+// document. In memory only, like the rest.
+@property(nonatomic, strong) NSData *history;
 @property(nonatomic, strong) NSArray<NSMutableData *> *items;
 @property NSUInteger bytes;
 @end
@@ -355,10 +388,11 @@ static void TabDataZero(TabData *data) {
     for (NSMutableData *item in data.items) [item resetBytesInRange:NSMakeRange(0, item.length)];
     data.items = nil;
 }
-static TabData *TabDataFrom(NSString *address, NSArray<NSString *> *entries) {
+static TabData *TabDataFrom(NSString *address, NSString *origin, NSArray<NSString *> *entries) {
     if (!entries.count) return nil;
     TabData *data = [TabData new];
     data.address = address;
+    data.origin = origin;
     NSMutableArray *items = [NSMutableArray arrayWithCapacity:entries.count];
     for (NSString *text in entries) {
         NSMutableData *item = [NSMutableData dataWithLength:text.length * sizeof(unichar)];
@@ -378,17 +412,35 @@ static TabData *TabDataTake(uint64_t tab) {
     return data;
 }
 void web_forget_tab_data(uint64_t tab) { TabDataZero(TabDataTake(tab)); }
+static void TabDataHold(uint64_t tab, TabData *data) {
+    web_forget_tab_data(tab);
+    if (!data) return;
+    if (!tabData) tabData = [NSMutableDictionary dictionary];
+    tabData[@(tab)] = data;
+    tabDataBytes += data.bytes;
+}
 void web_drop_tab_data(void) {
     for (NSNumber *tab in tabData.allKeys) web_forget_tab_data(tab.unsignedLongLongValue);
+}
+// Site Info removed every data type of these WebKit records, which may cover
+// subdomains: drop held data of any host they name. A host that cannot be
+// read is dropped too, since removal must stay complete.
+static void TabDataDropSites(NSArray<NSString *> *names) {
+    for (NSNumber *tab in tabData.allKeys) {
+        NSString *host = [NSURL URLWithString:tabData[tab].address].host.lowercaseString;
+        BOOL match = !host.length || !names.count;
+        for (NSString *raw in names) {
+            NSString *name = [raw.lowercaseString stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"[]"]];
+            if (!name.length || [host isEqual:name] || [host hasSuffix:[@"." stringByAppendingString:name]]) match = YES;
+        }
+        if (match) web_forget_tab_data(tab.unsignedLongLongValue);
+    }
 }
 // The coordinator releases the page whose answer is being certified.
 void web_keep_tab_data(uint64_t load) {
     BrowserPage *page = pages[@(load)];
     if (!tabDataReleasing || tabDataLoad != load || !page) return;
-    web_forget_tab_data(page.tab);
-    if (!tabData) tabData = [NSMutableDictionary dictionary];
-    tabData[@(page.tab)] = tabDataReleasing;
-    tabDataBytes += tabDataReleasing.bytes;
+    TabDataHold(page.tab, tabDataReleasing);
     tabDataReleasing = nil;
 }
 #define TAB_DATA_BYTES tabDataBytes
@@ -399,7 +451,8 @@ static NSMutableDictionary<NSNumber *, NSArray *> *stagedHistory;
 // them again after a history clear, even after a later navigation.
 void web_invalidate_history(void) {
     [stagedHistory removeAllObjects];
-    web_drop_tab_data();
+    // A loaded tab keeps its sessionStorage when history is cleared, so held
+    // tab data stays too. Clearing site data drops it.
     for (BrowserPage *page in pages.allValues) {
         page.historyCleared = YES;
         page.approved = NO;
@@ -459,7 +512,7 @@ static void installMediaHint(WKUserContentController *controller) {
         injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO inContentWorld:mediaHintWorld()]];
 }
 
-static void seedTabData(BrowserPage *page, WKWebView *web, NSString *text, TabData *data);
+static void seedTabData(BrowserPage *page, WKWebView *web, NSString *text, TabData *data) API_AVAILABLE(macos(12.0));
 static void pageLoad(BrowserPage *page, WKWebView *web, NSString *text);
 void page_open(uint64_t tab, uint64_t load, const char *raw) {
     BrowserPage *page = [BrowserPage new];
@@ -521,66 +574,226 @@ void page_open(uint64_t tab, uint64_t load, const char *raw) {
     // WebKit loads the window.open request into the view it receives.
     if (LinkAdopt(page, web)) return;
     // A released tab coming back at its own address gets its data first.
-    TabData *data = TabDataTake(tab);
+    // It stays held until the page confirms it.
+    TabData *data = tabData[@(tab)];
     if (data && [data.address isEqual:text]) {
-        seedTabData(page, web, text, data);
-        return;
+        if (@available(macOS 12.0, *)) { seedTabData(page, web, text, data); return; }
     }
-    TabDataZero(data);
+    // Sent to another address.
+    if (data) web_forget_tab_data(tab);
     pageLoad(page, web, text);
 }
 
 // Put a released tab's sessionStorage back before its page loads: an empty
-// document of the same address, which runs no page script, takes the data as
-// values (never as script text) into its still empty storage. The saved
-// history then replaces that document, or with no saved history the load of
-// the same address does, and storage stays with the tab.
-@interface TabDataSeeder : NSObject <WKNavigationDelegate>
-@property(nonatomic, copy) void (^finish)(BOOL loaded);
+// seed document at the same address, which runs no page script, takes the
+// data as values (never as script text) into its still empty storage, and
+// reads every entry back. Only then is the data dropped, and the page's saved
+// Back and Forward list replaces the seed document. A tab without one gets
+// the page by location.replace from the seed document, so its single entry
+// is the page's and redirects are followed as for any load. Storage stays
+// with the tab across that load.
+//
+// Each attempt loads a fresh seed document with a new nonce. The script runs
+// only in the document carrying that nonce and is never sent before its seed
+// finished loading, and the page loads only after the script answered, so a
+// late script cannot write into the page. A load that does not finish in five
+// seconds, a crash, a script error, a refusal or an entry that does not read
+// back fails the attempt; the second attempt first removes what the first
+// may have written. After two failures the tab shows an error page, keeps the
+// data, and Reload tries again. Navigating away cancels the restore and goes
+// to the new address after the saved Back list, like a tab without data.
+static NSString *const TabDataSeedScript =
+    @"if (document.querySelector('meta[name=\"chromerewrite-seed\"]')?.content !== nonce) return 'elsewhere';"
+     "if (location.origin !== origin) return 'origin';"
+     "const keys = [];"
+     "for (let i = 0; i + 1 < items.length; i += 2) keys.push(items[i]);"
+     "const undo = () => { for (const k of keys) sessionStorage.removeItem(k); };"
+     "if (again) undo();"
+     "if (sessionStorage.length) return 'occupied';"
+     "try { for (let i = 0; i + 1 < items.length; i += 2) sessionStorage.setItem(items[i], items[i + 1]); }"
+     "catch (e) { undo(); return 'quota'; }"
+     "let same = sessionStorage.length === keys.length;"
+     "for (let i = 0; i + 1 < items.length; i += 2) if (sessionStorage.getItem(items[i]) !== items[i + 1]) same = false;"
+     "if (!same) { undo(); return 'mismatch'; }"
+     "return 'ok';";
+// Smoke hooks: a fault for an attempt ("stall", "throw", "busy" or "crash"),
+// and the outcome of every attempt.
+static NSString *(^smokeSeedFault)(WKWebView *web, NSUInteger attempt);
+static NSMutableArray<NSString *> *smokeSeedLog;
+static ErrorPage *ErrorPageForTabData(NSURL *url) {
+    ErrorPage *page = [[ErrorPage alloc] initWithTitle:@"This tab’s data could not be restored."
+        detail:@"The page was not loaded, so the site’s tab data is kept. Reload to try again." code:@"TAB_DATA_NOT_RESTORED"
+        symbol:@"exclamationmark.triangle"];
+    page.failedURL = url;
+    return page;
+}
+static BOOL applySavedHistory(BrowserPage *page, WKWebView *web, NSString *text, TabData *data) API_AVAILABLE(macos(12.0));
+@interface TabDataSeeder ()
+@property(nonatomic, weak) BrowserPage *page;
+@property(nonatomic, weak) WKWebView *web;
+@property(nonatomic, strong) TabData *data;
+@property(nonatomic, copy) NSString *text, *nonce;
+@property(nonatomic, strong) WKNavigation *navigation;
+@property uint64_t tab, load;
+@property NSUInteger attempt, token;
+@property BOOL writing, over, pausing;
+// Back or Forward pressed during the restore, done once history is back.
+@property int pendingAction;
 @end
 @implementation TabDataSeeder
-- (void)webView:(WKWebView *)web didFinishNavigation:(WKNavigation *)navigation { self.finish(YES); }
-- (void)webView:(WKWebView *)web didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error { self.finish(NO); }
-- (void)webView:(WKWebView *)web didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error { self.finish(NO); }
+- (BOOL)current {
+    BrowserPage *page = self.page;
+    WKWebView *web = self.web;
+    return !self.over && page && web && page.view == web && page.tabDataSeeder == self && pages[@(self.load)] == page &&
+           tabData[@(self.tab)] == self.data && self.data.items;
+}
+- (void)start API_AVAILABLE(macos(12.0)) {
+    WKWebView *web = self.web;
+    if (![self current]) return;
+    self.attempt++;
+    NSUInteger token = ++self.token;
+    self.writing = NO;
+    self.nonce = NSUUID.UUID.UUIDString;
+    web.navigationDelegate = self;
+    self.navigation = [web loadSimulatedRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:self.text]]
+        responseHTMLString:[NSString stringWithFormat:@"<!doctype html><meta name=\"chromerewrite-seed\" content=\"%@\">", self.nonce]];
+    __weak TabDataSeeder *weak = self;
+    // The smoke test waits one second instead.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (smoke ? 1 : 5) * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        TabDataSeeder *seeder = weak;
+        // Once the script is sent, only its answer or a crash ends the attempt.
+        if (seeder && seeder.token == token && !seeder.writing) [seeder fail:@"timeout"];
+    });
+}
+- (void)webView:(WKWebView *)web didFinishNavigation:(WKNavigation *)navigation {
+    if (navigation != self.navigation || self.writing || ![self current]) return;
+    NSString *fault = smoke && smokeSeedFault ? smokeSeedFault(web, self.attempt) : nil;
+    if ([fault isEqual:@"stall"]) return;
+    NSMutableArray<NSString *> *items = [NSMutableArray arrayWithCapacity:self.data.items.count];
+    for (NSData *item in self.data.items)
+        [items addObject:[[NSString alloc] initWithCharacters:item.bytes length:item.length / sizeof(unichar)]];
+    NSString *script = [fault isEqual:@"throw"] ? @"throw new Error('seed')"
+                     : [fault isEqual:@"busy"] ? [@"const end = Date.now() + 2000; while (Date.now() < end);" stringByAppendingString:TabDataSeedScript]
+                     : TabDataSeedScript;
+    self.writing = YES;
+    NSUInteger token = self.token;
+    __weak TabDataSeeder *weak = self;
+    [web callAsyncJavaScript:script
+        arguments:@{@"nonce": self.nonce, @"origin": self.data.origin ?: @"", @"items": items, @"again": @(self.attempt > 1)}
+        inFrame:nil inContentWorld:UnloadWorld() completionHandler:^(id value, NSError *error) {
+            TabDataSeeder *seeder = weak;
+            if (!seeder || seeder.token != token) return;
+            seeder.writing = NO;
+            NSString *answer = [value isKindOfClass:NSString.class] ? value : @"error";
+            if ([answer isEqual:@"ok"]) [seeder succeed];
+            else [seeder fail:answer];
+        }];
+}
+- (void)webView:(WKWebView *)web didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    if (navigation == self.navigation && !self.writing) [self fail:@"load"];
+}
+- (void)webView:(WKWebView *)web didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    if (navigation == self.navigation && !self.writing) [self fail:@"load"];
+}
+// The script's answer may never come. WebKit relaunches the process on the next load.
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)web {
+    [self fail:@"crash"];
+}
+- (void)fail:(NSString *)reason API_AVAILABLE(macos(12.0)) {
+    // One crash reports twice, as a script error and a terminated process:
+    // the pause before the retry absorbs the second report.
+    if (self.over || self.failed || self.pausing) return;
+    if (smoke) { if (!smokeSeedLog) smokeSeedLog = [NSMutableArray array]; [smokeSeedLog addObject:reason]; }
+    self.token++;
+    self.writing = NO;
+    self.navigation = nil;
+    if (![self current]) return;
+    if (self.attempt < 2) {
+        self.pausing = YES;
+        __weak TabDataSeeder *weak = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            TabDataSeeder *seeder = weak;
+            seeder.pausing = NO;
+            [seeder start];
+        });
+        return;
+    }
+    self.failed = YES;
+    BrowserPage *page = self.page;
+    WKWebView *web = self.web;
+    [web stopLoading];
+    web.navigationDelegate = page;
+    [page showError:ErrorPageForTabData([NSURL URLWithString:self.text])];
+}
+- (void)succeed API_AVAILABLE(macos(12.0)) {
+    if (![self current]) return;
+    if (smoke) { if (!smokeSeedLog) smokeSeedLog = [NSMutableArray array]; [smokeSeedLog addObject:@"ok"]; }
+    self.over = YES;
+    self.token++;
+    BrowserPage *page = self.page;
+    WKWebView *web = self.web;
+    page.tabDataSeeder = nil;
+    web.navigationDelegate = page;
+    // Confirmed in the tab's storage.
+    web_forget_tab_data(self.tab);
+    NSString *text = self.text;
+    int action = self.pendingAction;
+    if (restoreHistory(page, web, text)) {
+        page.seedListURL = [NSURL URLWithString:text];
+        if (action < 0 && web.canGoBack) [web goBack];
+        else if (action > 0 && web.canGoForward) [web goForward];
+        return;
+    }
+    // A single entry: the seed document replaces itself with the page, an
+    // ordinary load that follows redirects and leaves no entry behind.
+    [web callAsyncJavaScript:@"if (document.querySelector('meta[name=\"chromerewrite-seed\"]')?.content !== nonce) return false; location.replace(url); return true;"
+        arguments:@{@"nonce": self.nonce, @"url": text} inFrame:nil inContentWorld:UnloadWorld() completionHandler:^(id value, NSError *error) {
+            if (page.view == web && !page.tabDataSeeder && ![value isEqual:@YES]) pageLoad(page, web, text);
+        }];
+}
+- (void)restart {
+    if (!self.failed || self.over) return;
+    if (@available(macOS 12.0, *)) {
+        self.failed = NO;
+        self.attempt = 0;
+        [self.page hideError];
+        [self start];
+    }
+}
+// The data itself is the caller's to keep or drop.
+- (void)cancel {
+    self.over = YES;
+    self.token++;
+    BrowserPage *page = self.page;
+    WKWebView *web = self.web;
+    if (page.tabDataSeeder == self) page.tabDataSeeder = nil;
+    if (web.navigationDelegate == self) web.navigationDelegate = page;
+}
 @end
-static void seedTabData(BrowserPage *page, WKWebView *web, NSString *text, TabData *data) {
-    NSURL *url = [NSURL URLWithString:text];
-    if (@available(macOS 12.0, *)) {} else { TabDataZero(data); pageLoad(page, web, text); return; }
-    __block BOOL over = NO;
-    __weak BrowserPage *weakPage = page;
-    __weak WKWebView *weakWeb = web;
-    void (^resume)(void) = ^{
-        if (over) return;
-        over = YES;
-        TabDataZero(data);
-        BrowserPage *page = weakPage;
-        WKWebView *web = weakWeb;
-        if (!page || !web || page.view != web) return;
-        web.navigationDelegate = page;
-        page.tabDataSeeder = nil;
-        pageLoad(page, web, text);
-    };
+static void seedTabData(BrowserPage *page, WKWebView *web, NSString *text, TabData *data) API_AVAILABLE(macos(12.0)) {
     TabDataSeeder *seeder = [TabDataSeeder new];
-    seeder.finish = ^(BOOL loaded) {
-        WKWebView *web = weakWeb;
-        if (over || !loaded || !web) { resume(); return; }
-        NSMutableArray<NSString *> *items = [NSMutableArray arrayWithCapacity:data.items.count];
-        for (NSData *item in data.items)
-            [items addObject:[[NSString alloc] initWithCharacters:item.bytes length:item.length / sizeof(unichar)]];
-        NSString *origin = [NSString stringWithFormat:@"%@://%@%@", url.scheme.lowercaseString, url.host.lowercaseString,
-                            url.port ? [@":" stringByAppendingString:url.port.stringValue] : @""];
-        [web callAsyncJavaScript:
-            @"if (location.origin !== origin || sessionStorage.length) return false;"
-             "for (let i = 0; i + 1 < items.length; i += 2) sessionStorage.setItem(items[i], items[i + 1]);"
-             "return true"
-            arguments:@{@"origin": origin, @"items": items} inFrame:nil inContentWorld:UnloadWorld()
-            completionHandler:^(id value, NSError *error) { resume(); }];
-    };
+    seeder.page = page;
+    seeder.web = web;
+    seeder.data = data;
+    seeder.text = text;
+    seeder.tab = page.tab;
+    seeder.load = page.load;
     page.tabDataSeeder = seeder;
-    web.navigationDelegate = seeder;
-    [web loadSimulatedRequest:[NSURLRequest requestWithURL:url] responseHTMLString:@"<!doctype html>"];
-    // A seed that never finishes still lets the page load.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), resume);
+    [seeder start];
+}
+// When the user navigates away during a restore: the staged Back and Forward
+// list, or else the page's own single entry saved with its data, replaces
+// the seed document, so Back reaches the page and never the seed document.
+static BOOL applySavedHistory(BrowserPage *page, WKWebView *web, NSString *text, TabData *data) {
+    if (restoreHistory(page, web, text)) return YES;
+    if (!data.history) return NO;
+    web.interactionState = data.history;
+    if ([web.backForwardList.currentItem.URL.absoluteString isEqual:text] && !web.backForwardList.backList.count) {
+        page.restoredHistory = @[text, data.history];
+        return YES;
+    }
+    [web stopLoading];
+    return NO;
 }
 
 static void pageLoad(BrowserPage *page, WKWebView *web, NSString *text) {
@@ -756,12 +969,16 @@ bool web_certified(uint64_t load) {
 // Hand a complete answer to the coordinator. Certification exists only on
 // this synchronous call, which may release the page.
 static void webCertify(BrowserPage *page, uint64_t generation, bool simulate, WebReady ready,
-                       uint32_t signals, double x, double y, NSArray<NSString *> *entries) {
+                       uint32_t signals, double x, double y, NSArray<NSString *> *entries, NSString *origin) {
     WKWebView *web = (WKWebView *)page.view;
     NSData *history = sessionHistory(web);
     if (!history) return;
     // The tab's data, held only if this answer releases the page.
-    TabData *data = TabDataFrom(page.address, entries);
+    TabData *data = TabDataFrom(page.address, origin, entries);
+    if (data && !history.length) {
+        id state = web.interactionState;
+        data.history = [state isKindOfClass:NSData.class] && [state length] ? state : nil;
+    }
     if (data && tabDataBytes + data.bytes > tabDataLimit) {
         signals |= UnloadUnrestorable;
         TabDataZero(data);
@@ -792,8 +1009,8 @@ void web_probe(uint64_t load, bool simulate, bool untouched, WebReady ready) {
     // Once per hidden document, including rejection or a hung web process.
     if (!untouched) page.probe = generation;
     WKWebView *web = (WKWebView *)page.view;
-    void (^certify)(uint32_t, double, double, NSArray *) = ^(uint32_t signals, double x, double y, NSArray *entries) {
-        webCertify(page, generation, simulate, ready, signals, x, y, entries);
+    void (^certify)(uint32_t, double, double, NSArray *, NSString *) = ^(uint32_t signals, double x, double y, NSArray *entries, NSString *origin) {
+        webCertify(page, generation, simulate, ready, signals, x, y, entries, origin);
     };
     if (@available(macOS 12.0, *)) {
         [web requestMediaPlaybackStateWithCompletionHandler:^(WKMediaPlaybackState state) {
@@ -808,7 +1025,7 @@ void web_probe(uint64_t load, bool simulate, bool untouched, WebReady ready) {
                     if (!error && state == WKMediaPlaybackStateNone && [value isKindOfClass:NSArray.class] &&
                         [value count] == 3 && [value[0] isEqual:page.address] &&
                         [value[1] isKindOfClass:NSNumber.class] && [value[2] isKindOfClass:NSNumber.class]) {
-                        certify(UnloadAnswered | UnloadPassive, [value[1] doubleValue], [value[2] doubleValue], nil);
+                        certify(UnloadAnswered | UnloadPassive, [value[1] doubleValue], [value[2] doubleValue], nil, nil);
                         return;
                     }
                     if (untouched) UnloadProbe(page, web, ^BOOL { return canProbe(page, generation); }, certify);
@@ -852,11 +1069,11 @@ void web_ask(uint64_t load, bool simulate, uint32_t signals, WebReady ready) {
                     // A navigation or timer a handler started shows up shortly.
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
                         if (!valid() || web.loading) { no(); return; }
-                        UnloadProbe(page, web, valid, ^(uint32_t bits, double x, double y, NSArray *entries) {
+                        UnloadProbe(page, web, valid, ^(uint32_t bits, double x, double y, NSArray *entries, NSString *origin) {
                             if (!valid() || (bits & ~UnloadBeforeUnload) != (signals & ~UnloadBeforeUnload)) { no(); return; }
                             over = YES;
                             state.asking = NO;
-                            webCertify(page, generation, simulate, ready, bits & ~UnloadBeforeUnload, x, y, entries);
+                            webCertify(page, generation, simulate, ready, bits & ~UnloadBeforeUnload, x, y, entries, origin);
                         });
                     });
                 });
@@ -946,6 +1163,15 @@ void page_navigate(uint64_t tab, uint64_t from, uint64_t to, const char *raw) {
         return;
     }
     WKWebView *web = (WKWebView *)page.view;
+    // Navigating away during a restore: the tab is sent elsewhere and its data
+    // dropped, but its saved Back list comes first, as without data.
+    if (page.tabDataSeeder) {
+        TabDataSeeder *seeder = page.tabDataSeeder;
+        [seeder cancel];
+        [page hideError];
+        if (@available(macOS 12.0, *)) applySavedHistory(page, web, [seeder valueForKey:@"text"], [seeder valueForKey:@"data"]);
+        web_forget_tab_data(tab);
+    }
     [pages removeObjectForKey:@(from)];
     page.load = to;
     pages[@(to)] = page;
@@ -970,6 +1196,13 @@ void page_control(uint64_t load, int action) {
     NSView *view = page.view;
     if (![view isKindOfClass:WKWebView.class]) return;
     WKWebView *web = (WKWebView *)view;
+    // During a restore the page is about to load anyway; Back and Forward
+    // wait until its history is back.
+    if (page.tabDataSeeder && !page.tabDataSeeder.failed) {
+        if (action == -1 || action == 1) [page.tabDataSeeder setValue:@(action) forKey:@"pendingAction"];
+        return;
+    }
+    page.seedListURL = nil;
     if (page.errorPage) {
         if (action == 0 || action == 2) { [page retryError]; return; }
         if (action < 0 && [page backFromError]) return;
@@ -1006,6 +1239,12 @@ void page_control(uint64_t load, int action) {
 }
 @end
 
+// Stop leaves a restore alone: the seed is brief, and stopping it would leave
+// the tab with neither its page nor its data.
+static void pageStop(BrowserPage *page, WKWebView *web) {
+    if (page.tabDataSeeder && !page.tabDataSeeder.failed) return;
+    [web stopLoading];
+}
 static void bindNavigation(ShellView *shell, BrowserPage *page) {
     NSView *view=page.view;
     if ([view isKindOfClass:WKWebView.class] && ((NavigationObserver *)shell.navigationObserver).web==view) {
@@ -1022,8 +1261,9 @@ static void bindNavigation(ShellView *shell, BrowserPage *page) {
     __weak WKWebView *weakWeb=web;
     __weak ShellView *weakShell=shell;
     __weak NavigationObserver *weakObserver=observer;
+    __weak BrowserPage *weakPage=page;
     shell.stopNavigation=^{
-        if (weakShell.navigationObserver==weakObserver) [weakWeb stopLoading];
+        if (weakShell.navigationObserver==weakObserver) pageStop(weakPage, weakWeb);
     };
     for (NSString *key in @[@"canGoBack",@"canGoForward",@"loading",@"URL"])
         [web addObserver:observer forKeyPath:key options:0 context:(__bridge void *)observer];
@@ -1168,7 +1408,8 @@ void update_menus(const char *json) {
 // Isolated so the engine owner can take it over. Calls done after WebKit finishes.
 static void ClearSiteData(WKWebsiteDataStore *store, NSSet<NSString *> *types, NSDate *since, void (^done)(void)) {
     if (!types.count) { done(); return; }
-    web_drop_tab_data();
+    // Held data counts as session storage of any age: when in doubt, drop it.
+    if ([types containsObject:WKWebsiteDataTypeSessionStorage]) web_drop_tab_data();
     [store removeDataOfTypes:types modifiedSince:since completionHandler:^{
         dispatch_async(dispatch_get_main_queue(), done);
     }];
@@ -1536,6 +1777,7 @@ static BOOL checkLoadingObservers(void) {
 }
 
 #import "UnloadSmoke.h"
+#import "TabDataSmoke.h"
 
 static void checkWebIdle(BrowserPage *page) {
     if (![page.address hasPrefix:@"https://reader.invalid/"] || UnloadSmokeHTML(page.address)) return;
@@ -1591,7 +1833,7 @@ static void checkWebIdle(BrowserPage *page) {
                     dispatch_async(dispatch_get_main_queue(), ^{
                         if (refreshCount != before + 1) { finishSmoke(63); return; }
                         puts("Tab activity refresh checks passed: one coalesced render, loading observers balanced");
-                        checkMediaHints(page, ^{ UnloadSmoke(shell, ^{ TransferSmoke(shell); }); });
+                        checkMediaHints(page, ^{ UnloadSmoke(shell, ^{ TabDataSmoke(shell, ^{ TransferSmoke(shell); }); }); });
                     });
                 }];
         }];
@@ -1897,6 +2139,11 @@ static void checkPDF(ShellView *shell, NSView *original) {
     ShellInstallMainMenu(self, &historyMenu, &historyFixed);
     historyMenu.delegate = self;
     LibrarySetOpener(^(NSString *url) { openFromLibrary(url); });
+    [NSNotificationCenter.defaultCenter addObserverForName:SiteInfoDataRemoved object:nil queue:NSOperationQueue.mainQueue
+        usingBlock:^(NSNotification *note) {
+            NSArray *names = note.userInfo[@"names"];
+            TabDataDropSites([names isKindOfClass:NSArray.class] ? names : @[]);
+        }];
     LibrarySetWebsiteDataClearer(^(BOOL cookies, BOOL cache, NSDate *since, void (^done)(void)) {
         // Tests never touch the persistent store.
         ClearSiteData(smoke ? WKWebsiteDataStore.nonPersistentDataStore : WKWebsiteDataStore.defaultDataStore,
@@ -1906,7 +2153,8 @@ static void checkPDF(ShellView *shell, NSView *original) {
     // Offers to restore the windows saved at the last quit, or opens a window.
     command(smoke ? @"window" : @"launch");
     if (smoke) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45*NSEC_PER_SEC),dispatch_get_main_queue(), ^{
+        // A cap on the whole run, which the tab data stage made longer.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 75*NSEC_PER_SEC),dispatch_get_main_queue(), ^{
             fprintf(stderr,"Timed out waiting for WebKit\n"); finishSmoke(1);
         });
         WKWebViewConfiguration *config = [WKWebViewConfiguration new];

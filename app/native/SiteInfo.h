@@ -1,6 +1,7 @@
 #import "Theme.h"
-// Tab data held for released tabs, in Browser.m.
-void web_drop_tab_data(void);
+// Posted with the removed records' display names, so data held for
+// released tabs of those sites goes too.
+static NSString *const SiteInfoDataRemoved = @"ChromeRewriteSiteInfoDataRemoved";
 // Native site information for the currently displayed WebKit document.
 @interface SiteCard : NSView
 @end
@@ -217,7 +218,8 @@ static void SiteOutlines(NSView *root) {
     if (![self confirmRemoval:records] || ![self matchesURL:url panel:panel]) return;
     WKWebsiteDataStore *store=self.web.configuration.websiteDataStore;
     __weak SiteInfo *weakSelf=self;
-    web_drop_tab_data();
+    [NSNotificationCenter.defaultCenter postNotificationName:SiteInfoDataRemoved object:nil
+        userInfo:@{@"names": [records valueForKey:@"displayName"] ?: @[]}];
     [store removeDataOfTypes:WKWebsiteDataStore.allWebsiteDataTypes forDataRecords:records completionHandler:^{
         if ([weakSelf matchesURL:url panel:panel]) [weakSelf data:nil];
     }];
