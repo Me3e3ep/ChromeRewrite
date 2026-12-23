@@ -167,6 +167,8 @@
     if (a==@selector(showFindBar:) || a==@selector(findNextMatch:) || a==@selector(findPreviousMatch:) ||
         a==@selector(useSelectionForFind:)) return page;
     if (a==@selector(groupCurrentTab:)) return self.selected.length>0;
+    if (a==@selector(toggleBookmarksBar:))
+        item.state=ShellShowsBookmarksBar() ? NSControlStateValueOn : NSControlStateValueOff;
     return YES;
 }
 @end

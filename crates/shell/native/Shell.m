@@ -1280,8 +1280,9 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
     if (self.address.currentEditor) {
         [ThemeColor(ThemeFocusRing) setStroke]; bar.lineWidth=2; [bar stroke];
     }
-    [ThemeColor(ThemeToolbarSeparator) setFill]; NSRectFill(NSMakeRect(0,h-120,w,1));
-    [ThemeColor(ThemeToolbarSeparator) setFill]; NSRectFill(NSMakeRect(43,h-110,2,16));
+    [ThemeColor(ThemeToolbarSeparator) setFill]; NSRectFill(NSMakeRect(0,h-self.toolbarHeight,w,1));
+    if (!self.bookmarksBarVisible) return;
+    NSRectFill(NSMakeRect(43,h-110,2,16));
     NSRectFill(NSMakeRect(MAX(0,w-137),h-110,2,16));
 }
 -(void)layout {
@@ -1311,7 +1312,7 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
     [self viewWithTag:30].frame=NSMakeRect(w-46,h-79,36,32);
     [self viewWithTag:10].frame=NSMakeRect(MAX(0,w-120),h-115,116,24);
     [self layoutBookmarks];
-    self.content.frame=NSMakeRect(0,0,w,MAX(0,h-120));
+    self.content.frame=NSMakeRect(0,0,w,MAX(0,h-self.toolbarHeight));
     [self rebuild];
     if (self.suggestionPanel) [self addSubview:self.suggestionPanel positioned:NSWindowAbove relativeTo:nil];
 }
@@ -1571,6 +1572,7 @@ static NSArray *groupMenuFields(NSArray *tabs) {
             } completionHandler:nil];
         }
     }
+    [self menusDidApply];
     [self layoutBookmarks];
 }
 -(void)groupCurrentTab:(id)sender {
@@ -1674,6 +1676,9 @@ static NSArray *groupMenuFields(NSArray *tabs) {
 -(void)layoutBookmarks {
     for (NSView *v in self.subviews.copy)
         if ((v.tag >= 1000 && v.tag < 2000) || v.tag==34) [v removeFromSuperview];
+    BOOL bar=self.bookmarksBarVisible;
+    [self viewWithTag:10].hidden=!bar; [self viewWithTag:35].hidden=!bar;
+    if (!bar) { if (self.dropdown.anchor.tag==35) [self.dropdown removeFromSuperview]; return; }
     CGFloat x=58, y=self.bounds.size.height-115;
     CGFloat limit=MAX(x,self.bounds.size.width-140);
     NSMutableArray<NSDictionary *> *nodes=[NSMutableArray array];
@@ -1821,28 +1826,6 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     if (!self.wid.length || !self.selected.length) return;
     if (LibraryAvailable()) LibraryShowEditor(self);
     else emit(@[@"bookmark",self.wid]);
-}
--(void)browserMenu:(DropdownAnchor *)sender {
-    NSMenu *menu=[NSMenu new];
-    NSArray *titles=@[@"New Tab",@"New Window",@"Reopen Closed Tab",@"",@"Downloads",@"Search Tabs"];
-    NSArray *icons=@[@"plus.square",@"macwindow",@"arrow.uturn.backward",@"",@"arrow.down.to.line",@"magnifyingglass"];
-    NSArray *shortcuts=@[@"⌘T",@"⌘N",@"⇧⌘T",@"",@"",@"⇧⌘A"];
-    for (NSUInteger i=0;i<titles.count;i++) {
-        if (![titles[i] length]) { [menu addItem:NSMenuItem.separatorItem]; continue; }
-        NSMenuItem *item=[menu addItemWithTitle:titles[i] action:@selector(menuCommand:) keyEquivalent:@""];
-        item.image=dropdownIcon(icons[i]);
-        item.target=self; item.tag=i; item.toolTip=shortcuts[i];
-    }
-    [self displayDropdown:menu anchor:sender];
-}
--(void)menuCommand:(NSMenuItem *)item {
-    switch (item.tag) {
-        case 0: [self newTab:item]; break;
-        case 1: emit(@[@"window"]); break;
-        case 2: emit(@[@"reopen"]); break;
-        case 4: [self openDownloadsFolder:[self viewWithTag:33]]; break;
-        case 5: [self searchTabs:nil]; break;
-    }
 }
 -(void)newTab:(id)sender { emit(@[@"new",self.wid]); }
 // Suggestions live only while editing. The first row always submits the typed value.
@@ -2069,7 +2052,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
         CGFloat width=MIN(342,MAX(180,NSWidth(self.bounds)-16));
         BOOL compact=width<300;
         CGFloat height=compact ? 54 : 34;
-        ThemeFillView *bar=[[ThemeFillView alloc] initWithFrame:NSMakeRect(MAX(8,NSWidth(self.bounds)-width-8),NSHeight(self.bounds)-120-height,width,height)];
+        ThemeFillView *bar=[[ThemeFillView alloc] initWithFrame:NSMakeRect(MAX(8,NSWidth(self.bounds)-width-8),NSHeight(self.bounds)-self.toolbarHeight-height,width,height)];
         bar.wantsLayer=YES; bar.fill=ThemePopup; bar.edge=YES;
         bar.layer.cornerRadius=8; bar.autoresizingMask=NSViewMinXMargin|NSViewMinYMargin;
         self.findBar=bar;
@@ -2202,6 +2185,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
 @implementation Host
 -(void)applicationDidFinishLaunching:(NSNotification *)n {
     self.windows=[NSMutableDictionary dictionary];
+    NSWindow.allowsAutomaticWindowTabbing=NO;
     NSMenu *menu=[NSMenu new], *app=[NSMenu new];
     NSMenuItem *root=[NSMenuItem new]; [menu addItem:root]; root.submenu=app;
     [app addItemWithTitle:@"Quit Shell" action:@selector(terminate:) keyEquivalent:@"q"];
@@ -2228,7 +2212,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
             backing:NSBackingStoreBuffered defer:NO];
         w.title=@"Browser"; w.collectionBehavior=NSWindowCollectionBehaviorFullScreenPrimary;
         w.contentView=[[ShellView alloc] initWithFrame:w.contentView.bounds]; w.delegate=self;
-        [w center]; self.windows[p[1]]=w; [w makeKeyAndOrderFront:nil];
+        ShellPlaceNewWindow(w); self.windows[p[1]]=w; [w makeKeyAndOrderFront:nil];
     }
     [(ShellView *)w.contentView apply:p];
 }
@@ -2240,6 +2224,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
 -(BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { return YES; }
 @end
 #import "ShellKeyboard.h"
+#import "ShellMenus.h"
 #import "DownloadList.m"
 #import "Library.m"
 #ifndef SHELL_EMBEDDED

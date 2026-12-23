@@ -99,7 +99,7 @@ static void presentTab(ShellView *s, NSArray *snapshot, NSView *page) {
 
 static void checkMenus(void) {
     NSArray *titles=[NSApp.mainMenu.itemArray valueForKey:@"title"];
-    NSArray *expected=@[@"Browser",@"File",@"Edit",@"View",@"History",@"Bookmarks",@"Tab",@"Window",@"Help"];
+    NSArray *expected=@[@"ChromeRewrite",@"File",@"Edit",@"View",@"History",@"Bookmarks",@"Tab",@"Window",@"Help"];
     assert([titles isEqual:expected]);
     NSMenuItem *undo=menuItem(@"Edit",@"Undo"), *redo=menuItem(@"Edit",@"Redo");
     assert(undo.action==@selector(undo:) && !undo.target && [undo.keyEquivalent isEqual:@"z"]);
