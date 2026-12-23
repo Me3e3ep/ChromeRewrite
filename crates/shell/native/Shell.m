@@ -1313,6 +1313,8 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
     [self viewWithTag:10].frame=NSMakeRect(MAX(0,w-120),h-115,116,24);
     [self layoutBookmarks];
     self.content.frame=NSMakeRect(0,0,w,MAX(0,h-self.toolbarHeight));
+    // The find bar hangs below the toolbar, whose height follows the bookmarks bar.
+    if (self.findBar) [self.findBar setFrameOrigin:NSMakePoint(NSMinX(self.findBar.frame),NSMaxY(self.content.frame)-NSHeight(self.findBar.frame))];
     [self rebuild];
     if (self.suggestionPanel) [self addSubview:self.suggestionPanel positioned:NSWindowAbove relativeTo:nil];
 }

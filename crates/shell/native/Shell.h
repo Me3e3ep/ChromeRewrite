@@ -13,14 +13,17 @@ NSString *ShellLinkDisposition(NSEventModifierFlags flags, BOOL middle);
 typedef void (*ShellDownloadsHandler)(ShellView *shell, NSView *anchor);
 void ShellSetDownloadsHandler(ShellDownloadsHandler handler);
 
-// Browser preferences (bookmarks bar, last window frame). Until the app
-// passes its defaults they stay in memory, so tests never write a plist.
-void ShellUsePreferences(NSUserDefaults *defaults);
+// Browser preferences (bookmarks bar, last window frame) live in a store
+// that answers objectForKey: and setObject:forKey:, such as NSUserDefaults or
+// an NSMutableDictionary. Until the app passes one they stay in memory, so
+// tests never write a plist.
+void ShellUsePreferences(id store);
 BOOL ShellShowsBookmarksBar(void);
 void ShellSetShowsBookmarksBar(BOOL show);
 // Sizes and positions a new browser window as Chrome does: cascaded from the
 // frontmost browser window at its size, otherwise at the last saved frame.
-// Moving or resizing the window saves its frame.
+// Moving or resizing a browser window (one whose content is a ShellView)
+// saves its frame; other windows are only placed.
 void ShellPlaceNewWindow(NSWindow *window);
 
 @interface ShellView : NSView <NSTextFieldDelegate>

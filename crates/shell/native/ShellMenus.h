@@ -10,16 +10,12 @@
 
 #pragma mark Preferences
 
-static NSUserDefaults *shellDefaults;
-static NSMutableDictionary *shellMemoryPreferences;
-void ShellUsePreferences(NSUserDefaults *defaults) { shellDefaults=defaults; }
-static id ShellPreference(NSString *key) {
-    return shellDefaults ? [shellDefaults objectForKey:key] : shellMemoryPreferences[key];
-}
+static id shellPreferences;
+void ShellUsePreferences(id store) { shellPreferences=store; }
+static id ShellPreference(NSString *key) { return [shellPreferences objectForKey:key]; }
 static void ShellSetPreference(NSString *key, id value) {
-    if (shellDefaults) { [shellDefaults setObject:value forKey:key]; return; }
-    if (!shellMemoryPreferences) shellMemoryPreferences=[NSMutableDictionary dictionary];
-    shellMemoryPreferences[key]=value;
+    if (!shellPreferences) shellPreferences=[NSMutableDictionary dictionary];
+    [shellPreferences setObject:value forKey:key];
 }
 static NSString *const ShellBookmarksBarKey=@"ShowBookmarksBar";
 static NSString *const ShellWindowFrameKey=@"BrowserWindowFrame";
@@ -90,7 +86,9 @@ void ShellPlaceNewWindow(NSWindow *w) {
     frame.size.height=MAX(frame.size.height,w.minSize.height);
     [w setFrame:frame display:NO];
 
-    if (objc_getAssociatedObject(w,&ShellFrameObserversKey)) return;
+    // Only browser windows save their frame: a source or library window's
+    // size is not the next browser window's.
+    if (![w.contentView isKindOfClass:ShellView.class] || objc_getAssociatedObject(w,&ShellFrameObserversKey)) return;
     NSNotificationCenter *center=NSNotificationCenter.defaultCenter;
     NSMutableArray *tokens=[NSMutableArray array];
     __weak NSWindow *weakWindow=w;

@@ -221,9 +221,18 @@ static void checkBookmarksBar(ShellView *s, NSUserDefaults *suite) {
     assert(s.bookmarksBarVisible && NSHeight(s.content.frame)==h-120 && ![s viewWithTag:35].hidden);
     [s apply:page]; [s layoutSubtreeIfNeeded];
     assert(NSHeight(s.content.frame)==h-84);
+    // An open find bar stays just below the toolbar as the bar comes and goes.
+    [s showFindBar:nil];
+    NSView *find=s.findBar;
+    assert(find && NSMaxY(find.frame)==NSMaxY(s.content.frame));
     [NSApp sendAction:@selector(toggleBookmarksBar:) to:s from:nil];
     [s layoutSubtreeIfNeeded];
     assert(ShellShowsBookmarksBar() && NSHeight(s.content.frame)==h-120);
+    assert(NSMaxY(find.frame)==NSMaxY(s.content.frame));
+    [s toggleBookmarksBar:nil]; [s layoutSubtreeIfNeeded];
+    assert(NSMaxY(find.frame)==NSMaxY(s.content.frame) && NSHeight(s.content.frame)==h-84);
+    [s toggleBookmarksBar:nil]; [s layoutSubtreeIfNeeded];
+    [s closeFind];
 }
 
 static void checkWindowTitle(ShellView *s) {
@@ -271,12 +280,30 @@ static void checkPlacement(NSUserDefaults *suite) {
     NSRect resized=NSMakeRect(NSMinX(visible)+60,NSMinY(visible)+60,700,500);
     [second setFrame:resized display:NO];
     assert(NSEqualRects(NSRectFromString([suite stringForKey:@"BrowserWindowFrame"]),resized));
-    [first close]; [second close];
+    // A window that is not a browser window is placed but saves nothing.
+    NSWindow *other=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,600,400)
+        styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
+    other.releasedWhenClosed=NO;
+    ShellPlaceNewWindow(other);
+    [other orderFrontRegardless];
+    [other setFrame:NSMakeRect(NSMinX(visible)+10,NSMinY(visible)+10,450,300) display:NO];
+    assert(NSEqualRects(NSRectFromString([suite stringForKey:@"BrowserWindowFrame"]),resized));
+    [other close];
+    [first close]; [second close]; [third close];
     // With no browser window open, a saved frame off every screen is ignored.
     [suite setObject:NSStringFromRect(NSMakeRect(-90000,-90000,800,600)) forKey:@"BrowserWindowFrame"];
     NSWindow *fourth=browserWindow();
     ShellPlaceNewWindow(fourth);
     assert(NSContainsRect(visible,fourth.frame) && NSWidth(fourth.frame)==MIN(1100,NSWidth(visible)));
+    [fourth close];
+    // A saved frame partly off the screen comes back inside it, at its size.
+    NSRect partly=NSMakeRect(NSMaxX(visible)-300,NSMinY(visible)-200,800,500);
+    [suite setObject:NSStringFromRect(partly) forKey:@"BrowserWindowFrame"];
+    NSWindow *fifth=browserWindow();
+    ShellPlaceNewWindow(fifth);
+    assert(NSContainsRect(visible,fifth.frame) && NSEqualSizes(fifth.frame.size,partly.size));
+    assert(NSMaxX(fifth.frame)==NSMaxX(visible) && NSMinY(fifth.frame)==NSMinY(visible));
+    [fifth close];
 }
 
 static void checkBrowserMenu(ShellView *s, FakeHost *host) {
@@ -372,6 +399,11 @@ int main(void) {
     checkBookmarksBar(s,suite);
     checkBrowserMenu(s,host);
     checkPlacement(suite);
+    // Any store with objectForKey: and setObject:forKey: will do.
+    NSMutableDictionary *store=[NSMutableDictionary dictionary];
+    ShellUsePreferences(store);
+    ShellSetShowsBookmarksBar(NO);
+    assert([store[@"ShowBookmarksBar"] isEqual:@NO] && !ShellShowsBookmarksBar());
     puts("Menu bar, browser menu, bookmarks bar, window title and placement checks passed");
  }
     return 0;
