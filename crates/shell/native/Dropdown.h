@@ -89,9 +89,17 @@ static NSImage *dropdownIcon(NSString *name) {
 @end
 
 @implementation ToolbarDropdown
+// NSScrollView resets its layer border from borderType when it redraws, as it
+// does after an appearance change, so the hairline is restored each time.
+-(void)applyEdge {
+    if (!self.layer) return;
+    self.layer.borderWidth=1;
+    self.layer.borderColor=ThemeCGColor(ThemePopupEdge,self);
+}
+-(void)updateLayer { [super updateLayer]; [self applyEdge]; }
 -(void)viewDidChangeEffectiveAppearance {
     [super viewDidChangeEffectiveAppearance];
-    if (self.layer.borderWidth>0) self.layer.borderColor=ThemeCGColor(ThemePopupEdge,self);
+    [self applyEdge];
     for (DropdownRow *row in self.rows) row.needsDisplay=YES;
 }
 -(void)viewDidMoveToSuperview {

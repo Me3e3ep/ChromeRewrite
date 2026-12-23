@@ -2242,6 +2242,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
 #import "ShellKeyboard.h"
 #import "DownloadList.m"
 #import "Library.m"
+#import "Appearance.m"
 #ifndef SHELL_EMBEDDED
 int main(void) {
     @autoreleasepool {

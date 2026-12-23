@@ -1,6 +1,9 @@
 // The browser's menu bar in Chrome's order: App, File, Edit, View, History,
 // Bookmarks, Tab, Window and Help. Native tests install the same menu.
 //
+// View → Appearance offers System, Light and Dark (Appearance.h). The host
+// restores the stored choice at launch; the items only change it.
+//
 // Items with a nil target travel the responder chain. Text editing reaches
 // the field editor or WebKit, and browser actions reach the key ShellView
 // (ShellKeyboard.h), which disables them in other windows. ⌘T, ⌘W, ⌘L, ⌘F,
@@ -113,6 +116,12 @@ static void ShellInstallMainMenu(id<ShellMenuHost> host, NSMenu *__strong *histo
     ShellMenuAdd(view, @"Reload Ignoring Cache", @selector(browserReloadIgnoringCache:), @"r", cmd|shift, nil);
     [view addItem:NSMenuItem.separatorItem];
     ShellMenuAdd(view, @"Enter Full Screen", @selector(toggleFullScreen:), @"f", cmd|ctrl, nil);
+    [view addItem:NSMenuItem.separatorItem];
+    NSMenu *looks=[[NSMenu alloc] initWithTitle:@"Appearance"];
+    [view addItemWithTitle:@"Appearance" action:nil keyEquivalent:@""].submenu=looks;
+    NSArray *modes=@[@"System", @"Light", @"Dark"];
+    for (NSInteger i=0; i<(NSInteger)modes.count; i++)
+        ShellMenuAdd(looks, modes[i], @selector(chooseAppearance:), nil, 0, ShellAppearanceMenu.shared).tag=i;
 
     NSMenu *hist=ShellSubmenu(bar, @"History");
     ShellMenuAdd(hist, @"Back", @selector(browserBack:), @"[", cmd, nil);

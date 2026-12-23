@@ -1613,6 +1613,12 @@ static void checkPDF(ShellView *shell, NSView *original) {
 @property(nonatomic) BOOL smokeQuitWarning;
 @end
 @implementation BrowserHost
+// Runs inside [app run], after browser_run sets `smoke` and before any window.
+// The smoke test keeps the appearance choice in memory.
+- (void)applicationWillFinishLaunching:(NSNotification *)note {
+    ShellAppearanceSetStore(smoke ? nil : NSUserDefaults.standardUserDefaults);
+    ShellAppearanceRestore();
+}
 - (void)webView:(WKWebView *)web didFinishNavigation:(WKNavigation *)navigation {
     if (!smoke || web != self.fixture) return;
     [web evaluateJavaScript:
