@@ -71,8 +71,9 @@ static NSColor *surface(void) { return ThemeColor(ThemeToolbar); }
 @end
 // Count model tabs, including hidden members represented by one collapsed chip.
 static NSUInteger dropIndex(ShellView *shell, CGFloat x, NSString *skipTab, NSString *skipGroup);
-static void scrollDuringDrag(NSView *strip, NSEvent *event) {
-    NSPoint q=[strip convertPoint:event.locationInWindow fromView:nil];
+static void StripDragTrack(NSView *source, NSEvent *down);
+// Scroll the strip while a drag holds the pointer, in strip coordinates, at either edge.
+static void scrollDuringDrag(NSView *strip, NSPoint q) {
     NSRect visible=strip.visibleRect;
     if (q.y<0 || q.y>40) return;
     if (q.x<NSMinX(visible)+12) [strip scrollPoint:NSMakePoint(NSMinX(visible)-24,0)];
@@ -301,6 +302,8 @@ static void drawCentered(NSImage *image, NSPoint center) {
 @property(nonatomic) BOOL hovered;
 @property(nonatomic) BOOL closeHovered;
 @property(nonatomic) BOOL animationGhost;
+// Drawn like the selected tab while it follows the pointer, as in Chrome.
+@property(nonatomic) BOOL lifted;
 @property(nonatomic) BOOL separator;
 @property(nonatomic) BOOL active;
 // Page state from the snapshot: loading shows the throbber in the favicon
@@ -386,9 +389,10 @@ static const CGFloat TabCloseSize=16, TabClosePadding=12, TabCloseMinimumWidth=6
             [scheme isEqual:@"file"] ? @"Local document" : @"New tab";
         dirty=YES;
     }
-    if (![self.gid isEqualToString:t[5]]) {
-        self.gid=t[5]; self.groupColor=[t[5] length] ? groupColor(t[4]) : nil; dirty=YES;
-    } else if ([t[5] length] && ![self.groupColor isEqual:groupColor(t[4])]) { self.groupColor=groupColor(t[4]); dirty=YES; }
+    // A drag previews another group's color; a render always restores the model's.
+    NSColor *color=[t[5] length] ? groupColor(t[4]) : nil;
+    if (![self.gid isEqualToString:t[5]]) { self.gid=t[5]; dirty=YES; }
+    if (color!=self.groupColor && ![color isEqual:self.groupColor]) { self.groupColor=color; dirty=YES; }
     if (self.active!=active) { self.active=active; self.state=active ? NSControlStateValueOn : NSControlStateValueOff; dirty=YES; }
     if (self.separator!=separator) { self.separator=separator; dirty=YES; }
     NSString *state=t.count>7 ? t[7] : @"r";
@@ -435,7 +439,7 @@ static void drawDiscardRing(NSRect icon, BOOL flipped) {
 }
 -(void)drawRect:(NSRect)dirty {
     NSRect r=self.bounds;
-    BOOL active=self.active;
+    BOOL active=self.active || self.lifted;
     if (active) {
         NSBezierPath *p=[NSBezierPath bezierPath];
         [p moveToPoint:NSMakePoint(0,0)];
@@ -516,44 +520,8 @@ static void drawDiscardRing(NSRect icon, BOOL flipped) {
     }
     if (!NSIsEmptyRect(circle)) drawCentered(closeGlyph(active,appearance),self.closeCenter);
 }
--(void)mouseDown:(NSEvent *)e {
-    [self.shell dismissHover];
-    NSPoint start=e.locationInWindow;
-    while (YES) {
-        NSEvent *n=[self.window nextEventMatchingMask:NSEventMaskLeftMouseUp|NSEventMaskLeftMouseDragged];
-        if (!n) return;
-        if (n.type==NSEventTypeLeftMouseDragged) scrollDuringDrag(self.shell.strip,n);
-        if (n.type==NSEventTypeLeftMouseUp) {
-            NSPoint p=n.locationInWindow;
-            if (fabs(p.x-start.x)>5 || fabs(p.y-start.y)>5) {
-                NSPoint screen=[self.window convertPointToScreen:p];
-                for (NSWindow *w in NSApp.orderedWindows) {
-                    if (![w isVisible] || !NSPointInRect(screen,w.frame) || ![w.contentView isKindOfClass:ShellView.class]) continue;
-                    ShellView *dest=(ShellView *)w.contentView;
-                    NSPoint q=[dest.strip convertPoint:[w convertPointFromScreen:screen] fromView:nil];
-                    if (!NSPointInRect(q,dest.strip.visibleRect)) break;
-                    BOOL same=[dest.wid isEqual:self.shell.wid];
-                    NSUInteger index=dropIndex(dest,q.x,same ? self.tid : nil,nil);
-                    if (same) {
-                        NSString *group=@"-";
-                        for (NSView *v in dest.strip.subviews) {
-                            if (NSPointInRect(q,v.frame) && v.identifier && [v.identifier hasPrefix:@"group:"]) group=[v.identifier substringFromIndex:6];
-                            if ([v isKindOfClass:TabButton.class] && !((TabButton *)v).animationGhost && NSPointInRect(q,v.frame)) group=((TabButton *)v).gid.length ? ((TabButton *)v).gid : @"-";
-                        }
-                        emit(@[@"drop",dest.wid,self.tid,@(index).stringValue,group]);
-                    } else emit(@[@"moveto",self.shell.wid,self.tid,dest.wid,@(index).stringValue]);
-                    break;
-                }
-            } else if ([self closeContains:[self convertPoint:p fromView:nil]]) {
-                emit(@[@"close",self.shell.wid,self.tid]);
-            } else {
-                // Like Chrome, a clicked tab gives keyboard focus to its page.
-                [self.shell selectTabID:self.tid];
-            }
-            return;
-        }
-    }
-}
+// Live drag, Esc, moves to other windows and clicks are in TabDrag.h.
+-(void)mouseDown:(NSEvent *)e { StripDragTrack(self,e); }
 -(void)otherMouseDown:(NSEvent *)e {
     if (e.buttonNumber==2) emit(@[@"close",self.shell.wid,self.tid]);
 }
@@ -988,9 +956,16 @@ static NSColor *groupColor(NSString *name) { return ThemeGroupColor(name); }
 @implementation GroupButton
 -(void)drawRect:(NSRect)dirty {
     [groupColor(self.color) setFill];
-    [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds,2,7) xRadius:8 yRadius:8] fill];
+    NSRect pill=NSInsetRect(self.bounds,2,7);
+    [[NSBezierPath bezierPathWithRoundedRect:pill xRadius:8 yRadius:8] fill];
+    // Chromium tab_group_underline.cc (main, read 2026-12-22) spans the
+    // underline from the header, inset by the stroke, through the last tab.
+    // It starts under the chip's leading edge with a rounded end and runs on
+    // into the first member. A collapsed group shows the chip alone.
     if (!self.collapsed) {
-        NSRectFill(NSMakeRect(NSMidX(self.bounds),NSHeight(self.bounds)-2,NSWidth(self.bounds)/2,2));
+        NSRect line=NSMakeRect(NSMinX(pill),self.isFlipped ? NSHeight(self.bounds)-2 : 0,NSWidth(self.bounds)-NSMinX(pill),2);
+        [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(NSMinX(line),NSMinY(line),4,2) xRadius:1 yRadius:1] fill];
+        NSRectFill(NSMakeRect(NSMinX(line)+1,NSMinY(line),NSWidth(line)-1,2));
     }
     NSMutableParagraphStyle *style=[NSMutableParagraphStyle new];
     style.lineBreakMode=NSLineBreakByTruncatingTail; style.alignment=NSTextAlignmentCenter;
@@ -1022,20 +997,8 @@ static NSColor *groupColor(NSString *name) { return ThemeGroupColor(name); }
     }
     [NSMenu popUpContextMenu:menu withEvent:event forView:self];
 }
--(void)mouseDown:(NSEvent *)event {
-    NSPoint start=event.locationInWindow;
-    while (YES) {
-        NSEvent *next=[self.window nextEventMatchingMask:NSEventMaskLeftMouseUp|NSEventMaskLeftMouseDragged];
-        if (!next) return;
-        if (next.type != NSEventTypeLeftMouseUp) { scrollDuringDrag(self.shell.strip,next); continue; }
-        NSPoint p=next.locationInWindow;
-        if (fabs(p.x-start.x)<5 && fabs(p.y-start.y)<5) { [self toggle:nil]; return; }
-        NSPoint q=[self.shell.strip convertPoint:p fromView:nil];
-        if (!NSPointInRect(q,self.shell.strip.visibleRect)) return;
-        NSUInteger index=dropIndex(self.shell,q.x,nil,self.gid);
-        emit(@[@"groupmove",self.shell.wid,self.gid,@(index).stringValue]); return;
-    }
-}
+// Dragging moves the chip and its tabs together; a click toggles collapse.
+-(void)mouseDown:(NSEvent *)event { StripDragTrack(self,event); }
 @end
 static NSUInteger dropIndex(ShellView *shell, CGFloat x, NSString *skipTab, NSString *skipGroup) {
     NSMutableDictionary *tabs=[NSMutableDictionary dictionary], *groups=[NSMutableDictionary dictionary];
@@ -1062,6 +1025,7 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
 #import "TabSearch.h"
 #import "Dropdown.h"
 #import "AddressField.h"
+@class StripDrag;
 @interface ShellView ()
 @property(nonatomic,weak) ToolbarDropdown *activeDropdown;
 @property(nonatomic,strong) TabSearchController *tabSearchController;
@@ -1093,7 +1057,13 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
 @property(nonatomic,weak) TabButton *hoverTab;
 @property(nonatomic) NSTimeInterval hoverShownAt;
 @property(nonatomic,copy) NSArray *lastSnapshot;
+// A live tab or group drag in this strip, and the render that ends one.
+@property(nonatomic,strong) StripDrag *stripDrag;
+@property(nonatomic) BOOL stripSettling;
+-(void)rebuild;
+-(void)updateChipVisibility:(NSNotification *)note;
 @end
+#import "TabDrag.h"
 @implementation ShellView
 -(void)fullscreenChanged:(NSNotification *)notification {
     [self positionWindowButtons];
@@ -1380,8 +1350,10 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
 -(void)updateChipVisibility:(NSNotification *)note {
     NSRect visible=self.viewport.bounds;
     for (NSView *view in self.strip.subviews) {
+        // The chip of a dragged group stays visible while it follows the pointer.
         if ([view isKindOfClass:GroupButton.class])
-            view.hidden=NSMinX(view.frame)<NSMinX(visible) || NSMaxX(view.frame)>NSMaxX(visible);
+            view.hidden=![self.stripDrag.block containsObject:view] &&
+                (NSMinX(view.frame)<NSMinX(visible) || NSMaxX(view.frame)>NSMaxX(visible));
     }
 }
 // Reuse buttons by tab and group ID so a title change repaints one tab
@@ -1455,7 +1427,7 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
     if (hovered && (hovered.superview!=self.strip || !NSEqualRects(hovered.frame,hoveredFrame) ||
                     ![hovered.title isEqual:hoveredTitle] || ![hovered.url isEqual:hoveredURL]))
         [self dismissHover];
-    if (selected && (resized || !NSEqualRects(selected.frame,self.previousSelection) || ![self.lastVisibleSelection isEqual:self.selected]))
+    if (selected && !self.stripDrag && (resized || !NSEqualRects(selected.frame,self.previousSelection) || ![self.lastVisibleSelection isEqual:self.selected]))
     {
         NSRect target=selected.frame;
         if (selectedHeader && NSWidth(NSUnionRect(target,selectedHeader.frame))<=available)
@@ -1465,6 +1437,8 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
     [self updateChipVisibility:nil];
     self.previousSelection=selected.frame;
     self.lastVisibleSelection=self.selected;
+    // A render mid-drag: lay the live order over the model again.
+    [self.stripDrag stripRebuilt];
 }
 // The Tab groups menu lists grouped tabs' IDs and titles under each group's
 // name and color. Loading, audio, address and ungrouped-tab changes leave it open.
@@ -1563,6 +1537,8 @@ static NSArray *groupMenuFields(NSArray *tabs) {
             for (NSArray *t in tabs) [newIDs addObject:t[0]];
             reordered=[oldIDs isEqual:newIDs] && ![[oldTabs valueForKey:@"description"] isEqual:[tabs valueForKey:@"description"]];
         }
+        // A drag animates its own drop, and slides tabs itself while it lasts.
+        if (self.stripDrag || self.stripSettling) reordered=NO;
         if (reordered) for (NSView *v in self.strip.subviews) {
             if (![v isKindOfClass:TabButton.class] || ((TabButton *)v).animationGhost) continue;
             NSValue *value=oldFrames[((TabButton *)v).tid];
