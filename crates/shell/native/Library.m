@@ -7,12 +7,14 @@
 static LibraryCall libraryBridge;
 static void (^libraryOpener)(NSString *);
 static void (^libraryClearer)(BOOL, BOOL, NSDate *, void (^)(void));
+static void (^libraryHistoryCleared)(NSString *);
 static NSString *const BookmarkDragType=@"com.chromerewrite.bookmark-id";
 
 void library_set_bridge(LibraryCall call) { libraryBridge=call; }
 BOOL LibraryAvailable(void) { return libraryBridge!=NULL; }
 void LibrarySetOpener(void (^opener)(NSString *)) { libraryOpener=[opener copy]; }
 void LibrarySetWebsiteDataClearer(void (^clearer)(BOOL, BOOL, NSDate *, void (^)(void))) { libraryClearer=[clearer copy]; }
+void LibrarySetHistoryCleared(void (^cleared)(NSString *)) { libraryHistoryCleared=[cleared copy]; }
 
 static void libraryReceive(void *context, const char *json) {
     NSData *data=[NSData dataWithBytes:json length:strlen(json)];
@@ -674,6 +676,7 @@ static const NSUInteger HistoryRows=1000;
     if (!libraryConfirm([NSString stringWithFormat:@"Delete all history from %@?",host],@"Visits to its subdomains are deleted too. This cannot be undone.",@"Delete")) return;
     NSDictionary *reply=LibraryRequest(@{@"op":@"history-delete-site",@"host":host});
     if (libraryFailed(reply)) return;
+    if (libraryHistoryCleared) libraryHistoryCleared(host);
     [self reload];
     self.status.stringValue=[NSString stringWithFormat:@"Deleted %@ visits from %@.",reply[@"deleted"],host];
 }
@@ -894,35 +897,35 @@ static const NSTimeInterval ClearRanges[]={3600,86400,7*86400,28*86400,0};
 @implementation LibraryClearData
 -(instancetype)init {
     if (!(self=[super init])) return nil;
-    self.window=libraryWindow(@"Clear Browsing Data",NSMakeSize(460,300),nil);
+    self.window=libraryWindow(@"Clear Browsing Data",NSMakeSize(460,316),nil);
     self.window.styleMask&=~NSWindowStyleMaskResizable;
     self.window.delegate=self;
     NSView *root=self.window.contentView;
-    [root addSubview:libraryLabel(@"Time range",NSMakeRect(20,254,90,18))];
-    self.range=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(114,248,200,26) pullsDown:NO];
+    [root addSubview:libraryLabel(@"Time range",NSMakeRect(20,270,90,18))];
+    self.range=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(114,264,200,26) pullsDown:NO];
     [self.range addItemsWithTitles:@[@"Last hour",@"Last 24 hours",@"Last 7 days",@"Last 4 weeks",@"All time"]];
     [root addSubview:self.range];
     self.historyBox=[NSButton checkboxWithTitle:@"Browsing history" target:self action:@selector(changed:)];
     self.historyBox.state=NSControlStateValueOn;
-    self.historyBox.frame=NSMakeRect(18,208,420,20);
+    self.historyBox.frame=NSMakeRect(18,224,420,20);
     [root addSubview:self.historyBox];
-    NSTextField *historyNote=libraryLabel(@"Visits and address suggestions in the selected range.",NSMakeRect(40,190,400,16));
+    NSTextField *historyNote=libraryLabel(@"Visits and address suggestions in the selected range.",NSMakeRect(40,206,400,16));
     BOOL web=libraryClearer!=nil;
     self.cookiesBox=[NSButton checkboxWithTitle:@"Cookies and other site data" target:self action:@selector(changed:)];
-    self.cookiesBox.frame=NSMakeRect(18,160,420,20);
-    NSTextField *cookieNote=libraryLabel(web ? @"Signs you out of most sites, including Google and ChatGPT." : @"Not available in this build.",NSMakeRect(40,142,400,16));
+    self.cookiesBox.frame=NSMakeRect(18,176,420,20);
+    NSTextField *cookieNote=libraryLabel(web ? @"Signs you out of most sites, including Google and ChatGPT." : @"Not available in this build.",NSMakeRect(40,158,400,16));
     self.cacheBox=[NSButton checkboxWithTitle:@"Cached images and files" target:self action:@selector(changed:)];
-    self.cacheBox.frame=NSMakeRect(18,112,420,20);
-    NSTextField *cacheNote=libraryLabel(web ? @"Some sites may load more slowly next time." : @"Not available in this build.",NSMakeRect(40,94,400,16));
+    self.cacheBox.frame=NSMakeRect(18,128,420,20);
+    NSTextField *cacheNote=libraryLabel(web ? @"Some sites may load more slowly next time." : @"Not available in this build.",NSMakeRect(40,110,400,16));
     for (NSButton *b in @[self.cookiesBox,self.cacheBox]) { b.enabled=web; [root addSubview:b]; }
     for (NSTextField *note in @[historyNote,cookieNote,cacheNote]) {
         note.font=[NSFont systemFontOfSize:11];
         note.textColor=NSColor.secondaryLabelColor;
         [root addSubview:note];
     }
-    NSTextField *kept=libraryLabel(@"Any history clear removes saved Back/Forward checkpoints for all time.\nLive Back/Forward and explicitly saved sessions are kept.\nBookmarks and draft backups are kept.",NSMakeRect(20,48,420,44));
+    NSTextField *kept=libraryLabel(@"Any history clear removes saved Back/Forward checkpoints for all time.\nIt also resets every site’s zoom level. Open tabs keep theirs until they reload.\nLive Back/Forward and explicitly saved sessions are kept.\nBookmarks and draft backups are kept.",NSMakeRect(20,48,420,58));
     kept.lineBreakMode=NSLineBreakByWordWrapping;
-    kept.maximumNumberOfLines=3;
+    kept.maximumNumberOfLines=4;
     kept.font=[NSFont systemFontOfSize:11];
     kept.textColor=NSColor.secondaryLabelColor;
     [root addSubview:kept];
@@ -947,6 +950,7 @@ static const NSTimeInterval ClearRanges[]={3600,86400,7*86400,28*86400,0};
         if (libraryFailed(LibraryRequest(req))) return;
         for (NSWindow *w in NSApp.windows)
             if ([w.contentView isKindOfClass:ShellView.class]) [(ShellView *)w.contentView forgetSearches];
+        if (libraryHistoryCleared) libraryHistoryCleared(nil);
     }
     BOOL cookies=self.cookiesBox.state==NSControlStateValueOn, cache=self.cacheBox.state==NSControlStateValueOn;
     if ((cookies || cache) && libraryClearer) {

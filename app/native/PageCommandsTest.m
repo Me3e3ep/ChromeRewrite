@@ -215,6 +215,81 @@ static void checkWebZoom(ShellView *shell, BrowserPage *a, BrowserPage *b, Brows
     puts("Web zoom steps, per-host persistence and apply on navigation passed");
 }
 
+// An unloaded tab comes back as a new page for its address: the commit applies
+// the host's level, and web_scroll (called with the level it had when it
+// unloaded) must not put the old level back.
+static void checkRestoredZoom(BrowserPage *b) {
+    WKWebView *wb=(WKWebView *)b.view;
+    BrowserPage *d=webPage(41,@"https://a.example/four",FixtureHTML);
+    PageCommandRun(@selector(zoomIn:),d);
+    PageCommandRun(@selector(zoomIn:),d);
+    double unloaded=((WKWebView *)d.view).pageZoom;
+    assert(fabs(unloaded-1.25)<.001);
+    page_close(41);
+    // Another tab on the host changes the level while it is unloaded.
+    PageCommandRun(@selector(zoomIn:),b);
+    assert(fabs(wb.pageZoom-1.5)<.001);
+    BrowserPage *e=webPage(42,@"https://a.example/four",FixtureHTML);
+    web_scroll(42,0,0,unloaded);
+    assert(fabs(((WKWebView *)e.view).pageZoom-1.5)<.001);
+    // With no entry for the host (dropped from the list, or cleared) and on a
+    // page without a host, a restored tab returns at 100 %.
+    PageCommandRun(@selector(zoomReset:),b);
+    assert(fabs(wb.pageZoom-1.0)<.001 && PageZoomForHost(@"a.example")==1.0);
+    ((WKWebView *)e.view).pageZoom=1.5;
+    web_scroll(42,0,0,unloaded);
+    assert(fabs(((WKWebView *)e.view).pageZoom-1.0)<.001);
+    BrowserPage *f=webPage(43,@"https://a.example/hostless",FixtureHTML);
+    WKWebView *wf=(WKWebView *)f.view;
+    [wf loadHTMLString:FixtureHTML baseURL:nil];
+    waitUntil(@"page without a host",^BOOL{ return [wf.URL.absoluteString isEqual:@"about:blank"] && !wf.loading; });
+    wf.pageZoom=2.0;
+    web_scroll(43,0,0,2.0);
+    assert(fabs(wf.pageZoom-1.0)<.001);
+    page_close(42); page_close(43);
+    puts("Restored tabs return at their host's current zoom, or 100 % without one");
+}
+
+// Clearing history (any range) forgets every level; Delete Site forgets the
+// site and its subdomains. Open tabs keep their level until they reload, and
+// the old list is never written back.
+static void checkForgetZoom(BrowserPage *a, NSString *dir) {
+    WKWebView *wa=(WKWebView *)a.view;
+    NSString *file=[dir stringByAppendingPathComponent:@"site-zoom.plist"];
+    NSArray *(^hosts)(void)=^NSArray *{
+        NSDictionary *plist=[NSPropertyListSerialization propertyListWithData:[NSData dataWithContentsOfFile:file] options:0 format:NULL error:nil];
+        NSMutableArray *names=[NSMutableArray array];
+        for (NSArray *entry in plist[@"hosts"]) [names addObject:entry[0]];
+        return names;
+    };
+    PageZoomRemember(@"c.example",2.0);
+    PageZoomRemember(@"b.example",1.1);
+    PageZoomRemember(@"www.b.example",1.25);
+    PageZoomRemember(@"notb.example",0.9);
+    PageCommandRun(@selector(zoomIn:),a);
+    PageCommandRun(@selector(zoomIn:),a);
+    assert(fabs(wa.pageZoom-1.25)<.001 && PageZoomForHost(@"a.example")==1.25);
+    // As after a restart: Delete Site reads the list before it drops entries.
+    pageZoomLoaded=NO; pageZoomEntries=nil;
+    PageZoomForget(@"B.example");
+    assert([hosts() isEqual:(@[@"a.example",@"notb.example",@"c.example"])]);
+    // A clear before the list was ever read still empties the file.
+    pageZoomLoaded=NO; pageZoomEntries=nil;
+    PageZoomForget(nil);
+    NSData *data=[NSData dataWithContentsOfFile:file];
+    assert(hosts().count==0 && [data rangeOfData:[@"example" dataUsingEncoding:NSUTF8StringEncoding] options:0 range:NSMakeRange(0,data.length)].location==NSNotFound);
+    pageZoomLoaded=NO; pageZoomEntries=nil;
+    assert(PageZoomForHost(@"c.example")==1.0);
+    // The open tab keeps 125 % until it reloads; zooming another host saves only that host.
+    assert(fabs(wa.pageZoom-1.25)<.001);
+    PageZoomRemember(@"d.example",1.25);
+    assert([hosts() isEqual:(@[@"d.example"])]);
+    [wa loadSimulatedRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"https://a.example/one"]] responseHTMLString:FixtureHTML];
+    waitUntil(@"reload after clearing",^BOOL{ return fabs(wa.pageZoom-1.0)<.001 && !wa.loading; });
+    PageZoomForget(nil);
+    puts("Clearing history and Delete Site forget zoom levels");
+}
+
 static PDFDocument *syntheticPDF(void) {
     NSTextField *text=[NSTextField labelWithString:@"Synthetic PDF fixture"];
     text.frame=NSMakeRect(0,0,400,120);
@@ -628,6 +703,8 @@ int main(void) {
     BrowserPage *b=webPage(20,@"https://a.example/two",FixtureHTML);
     BrowserPage *c=webPage(30,@"https://b.example/",FixtureHTML);
     checkWebZoom(shell,a,b,c,dir);
+    checkRestoredZoom(b);
+    checkForgetZoom(a,dir);
 
     PDFView *pdfView=[[PDFView alloc] initWithFrame:shell.content.bounds];
     pdfView.document=syntheticPDF(); pdfView.autoScales=YES;

@@ -605,7 +605,8 @@ void web_probe(uint64_t load, bool simulate, WebReady ready) {
     }
 }
 
-void web_scroll(uint64_t load, double x, double y, double zoom) {
+void web_scroll(uint64_t load, double x, double y, double unloadedZoom) {
+    double zoom = PageRestoredZoom(pages[@(load)]); // PageCommands.h
     BrowserPage *page = pages[@(load)];
     if (![page.view isKindOfClass:WKWebView.class] || !page.finished || page.unsafeNavigation) return;
     WKWebView *web = (WKWebView *)page.view;
@@ -1285,7 +1286,10 @@ static void checkWebIdle(BrowserPage *page) {
         navigate(shell, @"https://reader.invalid/read");
     } else if (webTest == 2) {
         webTest = 3;
-        web.pageZoom = 1.25;
+        // Zoom through the per-host store (in memory for smoke runs).
+        PageCommandRun(@selector(zoomIn:), page);
+        PageCommandRun(@selector(zoomIn:), page);
+        if (fabs(web.pageZoom-1.25)>.01 || PageZoomForHost(@"reader.invalid") != 1.25) { finishSmoke(29); return; }
         [web evaluateJavaScript:@"window.scrollTo(0,410)" completionHandler:^(id value,NSError *error) {
             if (error) { finishSmoke(20); return; }
             command([@"new\t" stringByAppendingString:shell.wid]);
@@ -1300,19 +1304,23 @@ static void checkWebIdle(BrowserPage *page) {
                 command(blank);
                 command(@"simulate-idle");
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC),dispatch_get_main_queue(),^{
-                    BOOL editor = NO;
+                    BrowserPage *editor = nil;
                     for (BrowserPage *candidate in pages.allValues)
-                        if ([candidate.address isEqual:@"https://reader.invalid/edit"] && candidate.probe) editor = YES;
+                        if ([candidate.address isEqual:@"https://reader.invalid/edit"] && candidate.probe) editor = candidate;
                     if (!editor || pages[@(page.load)]) { finishSmoke(24); return; }
+                    // While the reader is unloaded at 125 %, another tab on its
+                    // host zooms to 150 %; the reader must return at 150 %.
+                    PageCommandRun(@selector(zoomIn:), editor);
                     command(select);
                 });
             });
         }];
     } else if (webTest == 3) {
         [web evaluateJavaScript:@"window.scrollY" completionHandler:^(id y,NSError *error) {
-            if (error || fabs([y doubleValue]-410)>2 || fabs(web.pageZoom-1.25)>.01) {
+            if (error || fabs([y doubleValue]-410)>2 || fabs(web.pageZoom-1.5)>.01) {
                 finishSmoke(25); return;
             }
+            PageCommandRun(@selector(zoomReset:), page);
             // A removed media element must still veto future idle checks.
             [web callAsyncJavaScript:@"const v = document.createElement('video'); document.body.append(v);"
                  "v.remove(); await Promise.resolve(); return globalThis.readOnlyPosition() === null;"
@@ -1639,6 +1647,7 @@ static void checkPDF(ShellView *shell, NSView *original) {
         ClearSiteData(smoke ? WKWebsiteDataStore.nonPersistentDataStore : WKWebsiteDataStore.defaultDataStore,
                       siteDataTypes(cookies, cache), since, done);
     });
+    LibrarySetHistoryCleared(^(NSString *site) { PageZoomForget(site); });
     command(@"menus");
     // Offers to restore the windows saved at the last quit, or opens a window.
     command(smoke ? @"window" : @"launch");

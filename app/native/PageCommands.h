@@ -109,6 +109,19 @@ static void PageZoomRemember(NSString *host, double factor) {
     while (pageZoomEntries.count > PageZoomMaxHosts) [pageZoomEntries removeLastObject];
     PageZoomSave();
 }
+// Clearing history forgets every level whatever the range, since entries carry
+// no time (site nil). Delete Site forgets the site and its subdomains, as its
+// history delete does. Open tabs keep their level until they reload; the next
+// save writes only levels set after this.
+static void PageZoomForget(NSString *site) {
+    PageZoomLoad();
+    NSString *host = site.lowercaseString, *suffix = [@"." stringByAppendingString:host ?: @""];
+    NSIndexSet *gone = [pageZoomEntries indexesOfObjectsPassingTest:^BOOL(NSArray *entry, NSUInteger i, BOOL *stop) {
+        return !host || [entry[0] isEqual:host] || [entry[0] hasSuffix:suffix];
+    }];
+    [pageZoomEntries removeObjectsAtIndexes:gone];
+    PageZoomSave();
+}
 
 #pragma mark Selected page
 
@@ -171,6 +184,12 @@ static void PageZoomApply(BrowserPage *page, WKWebView *web) {
     double factor = PageZoomForHost(PageZoomHost(web.URL));
     if (fabs(web.pageZoom - factor) > PageZoomEpsilon) web.pageZoom = factor;
     PageZoomRefresh(page);
+}
+// A tab that unloaded returns at its host's current level, not the one it was
+// unloaded at (Browser.m web_scroll), so a change made meanwhile in another tab
+// wins. A page with no host, or whose entry left the list, returns at 100 %.
+static double PageRestoredZoom(BrowserPage *page) {
+    return PageZoomForHost(PageZoomHost(PageWeb(page).URL));
 }
 static double PageZoomCurrent(BrowserPage *page) {
     if (PageWeb(page)) return PageWeb(page).pageZoom;
@@ -565,14 +584,26 @@ static NSMutableDictionary *PageSmokePreferences(void) {
 static id PagePreferencesStore(BOOL smokeRun) {
     return smokeRun ? PageSmokePreferences() : NSUserDefaults.standardUserDefaults;
 }
+static NSButton *PageSmokeButton(NSView *root, NSString *title) {
+    if ([root isKindOfClass:NSButton.class] && [((NSButton *)root).title isEqual:title]) return (NSButton *)root;
+    for (NSView *view in root.subviews) { NSButton *found = PageSmokeButton(view, title); if (found) return found; }
+    return nil;
+}
 // The last smoke stage: the shell's preferences go to the store browser_run
-// handed it.
+// handed it, and Clear Browsing Data with history forgets zoom levels. The
+// smoke profile is isolated and its zoom levels stay in memory.
 static int PageCommandsSmoke(void) {
     BOOL shown = ShellShowsBookmarksBar();
     ShellSetShowsBookmarksBar(!shown);
     BOOL stored = [PageSmokePreferences()[@"ShowBookmarksBar"] isEqual:@(!shown)];
     ShellSetShowsBookmarksBar(shown);
     if (!stored) { fprintf(stderr, "The shell does not use the preferences browser_run passed\n"); return 50; }
-    puts("Page command checks passed: shell preferences store");
+    PageZoomRemember(@"zoom.invalid", 1.25);
+    NSWindow *clear = LibraryShowClearData();
+    [PageSmokeButton(clear.contentView, @"Clear Data") performClick:nil];
+    if (clear.visible || PageZoomForHost(@"zoom.invalid") != 1.0) {
+        fprintf(stderr, "Clear Browsing Data kept the zoom levels\n"); return 51;
+    }
+    puts("Page command checks passed: shell preferences store, zoom levels cleared with history");
     return 0;
 }
