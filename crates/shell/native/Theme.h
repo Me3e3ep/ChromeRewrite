@@ -1,8 +1,9 @@
 // Semantic window colors for the light and dark appearances.
 //
 // Every name resolves at draw time from the appearance of the view being drawn,
-// so the window follows NSApp.effectiveAppearance (the macOS setting) and
-// redraws live when it changes. Layer colors (CGColor) are snapshots: resolve
+// so the window follows NSApp.effectiveAppearance and redraws live when it
+// changes. That is the macOS setting, or Light or Dark when chosen from
+// View → Appearance (Appearance.h sets NSApp.appearance). Layer colors (CGColor) are snapshots: resolve
 // them with ThemeCGColor() for a view and refresh them from
 // viewDidChangeEffectiveAppearance or -updateLayer (Shell.m's ThemeFillView).
 // Only static inline functions live here, so the app may include it too.

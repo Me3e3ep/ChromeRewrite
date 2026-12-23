@@ -10,8 +10,8 @@
 // The choice sets NSApp.appearance (nil, Aqua or DarkAqua), so every window,
 // panel, popover, alert and menu follows it live, and WebKit reports the
 // matching prefers-color-scheme to pages. It is stored in the standard user
-// defaults, or only in memory under --smoke-test and when a test passes nil
-// to ShellAppearanceSetStore. MainMenu.h restores it before the first window.
+// defaults, or only in memory under --smoke-test. Tests pass a dictionary to
+// ShellAppearanceSetStore. MainMenu.h restores it before the first window.
 #ifndef SHELL_APPEARANCE_H
 #define SHELL_APPEARANCE_H
 #import <AppKit/AppKit.h>
@@ -24,8 +24,19 @@ typedef NS_ENUM(NSInteger, ShellAppearanceMode) {
 
 // User defaults key. Values: "system", "light" or "dark".
 extern NSString *const ShellAppearanceDefaultsKey;
-// Where the choice persists. nil keeps it in memory for this process only.
-void ShellAppearanceSetStore(NSUserDefaults *store);
+// Where the choice persists: NSUserDefaults in the app, an NSMutableDictionary
+// in tests, so a test never writes a preferences file.
+@protocol ShellAppearanceStore <NSObject>
+-(id)objectForKey:(NSString *)key;
+-(void)setObject:(id)value forKey:(NSString *)key;
+-(void)removeObjectForKey:(NSString *)key;
+@end
+@interface NSUserDefaults (ShellAppearanceStore) <ShellAppearanceStore>
+@end
+@interface NSMutableDictionary (ShellAppearanceStore) <ShellAppearanceStore>
+@end
+// nil keeps the choice in memory for this process only.
+void ShellAppearanceSetStore(id<ShellAppearanceStore> store);
 // The stored choice, System when unset or unreadable.
 ShellAppearanceMode ShellAppearanceCurrent(void);
 // Stores the choice and applies it to NSApp at once.

@@ -3,18 +3,24 @@
 
 NSString *const ShellAppearanceDefaultsKey=@"BrowserAppearance";
 
-static NSUserDefaults *appearanceStore;
+// Both classes already implement the three methods.
+@implementation NSUserDefaults (ShellAppearanceStore)
+@end
+@implementation NSMutableDictionary (ShellAppearanceStore)
+@end
+
+static id<ShellAppearanceStore> appearanceStore;
 static BOOL appearanceStoreSet;
 static ShellAppearanceMode appearanceInMemory=ShellAppearanceSystem;
 
-void ShellAppearanceSetStore(NSUserDefaults *store) {
+void ShellAppearanceSetStore(id<ShellAppearanceStore> store) {
     appearanceStore=store;
     appearanceStoreSet=YES;
     appearanceInMemory=ShellAppearanceSystem;
 }
 // The smoke test runs with an isolated profile and must not touch the user's
 // defaults. The coordinator passes --smoke-test on the command line.
-static NSUserDefaults *appearanceDefaults(void) {
+static id<ShellAppearanceStore> appearanceDefaults(void) {
     if (!appearanceStoreSet) {
         appearanceStoreSet=YES;
         appearanceStore=[NSProcessInfo.processInfo.arguments containsObject:@"--smoke-test"]
@@ -30,7 +36,7 @@ static NSString *appearanceValue(ShellAppearanceMode mode) {
     }
 }
 ShellAppearanceMode ShellAppearanceCurrent(void) {
-    NSUserDefaults *store=appearanceDefaults();
+    id<ShellAppearanceStore> store=appearanceDefaults();
     if (!store) return appearanceInMemory;
     id value=[store objectForKey:ShellAppearanceDefaultsKey];
     if (![value isKindOfClass:NSString.class]) return ShellAppearanceSystem;
@@ -48,7 +54,7 @@ static void appearanceApply(ShellAppearanceMode mode) {
 }
 void ShellAppearanceChoose(ShellAppearanceMode mode) {
     if (mode<ShellAppearanceSystem || mode>ShellAppearanceDark) mode=ShellAppearanceSystem;
-    NSUserDefaults *store=appearanceDefaults();
+    id<ShellAppearanceStore> store=appearanceDefaults();
     if (!store) appearanceInMemory=mode;
     // System is the default, so it leaves no key behind.
     else if (mode==ShellAppearanceSystem) [store removeObjectForKey:ShellAppearanceDefaultsKey];
