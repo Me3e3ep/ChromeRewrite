@@ -114,6 +114,12 @@ The list of known top-level domains in `crates/shell/native/KnownTLDs.h` comes f
 
 `cargo test --workspace` runs `crates/shell/tests/native/main_menu.m`, which walks the menu bar and the ⋮ menu, the bookmarks bar preference, window titles and window placement with no key window. It also builds `app/native/PageCommandsTest.m`, which drives real WebKit and PDFKit views: zoom steps and the per-host store in a temporary 0700 folder, zoom for restored tabs, clearing zoom levels, printing to PDF, Save Page As data, the page right-click menu, Developer Tools and `present_window`. View Source reads pages from a loopback HTTP server through a throwaway WebKit data store, which the test removes. Its last part sends ⌘=, ⇧⌘=, ⌘− and ⌘0 from page focus and needs an unlocked desktop session.
 
+## Check site icons, the Back/Forward list and pinned tabs
+
+`cargo test --workspace` builds `app/native/SiteIconsTest.m` and `app/native/HistoryListTest.m`. The first checks which icons may be fetched, redirects, private addresses, oversized and broken images, the size and entry limits, the stored file and clearing during a fetch. Public sites are imitated inside the test process, and real pages come from a loopback server. The second checks the Back/Forward list against WebKit's own list, and file names as PDF titles. `crates/tabs/tests/pinned.rs` checks pinned tabs against moves, groups, links, windows and saved sessions.
+
+`SiteIcons.h` and `HistoryList.h` are not connected to the app yet.
+
 ## Check tab movement in WebKit
 
 From a logged-in Mac desktop, run the isolated keyboard fixture from the project root. It checks ⇧⌘← and ⇧⌘→ in the page and an embedded frame, text selection in editors, and rejection of script-generated keyboard events.
