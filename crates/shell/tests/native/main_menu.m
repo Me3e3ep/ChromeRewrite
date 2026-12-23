@@ -148,7 +148,8 @@ static void checkMenuBar(FakeHost *host) {
 
     NSMenu *view=topMenu(@"View");
     assert([titles(view) isEqual:(@[@"Always Show Bookmarks Bar",@"-",@"Stop",@"Reload This Page",@"Reload Ignoring Cache",
-        @"-",@"Enter Full Screen",@"Actual Size",@"Zoom In",@"Zoom Out",@"-",@"Developer"])]);
+        @"-",@"Enter Full Screen",@"Actual Size",@"Zoom In",@"Zoom Out",@"-",@"Developer",@"-",@"Appearance"])]);
+    assert([titles([view itemWithTitle:@"Appearance"].submenu) isEqual:(@[@"System",@"Light",@"Dark"])]);
     expectItem(view,@"Always Show Bookmarks Bar",@"B",cmd|shift,@selector(toggleBookmarksBar:),nil);
     expectItem(view,@"Actual Size",@"0",cmd,@selector(zoomReset:),nil);
     expectItem(view,@"Zoom In",@"+",cmd,@selector(zoomIn:),nil);

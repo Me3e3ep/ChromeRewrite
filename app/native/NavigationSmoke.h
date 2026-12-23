@@ -106,6 +106,7 @@ static void completedSwipe(NSEvent *event, CGFloat min, CGFloat max, ShellSwipeH
     CGFloat sign = event.scrollingDeltaX > 0 ? 1 : -1;
     swipesTracked++;
     handler(0.4 * sign, NSEventPhaseChanged, NO);
+    if (!refreshTabs || !refreshTabs()) { finishSmoke(105); return; }
     handler(0.8 * sign, NSEventPhaseEnded, NO);
     handler(sign, NSEventPhaseNone, YES);
 }

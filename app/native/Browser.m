@@ -927,9 +927,10 @@ void present_window(const char *snapshot, uint64_t load) {
     if (shell.content.subviews.firstObject!=view) {
         [shell closeFind];
         bindFind(shell,view);
+        // A same-page refresh must keep the in-progress swipe overlay.
+        for (NSView *old in shell.content.subviews.copy)
+            if (old != view) [old removeFromSuperview];
     }
-    for (NSView *old in shell.content.subviews.copy)
-        if (old != view) [old removeFromSuperview];
     if (view && view.superview != shell.content) {
         // A brief return to this tab invalidates any outstanding idle probe.
         page.generation++;
