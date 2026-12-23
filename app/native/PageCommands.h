@@ -6,6 +6,7 @@
 // Zoom follows Chrome (checked 2026-12-22): Blink's preset factors
 // (third_party/blink/common/page/page_zoom.cc) from 25 % to 500 %, remembered
 // per host and applied to every tab on that host (Chrome Help 96810).
+#import <objc/runtime.h>
 
 #pragma mark Zoom levels
 
@@ -136,7 +137,23 @@ static WKWebView *PageWeb(BrowserPage *page) {
 static PDFView *PagePDF(BrowserPage *page) {
     return [page.view isKindOfClass:PDFView.class] && ((PDFView *)page.view).document ? (PDFView *)page.view : nil;
 }
+// Any WebKit view, including one behind an error page.
+static WKWebView *PageWebView(BrowserPage *page) {
+    return [page.view isKindOfClass:WKWebView.class] ? (WKWebView *)page.view : nil;
+}
+static void PageZoomRefresh(BrowserPage *page);
+// A PDF that fits its width changes scale when the window resizes.
+static void PageZoomObserve(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        [NSNotificationCenter.defaultCenter addObserverForName:PDFViewScaleChangedNotification object:nil queue:nil
+            usingBlock:^(NSNotification *note) {
+                for (BrowserPage *page in pages.allValues) if (page.view == note.object) PageZoomRefresh(page);
+            }];
+    });
+}
 static NSInteger PageZoomPercent(BrowserPage *page) {
+    PageZoomObserve();
     if (PageWeb(page)) return lround(PageWeb(page).pageZoom * 100);
     if (PagePDF(page)) return lround(PagePDF(page).scaleFactor * 100);
     return 0;
@@ -181,8 +198,9 @@ static void PageZoomBy(BrowserPage *page, int direction) {
     NSString *host = PageZoomHost(web.URL);
     if (!host) { web.pageZoom = next; PageZoomRefresh(page); return; }
     PageZoomRemember(host, next);
+    // Tabs showing an error page keep the level for when they load again.
     for (BrowserPage *other in pages.allValues) {
-        WKWebView *view = PageWeb(other);
+        WKWebView *view = PageWebView(other);
         if (view && [PageZoomHost(view.URL) isEqual:host]) { view.pageZoom = next; PageZoomRefresh(other); }
     }
 }
@@ -265,7 +283,11 @@ static void PageSaveAs(BrowserPage *page) {
     });
 }
 
-static const NSUInteger PageSourceLimit = 8 * 1024 * 1024;
+// Long sources are cut, so the window opens quickly (2 MB on one line lays
+// out in about 0.2 s).
+static const NSUInteger PageSourceLimit = 2 * 1024 * 1024;
+static NSString *const PageSourceCut = @"\n\n[Source truncated at 2 MB]";
+static NSString *const PageSourceStandIn = @"<!-- The original source could not be read again. This is the page as it is now. -->\n";
 static BOOL PageSourceIsText(NSString *mime) {
     mime = mime.lowercaseString;
     return [mime hasPrefix:@"text/"] || [mime hasSuffix:@"+xml"] || [mime hasSuffix:@"/xml"] ||
@@ -281,32 +303,58 @@ static NSString *PageSourceDecode(NSData *bytes, NSString *charset) {
     if (!text) text = [[NSString alloc] initWithData:bytes encoding:NSUTF8StringEncoding];
     return text ?: [[NSString alloc] initWithData:bytes encoding:NSISOLatin1StringEncoding];
 }
-// The page's source as the server sent it. Like Chrome's view-source, this
-// reads the address again from the HTTP cache with the page's cookies, so a
-// cached page makes no new request. When that fails, the serialized page
-// stands in, marked as such.
-static void PageSourceText(WKWebView *web, void (^done)(NSString *text)) {
+
+// The address a page's document was committed at, if a GET loaded it.
+// Recorded at each main-frame commit, after Browser.m marks the document's
+// own safety: a POST, a request body or a download leaves no address.
+static char PageCommittedKey;
+static NSURL *PageWithoutFragment(NSURL *url) {
+    NSURLComponents *parts = url ? [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO] : nil;
+    parts.fragment = nil;
+    return parts.URL;
+}
+// The server's bytes can be read again only for a GET document still at the
+// address it loaded from: not after a POST, and not after pushState.
+static BOOL PageSourceRereadable(BrowserPage *page, WKWebView *web) {
+    NSURL *committed = objc_getAssociatedObject(page, &PageCommittedKey);
+    return committed && [PageWithoutFragment(committed) isEqual:PageWithoutFragment(web.URL)];
+}
+// The serialized page, marked as such.
+static void PageSourceStandInText(WKWebView *web, void (^done)(NSString *text)) {
+    PageMainResource(web, ^(NSDictionary *main, NSData *archive) {
+        if (!main || !PageSourceIsText(main[@"WebResourceMIMEType"])) { done(nil); return; }
+        NSData *bytes = main[@"WebResourceData"];
+        BOOL cut = bytes.length > PageSourceLimit;
+        if (cut) bytes = [bytes subdataWithRange:NSMakeRange(0, PageSourceLimit)];
+        NSString *text = PageSourceDecode(bytes, main[@"WebResourceTextEncodingName"]) ?: @"";
+        if (cut) text = [text stringByAppendingString:PageSourceCut];
+        done([PageSourceStandIn stringByAppendingString:text]);
+    });
+}
+// The page's source as the server sent it, read again from the HTTP cache
+// only: an uncached or no-store page makes no new request and gets the
+// stand-in. The bytes are decoded with the encoding the page was decoded
+// with (header, meta or byte order mark), which document.characterSet names.
+static void PageSourceText(BrowserPage *page, WKWebView *web, void (^done)(NSString *text)) {
+    if (!PageSourceRereadable(page, web)) { PageSourceStandInText(web, done); return; }
     NSString *script =
-        @"const r = await fetch(location.href, {cache: 'force-cache', credentials: 'include'});"
+        @"const r = await fetch(location.href, {cache: 'only-if-cached', mode: 'same-origin', credentials: 'include'});"
          "const type = r.headers.get('content-type') || '';"
          "if (type && !/^text\\/|[/+](xml|json|javascript)\\b/i.test(type)) return null;"
-         "const text = await r.text();"
-         "return text.length > limit ? text.slice(0, limit) + '\\n\\n[Source truncated at 8 MB]' : text;";
+         "const bytes = await r.arrayBuffer();"
+         "const cut = bytes.byteLength > limit;"
+         "let decoder;"
+         "try { decoder = new TextDecoder(document.characterSet); } catch (e) { decoder = new TextDecoder(); }"
+         "return [decoder.decode(cut ? bytes.slice(0, limit) : bytes), cut];";
     // An isolated world keeps page scripts from replacing fetch.
     [web callAsyncJavaScript:script arguments:@{@"limit":@(PageSourceLimit)} inFrame:nil
         inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id value, NSError *error) {
-        if ([value isKindOfClass:NSString.class]) { done(value); return; }
+        if ([value isKindOfClass:NSArray.class] && [value count] == 2 && [value[0] isKindOfClass:NSString.class]) {
+            done([value[1] boolValue] ? [value[0] stringByAppendingString:PageSourceCut] : value[0]);
+            return;
+        }
         if (!error) { done(nil); return; }
-        PageMainResource(web, ^(NSDictionary *main, NSData *archive) {
-            if (!main || !PageSourceIsText(main[@"WebResourceMIMEType"])) { done(nil); return; }
-            NSData *bytes = main[@"WebResourceData"];
-            BOOL cut = bytes.length > PageSourceLimit;
-            if (cut) bytes = [bytes subdataWithRange:NSMakeRange(0, PageSourceLimit)];
-            NSString *text = PageSourceDecode(bytes, main[@"WebResourceTextEncodingName"]);
-            if (cut) text = [text stringByAppendingString:@"\n\n[Source truncated at 8 MB]"];
-            done([@"<!-- The original source could not be read again. This is the page as it is now. -->\n"
-                  stringByAppendingString:text ?: @""]);
-        });
+        PageSourceStandInText(web, done);
     }];
 }
 static NSMutableSet<NSWindow *> *pageSourceWindows;
@@ -317,20 +365,16 @@ static NSWindow *PageShowSource(NSString *address, NSString *text, NSWindow *par
         backing:NSBackingStoreBuffered defer:NO];
     window.releasedWhenClosed = NO;
     window.title = [@"view-source:" stringByAppendingString:address ?: @""];
-    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:window.contentView.bounds];
-    scroll.hasVerticalScroller = scroll.hasHorizontalScroller = YES;
+    // Lines wrap, as with Chrome's Line wrap option. TextKit 2 lays out a
+    // wrapped line in pieces; one unwrapped line of 1 MB took 2 s.
+    NSScrollView *scroll = [NSTextView scrollableTextView];
+    scroll.frame = window.contentView.bounds;
     scroll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    NSTextView *view = [[NSTextView alloc] initWithFrame:scroll.bounds];
+    NSTextView *view = scroll.documentView;
     view.editable = NO; view.selectable = YES; view.richText = NO;
     view.font = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightRegular];
     view.textContainerInset = NSMakeSize(8, 8);
-    // Long lines scroll sideways instead of wrapping, as in Chrome's source view.
-    view.horizontallyResizable = YES;
-    view.maxSize = NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX);
-    view.textContainer.widthTracksTextView = NO;
-    view.textContainer.containerSize = NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX);
     view.string = text ?: @"";
-    scroll.documentView = view;
     window.contentView = scroll;
     if (!pageSourceWindows) pageSourceWindows = [NSMutableSet set];
     [pageSourceWindows addObject:window];
@@ -348,7 +392,7 @@ static void PageViewSource(BrowserPage *page) {
     if (!web) return;
     NSString *address = web.URL.absoluteString;
     NSWindow *parent = web.window;
-    PageSourceText(web, ^(NSString *text) {
+    PageSourceText(page, web, ^(NSString *text) {
         if (!text) { user_notice("Source isn’t available for this page."); return; }
         PageShowSource(address, text, parent);
     });
@@ -357,15 +401,39 @@ static void PageViewSource(BrowserPage *page) {
 #pragma mark Developer Tools
 
 // WebKit has no public in-window inspector. Allowing Safari's Web Inspector
-// to attach is the supported route, and only for the tab that asked.
+// to attach is the supported route, and only for the tab that asked, and
+// only while it stays on the host it was on. The menu item toggles it.
+static char PageInspectedHostKey;
+static BOOL PageInspectable(WKWebView *web) {
+    if (@available(macOS 13.3, *)) return web.inspectable;
+    return NO;
+}
 static void PageDeveloperTools(BrowserPage *page) {
     WKWebView *web = PageWeb(page);
     if (!web) return;
     if (@available(macOS 13.3, *)) {
-        web.inspectable = YES;
-        user_notice("Web Inspector can now attach to this tab. In Safari, turn on Settings → Advanced → "
-                    "Show features for web developers, then choose Develop → this Mac → the page.");
+        web.inspectable = !web.inspectable;
+        objc_setAssociatedObject(page, &PageInspectedHostKey, web.inspectable ? (web.URL.host.lowercaseString ?: @"") : nil,
+                                 OBJC_ASSOCIATION_COPY_NONATOMIC);
+        if (web.inspectable)
+            user_notice("Web Inspector can now attach to this tab. In Safari, turn on Settings → Advanced → "
+                        "Show features for web developers, then choose Develop → this Mac → the page.");
     }
+}
+static void PageInspectableCommit(BrowserPage *page, WKWebView *web) {
+    NSString *host = objc_getAssociatedObject(page, &PageInspectedHostKey);
+    if (!host || [host isEqual:web.URL.host.lowercaseString ?: @""]) return;
+    objc_setAssociatedObject(page, &PageInspectedHostKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    if (@available(macOS 13.3, *)) web.inspectable = NO;
+}
+
+#pragma mark Commit
+
+// At each main-frame commit (Browser.m didCommitNavigation).
+static void PageCommandsDidCommit(BrowserPage *page, WKWebView *web) {
+    objc_setAssociatedObject(page, &PageCommittedKey, page.unsafeNavigation ? nil : web.URL, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    PageInspectableCommit(page, web);
+    PageZoomApply(page, web);
 }
 
 #pragma mark Commands
@@ -388,6 +456,12 @@ static BOOL PageCommandEnabled(SEL action, BrowserPage *page) {
     }
     return NO;
 }
+// For the menu bar and the ⋮ menu: Developer Tools shows a check while on.
+static BOOL PageCommandValidate(NSMenuItem *item, BrowserPage *page) {
+    if (item.action == @selector(developerTools:))
+        item.state = PageInspectable(PageWeb(page)) ? NSControlStateValueOn : NSControlStateValueOff;
+    return PageCommandEnabled(item.action, page);
+}
 static void PageCommandRun(SEL action, BrowserPage *page) {
     if (!PageCommandEnabled(action, page)) { NSBeep(); return; }
     if (action == @selector(zoomIn:)) PageZoomBy(page, 1);
@@ -403,6 +477,16 @@ static void PageCommandRun(SEL action, BrowserPage *page) {
 
 // Items in WebKit's page menu act on the page that was right-clicked, which
 // may be in a window that is not key.
+// WebKit keeps the last context menu alive, so its items hold the page's
+// view weakly: a closed or unloaded tab's view is freed.
+@interface PageMenuSubject : NSObject
+@property(nonatomic, weak) WKWebView *web;
+@end
+@implementation PageMenuSubject
+@end
+static WKWebView *PageMenuWeb(NSMenuItem *item) {
+    return [item.representedObject isKindOfClass:PageMenuSubject.class] ? ((PageMenuSubject *)item.representedObject).web : nil;
+}
 @interface PageMenuTarget : NSObject
 @end
 @implementation PageMenuTarget
@@ -413,12 +497,14 @@ static SEL PageMenuAction(NSMenuItem *item) {
 }
 - (void)run:(NSMenuItem *)item {
     SEL action = PageMenuAction(item);
-    if (action) PageCommandRun(action, PageForWebView(item.representedObject));
+    WKWebView *web = PageMenuWeb(item);
+    if (action && web) PageCommandRun(action, PageForWebView(web));
 }
 // The context menu enables its items automatically.
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     SEL action = PageMenuAction(item);
-    return action && PageCommandEnabled(action, PageForWebView(item.representedObject));
+    WKWebView *web = PageMenuWeb(item);
+    return action && web && PageCommandEnabled(action, PageForWebView(web));
 }
 @end
 static PageMenuTarget *pageMenuTarget;
@@ -433,9 +519,11 @@ static void PageCommandsExtendMenu(WKWebView *web, NSMenu *menu) {
     if (reload == NSNotFound || [menu indexOfItemWithTitle:@"View Page Source"] >= 0) return;
     if (!pageMenuTarget) pageMenuTarget = [PageMenuTarget new];
     NSInteger at = reload + 1;
+    PageMenuSubject *subject = [PageMenuSubject new];
+    subject.web = web;
     NSMenuItem *(^add)(NSString *, NSString *) = ^NSMenuItem *(NSString *title, NSString *identifier) {
         NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:@selector(run:) keyEquivalent:@""];
-        item.target = pageMenuTarget; item.identifier = identifier; item.representedObject = web;
+        item.target = pageMenuTarget; item.identifier = identifier; item.representedObject = subject;
         return item;
     };
     [menu insertItem:NSMenuItem.separatorItem atIndex:at++];
@@ -443,4 +531,24 @@ static void PageCommandsExtendMenu(WKWebView *web, NSMenu *menu) {
     [menu insertItem:add(@"Print…", @"ChromeRewritePrint") atIndex:at++];
     [menu insertItem:NSMenuItem.separatorItem atIndex:at++];
     [menu insertItem:add(@"View Page Source", @"ChromeRewriteViewSource") atIndex:at];
+}
+
+#pragma mark Smoke test
+
+// browser_run gives the shell this store under --smoke-test.
+static NSMutableDictionary *PageSmokePreferences(void) {
+    static NSMutableDictionary *store;
+    if (!store) store = [NSMutableDictionary dictionary];
+    return store;
+}
+// The last smoke stage: the shell's preferences go to the store browser_run
+// handed it.
+static int PageCommandsSmoke(void) {
+    BOOL shown = ShellShowsBookmarksBar();
+    ShellSetShowsBookmarksBar(!shown);
+    BOOL stored = [PageSmokePreferences()[@"ShowBookmarksBar"] isEqual:@(!shown)];
+    ShellSetShowsBookmarksBar(shown);
+    if (!stored) { fprintf(stderr, "The shell does not use the preferences browser_run passed\n"); return 50; }
+    puts("Page command checks passed: shell preferences store");
+    return 0;
 }

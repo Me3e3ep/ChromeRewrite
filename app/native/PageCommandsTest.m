@@ -1,13 +1,100 @@
 // Page zoom, Print, Save Page As, View Source, Developer Tools and the page
 // context menu (PageCommands.h) against real WebKit and PDFKit views. Pages
 // are simulated https responses in a non-persistent data store; zoom levels
-// go to a temporary 0700 directory. Built and run by app/tests/page_commands.rs.
+// go to a temporary 0700 directory. View Source reads a loopback HTTP server
+// through a throwaway persistent data store (the only kind with an HTTP
+// cache), removed at exit. Built and run by app/tests/page_commands.rs.
 // The last part needs a key window (an unlocked desktop session): real ⌘=,
 // ⇧⌘=, ⌘− and ⌘0 key events from page focus through the menu bar.
 #import "Browser.m"
 #include <assert.h>
 #include <dlfcn.h>
 #include <unistd.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+
+// A loopback HTTP/1.1 server: one response per connection, every request logged.
+@interface LoopServer : NSObject
+@property(readonly) uint16_t port;
+// path → @[headers string (without status line), NSData body]
+@property(strong) NSMutableDictionary<NSString *, NSArray *> *routes;
+@property(strong) NSMutableArray<NSString *> *requests;   // "METHOD /path"
+- (NSString *)url:(NSString *)path;
+- (NSArray<NSString *> *)requestLog;
+@end
+
+@implementation LoopServer {
+    int _listen;
+    dispatch_source_t _source;
+}
+- (instancetype)init {
+    self = [super init];
+    _routes = [NSMutableDictionary dictionary];
+    _requests = [NSMutableArray array];
+    _listen = socket(AF_INET, SOCK_STREAM, 0);
+    int one = 1;
+    setsockopt(_listen, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in addr = {.sin_len = sizeof addr, .sin_family = AF_INET, .sin_port = 0,
+                               .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    if (bind(_listen, (struct sockaddr *)&addr, sizeof addr) || listen(_listen, 16)) return nil;
+    socklen_t len = sizeof addr;
+    getsockname(_listen, (struct sockaddr *)&addr, &len);
+    _port = ntohs(addr.sin_port);
+    _source = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, _listen, 0, dispatch_get_global_queue(0, 0));
+    __weak LoopServer *weakSelf = self;
+    int fd = _listen;
+    dispatch_source_set_event_handler(_source, ^{
+        int client = accept(fd, NULL, NULL);
+        if (client >= 0) [weakSelf serve:client];
+    });
+    dispatch_resume(_source);
+    return self;
+}
+- (NSString *)url:(NSString *)path { return [NSString stringWithFormat:@"http://127.0.0.1:%u%@", _port, path]; }
+- (void)serve:(int)client {
+    NSMutableData *data = [NSMutableData data];
+    char buffer[65536];
+    NSUInteger headerEnd = NSNotFound, need = 0;
+    while (1) {
+        ssize_t n = read(client, buffer, sizeof buffer);
+        if (n <= 0) break;
+        [data appendBytes:buffer length:n];
+        if (headerEnd == NSNotFound) {
+            NSRange r = [data rangeOfData:[@"\r\n\r\n" dataUsingEncoding:NSASCIIStringEncoding] options:0 range:NSMakeRange(0, data.length)];
+            if (r.location == NSNotFound) continue;
+            headerEnd = r.location + 4;
+            NSString *head = [[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(0, headerEnd)] encoding:NSISOLatin1StringEncoding];
+            for (NSString *line in [head componentsSeparatedByString:@"\r\n"])
+                if ([line.lowercaseString hasPrefix:@"content-length:"]) need = [[line substringFromIndex:15] integerValue];
+        }
+        if (data.length >= headerEnd + need) break;
+    }
+    NSString *head = headerEnd == NSNotFound ? @"" :
+        [[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(0, headerEnd)] encoding:NSISOLatin1StringEncoding];
+    NSArray *first = [[head componentsSeparatedByString:@"\r\n"].firstObject componentsSeparatedByString:@" "];
+    NSString *method = first.count > 1 ? first[0] : @"?", *path = first.count > 1 ? first[1] : @"/";
+    NSArray *route;
+    @synchronized (self) {
+        [_requests addObject:[NSString stringWithFormat:@"%@ %@", method, path]];
+        route = _routes[[path componentsSeparatedByString:@"?"].firstObject];
+    }
+    NSData *body = route ? route[1] : [@"missing" dataUsingEncoding:NSUTF8StringEncoding];
+    NSString *response = [NSString stringWithFormat:@"HTTP/1.1 %@\r\n%@Content-Length: %lu\r\nConnection: close\r\n\r\n",
+                          route ? @"200 OK" : @"404 Not Found", route ? route[0] : @"Content-Type: text/plain\r\n",
+                          (unsigned long)body.length];
+    NSMutableData *out = [[response dataUsingEncoding:NSISOLatin1StringEncoding] mutableCopy];
+    [out appendData:body];
+    const char *bytes = out.bytes;
+    for (NSUInteger sent = 0; sent < out.length;) {
+        ssize_t n = write(client, bytes + sent, out.length - sent);
+        if (n <= 0) break;
+        sent += n;
+    }
+    close(client);
+}
+- (NSArray<NSString *> *)requestLog { @synchronized (self) { return [_requests copy]; } }
+@end
 
 static void ignoreReport(uint64_t tab, uint64_t load, const char *url, const char *title, bool failed, bool visit) {}
 static void waitUntil(NSString *what, BOOL (^ready)(void)) {
@@ -90,9 +177,13 @@ static void checkWebZoom(ShellView *shell, BrowserPage *a, BrowserPage *b, Brows
     NSString *file=[dir stringByAppendingPathComponent:@"site-zoom.plist"];
     assert(PageSelectedIn(shell)==a && shell.zoomPercent==100);
     assert(PageCommandEnabled(@selector(zoomIn:),a) && PageCommandEnabled(@selector(zoomOut:),a) && !PageCommandEnabled(@selector(zoomReset:),a));
+    // Every tab on the host follows, one showing an error page too; other
+    // hosts keep their level.
+    [b showError:ErrorPageForCrash(wb.URL)];
+    assert(b.errorPage);
     PageCommandRun(@selector(zoomIn:),a);
-    // Every tab on the host follows; other hosts keep their level.
     assert(fabs(wa.pageZoom-1.1)<.001 && fabs(wb.pageZoom-1.1)<.001 && fabs(wc.pageZoom-1.0)<.001);
+    [b hideError];
     assert(shell.zoomPercent==110 && PageCommandEnabled(@selector(zoomReset:),a));
     struct stat info;
     assert(stat(file.fileSystemRepresentation,&info)==0 && (info.st_mode & 0777)==0600);
@@ -138,7 +229,13 @@ static void checkPDFZoom(ShellView *shell, BrowserPage *pdfPage) {
     assert(!pdf.autoScales && fabs(pdf.scaleFactor-PageZoomStep(fit,1))<.001);
     assert(shell.zoomPercent==lround(pdf.scaleFactor*100));
     PageCommandRun(@selector(zoomReset:),pdfPage);
-    assert(pdf.autoScales);
+    assert(pdf.autoScales && shell.zoomPercent==lround(pdf.scaleFactor*100));
+    // A fitted PDF rescales with its window, and the ⋮ menu's level follows.
+    NSInteger before=shell.zoomPercent;
+    [pdf setFrameSize:NSMakeSize(NSWidth(pdf.frame)/2,NSHeight(pdf.frame))];
+    [pdf layoutDocumentView];
+    waitUntil(@"PDF rescaled",^BOOL{ return shell.zoomPercent!=before; });
+    assert(shell.zoomPercent==lround(pdf.scaleFactor*100));
     // PDFs are local: no record in the store.
     assert(pageZoomEntries.count==0);
     puts("PDF zoom passed");
@@ -153,6 +250,7 @@ static void checkPDFZoom(ShellView *shell, BrowserPage *pdfPage) {
 }
 @end
 static NSWindow *printWindow;
+static NSMutableDictionary *shellTestPreferences;
 
 static void checkPrint(BrowserPage *web, BrowserPage *pdf, NSString *dir) {
     for (BrowserPage *page in @[web,pdf]) {
@@ -191,66 +289,178 @@ static void checkSave(BrowserPage *web, BrowserPage *pdf) {
     puts("Save Page As data passed");
 }
 
-// Serves the fixture for the navigation. A second request (View Source
-// reading the address again) is served or failed, to cover both paths.
-@interface SourceScheme : NSObject <WKURLSchemeHandler>
-@property NSInteger requests;
-@property BOOL failRepeats;
-@end
-@implementation SourceScheme
--(void)webView:(WKWebView *)web startURLSchemeTask:(id<WKURLSchemeTask>)task {
-    if (self.requests++ && self.failRepeats) {
-        [task didFailWithError:[NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNotConnectedToInternet userInfo:nil]];
-        return;
-    }
-    [task didReceiveResponse:[[NSHTTPURLResponse alloc] initWithURL:task.request.URL statusCode:200
-        HTTPVersion:@"HTTP/1.1" headerFields:@{@"Content-Type":@"text/html; charset=utf-8"}]];
-    [task didReceiveData:[FixtureHTML dataUsingEncoding:NSUTF8StringEncoding]];
-    [task didFinish];
-}
--(void)webView:(WKWebView *)web stopURLSchemeTask:(id<WKURLSchemeTask>)task {}
-@end
-
-static NSString *sourceOf(WKWebView *view) {
+static NSString *sourceOf(BrowserPage *page) {
     __block NSString *text=nil; __block BOOL done=NO;
-    PageSourceText(view,^(NSString *t){ text=t; done=YES; });
+    PageSourceText(page,(WKWebView *)page.view,^(NSString *t){ text=t; done=YES; });
     waitUntil(@"page source",^BOOL{ return done; });
     return text;
 }
+static WKWebViewConfiguration *sourceConfig;
+static BrowserPage *httpPage(uint64_t load, NSString *url) {
+    BrowserWebView *web=[[BrowserWebView alloc] initWithFrame:NSMakeRect(0,0,600,400) configuration:sourceConfig];
+    BrowserPage *page=[BrowserPage new];
+    page.tab=load; page.load=load; page.view=web; page.address=url;
+    web.navigationDelegate=page;
+    [web addObserver:page forKeyPath:@"URL" options:0 context:nil];
+    [web addObserver:page forKeyPath:@"title" options:0 context:nil];
+    pages[@(load)]=page;
+    [web loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:url]]];
+    waitUntil(url,^BOOL{ return page.finished && !web.loading; });
+    return page;
+}
+static NSString *const Cached=@"Content-Type: text/html; charset=utf-8\r\nCache-Control: max-age=600\r\n";
+// The page replaces fetch in its own world and changes its DOM.
+static NSString *const SourceHTML=@"<!doctype html><title>Source page</title><!-- original source -->"
+    "<script>window.fetch=()=>Promise.resolve(new Response('replaced'));"
+    "document.documentElement.appendChild(document.createElement('aside')).id='added'</script>";
+static NSString *const JapaneseHTML=@"<!doctype html><meta charset=shift_jis><title>t</title><p>日本語のテキスト</p>";
+static NSString *const LatinHTML=@"<!doctype html><title>t</title><p>café crème brûlée</p>";
+
 static void checkSource(void) {
-    SourceScheme *scheme=[SourceScheme new];
-    WKWebViewConfiguration *config=[WKWebViewConfiguration new];
-    config.websiteDataStore=WKWebsiteDataStore.nonPersistentDataStore;
-    [config setURLSchemeHandler:scheme forURLScheme:@"fixture"];
-    WKWebView *view=[[WKWebView alloc] initWithFrame:NSMakeRect(0,0,600,400) configuration:config];
-    [view loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"fixture://pages/source.html"]]];
-    waitUntil(@"source fixture",^BOOL{ return [view.title isEqual:@"Fixture page"] && !view.loading; });
-    // The bytes the server sent, not the live DOM with the added element.
-    NSString *text=sourceOf(view);
-    if (![text isEqual:FixtureHTML]) NSLog(@"Source: %@",text);
-    assert([text isEqual:FixtureHTML]);
-    NSWindow *window=PageShowSource(view.URL.absoluteString,text,nil);
-    assert([window.title isEqual:@"view-source:fixture://pages/source.html"] && [pageSourceWindows containsObject:window]);
-    NSTextView *textView=((NSScrollView *)window.contentView).documentView;
-    assert([textView.string isEqual:FixtureHTML] && !textView.editable);
-    [window close];
-    assert(![pageSourceWindows containsObject:window]);
-    // If the address can't be read again, the serialized page stands in, marked.
-    scheme.failRepeats=YES;
-    text=sourceOf(view);
-    assert([text hasPrefix:@"<!-- The original source could not be read again."] && [text containsString:@"id=\"added\""]);
-    puts("View Source passed");
+    if (@available(macOS 14.0, *)) {} else { puts("View Source skipped: needs macOS 14 for a throwaway persistent store"); return; }
+    LoopServer *server=[LoopServer new];
+    assert(server);
+    server.routes[@"/page"]=@[Cached,[SourceHTML dataUsingEncoding:NSUTF8StringEncoding]];
+    server.routes[@"/japanese"]=@[@"Content-Type: text/html\r\nCache-Control: max-age=600\r\n",[JapaneseHTML dataUsingEncoding:NSShiftJISStringEncoding]];
+    server.routes[@"/latin"]=@[@"Content-Type: text/html; charset=iso-8859-1\r\nCache-Control: max-age=600\r\n",[LatinHTML dataUsingEncoding:NSISOLatin1StringEncoding]];
+    server.routes[@"/nostore"]=@[@"Content-Type: text/html\r\nCache-Control: no-store\r\n",[SourceHTML dataUsingEncoding:NSUTF8StringEncoding]];
+    server.routes[@"/form"]=@[Cached,[@"<!doctype html><title>Form</title><form method=post action=/form><input name=q value=1></form>" dataUsingEncoding:NSUTF8StringEncoding]];
+    NSMutableString *line=[NSMutableString stringWithString:@"<!doctype html><title>Long</title>"];
+    while (line.length<PageSourceLimit+100000) [line appendString:@"<span class=a>x</span>"];
+    server.routes[@"/long"]=@[Cached,[line dataUsingEncoding:NSUTF8StringEncoding]];
+
+    // A run that stopped at a failed check could not remove its store. Every
+    // store this program has is such a leftover.
+    __block NSArray<NSUUID *> *leftovers=nil;
+    if (@available(macOS 14.0, *)) [WKWebsiteDataStore fetchAllDataStoreIdentifiers:^(NSArray<NSUUID *> *ids) { leftovers=ids ?: @[]; }];
+    waitUntil(@"data store list",^BOOL{ return leftovers!=nil; });
+    for (NSUUID *old in leftovers) {
+        __block BOOL answered=NO;
+        if (@available(macOS 14.0, *)) [WKWebsiteDataStore removeDataStoreForIdentifier:old completionHandler:^(NSError *e) { answered=YES; }];
+        waitUntil(@"leftover store removal",^BOOL{ return answered; });
+    }
+    NSUUID *storeID=NSUUID.UUID;
+    @autoreleasepool {
+        sourceConfig=[WKWebViewConfiguration new];
+        if (@available(macOS 14.0, *)) sourceConfig.websiteDataStore=[WKWebsiteDataStore dataStoreForIdentifier:storeID];
+        // The bytes the server sent, from the cache: no new request, and the
+        // page's own fetch is not the one used.
+        BrowserPage *page=httpPage(81,[server url:@"/page"]);
+        NSUInteger requests=server.requestLog.count;
+        NSString *text=sourceOf(page);
+        if (![text isEqual:SourceHTML]) NSLog(@"Source: %@",text);
+        assert([text isEqual:SourceHTML] && server.requestLog.count==requests);
+        // Decoded as the page was: a meta charset, and a header charset.
+        BrowserPage *japanese=httpPage(82,[server url:@"/japanese"]);
+        assert([sourceOf(japanese) isEqual:JapaneseHTML]);
+        BrowserPage *latin=httpPage(83,[server url:@"/latin"]);
+        assert([sourceOf(latin) isEqual:LatinHTML]);
+        // Not in the cache: the marked page as it is now, and no request.
+        BrowserPage *nostore=httpPage(84,[server url:@"/nostore"]);
+        requests=server.requestLog.count;
+        text=sourceOf(nostore);
+        assert([text hasPrefix:PageSourceStandIn] && [text containsString:@"id=\"added\""] && server.requestLog.count==requests);
+        // After pushState the address is not the document's, even when that
+        // address is cached as another page: the marked page.
+        WKWebView *web=(WKWebView *)page.view;
+        [web evaluateJavaScript:@"history.pushState(null,'','/latin')" completionHandler:nil];
+        waitUntil(@"pushState",^BOOL{ return [web.URL.path isEqual:@"/latin"]; });
+        assert(!PageSourceRereadable(page,web));
+        text=sourceOf(page);
+        assert([text hasPrefix:PageSourceStandIn] && [text containsString:@"original source"] && server.requestLog.count==requests);
+        // A fragment is the same document.
+        [web evaluateJavaScript:@"history.replaceState(null,'','/page#part')" completionHandler:nil];
+        waitUntil(@"fragment",^BOOL{ return [web.URL.fragment isEqual:@"part"]; });
+        assert([sourceOf(page) isEqual:SourceHTML] && server.requestLog.count==requests);
+        // A POST result is never read again with a GET.
+        BrowserPage *form=httpPage(85,[server url:@"/form"]);
+        WKWebView *formWeb=(WKWebView *)form.view;
+        form.finished=NO;
+        [formWeb evaluateJavaScript:@"document.forms[0].submit()" completionHandler:nil];
+        waitUntil(@"form post",^BOOL{ return form.finished && [server.requestLog.lastObject isEqual:@"POST /form"]; });
+        assert(form.unsafeNavigation && !PageSourceRereadable(form,formWeb));
+        requests=server.requestLog.count;
+        text=sourceOf(form);
+        assert([text hasPrefix:PageSourceStandIn] && server.requestLog.count==requests);
+        // A long source is cut, and its single line opens in a wrapped view quickly.
+        BrowserPage *longPage=httpPage(86,[server url:@"/long"]);
+        text=sourceOf(longPage);
+        assert(text.length==PageSourceLimit+PageSourceCut.length && [text hasSuffix:PageSourceCut]);
+        NSWindow *parent=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,800,600) styleMask:NSWindowStyleMaskTitled
+            backing:NSBackingStoreBuffered defer:NO];
+        parent.releasedWhenClosed=NO;
+        NSTimeInterval start=NSProcessInfo.processInfo.systemUptime;
+        NSWindow *window=PageShowSource(((WKWebView *)longPage.view).URL.absoluteString,text,parent);
+        [window display];
+        NSTextView *textView=((NSScrollView *)window.contentView).documentView;
+        [textView scrollRangeToVisible:NSMakeRange(text.length,0)];
+        [window display];
+        NSTimeInterval elapsed=NSProcessInfo.processInfo.systemUptime-start;
+        printf("Source window with a 2 MB line: %.2f s\n",elapsed);
+        assert(elapsed<1.5);
+        assert([window.title hasPrefix:@"view-source:http://127.0.0.1:"] && [pageSourceWindows containsObject:window]);
+        assert([textView.string isEqual:text] && !textView.editable && textView.textContainer.widthTracksTextView);
+        // Placed near the browser window, but its size is not saved as the
+        // next browser window's.
+        id saved=[shellTestPreferences[@"BrowserWindowFrame"] copy];
+        [window setFrame:NSMakeRect(40,40,450,300) display:NO];
+        assert((!saved && !shellTestPreferences[@"BrowserWindowFrame"]) || [shellTestPreferences[@"BrowserWindowFrame"] isEqual:saved]);
+        [window close];
+        assert(![pageSourceWindows containsObject:window]);
+        for (NSNumber *load in @[@81,@82,@83,@84,@85,@86]) page_close(load.unsignedLongLongValue);
+        page=japanese=latin=nostore=form=longPage=nil; web=formWeb=nil;
+        sourceConfig=nil;
+    }
+    __block BOOL removed=NO;
+    NSDate *end=[NSDate dateWithTimeIntervalSinceNow:10];
+    while (!removed && end.timeIntervalSinceNow>0) {
+        __block BOOL answered=NO;
+        if (@available(macOS 14.0, *)) [WKWebsiteDataStore removeDataStoreForIdentifier:storeID completionHandler:^(NSError *error) {
+            removed=!error; answered=YES;
+        }];
+        waitUntil(@"data store removal",^BOOL{ return answered; });
+        if (!removed) CFRunLoopRunInMode(kCFRunLoopDefaultMode,0.5,false);
+    }
+    if (!removed) fprintf(stderr,"Could not remove the test's data store %s\n",storeID.UUIDString.UTF8String);
+    assert(removed);
+    // WebKit leaves the folders it made for this program's stores; empty, they go too.
+    NSString *stores=[NSHomeDirectory() stringByAppendingPathComponent:
+        [@"Library/WebKit" stringByAppendingPathComponent:NSProcessInfo.processInfo.processName]];
+    rmdir([stores stringByAppendingPathComponent:@"WebsiteDataStore"].fileSystemRepresentation);
+    rmdir(stores.fileSystemRepresentation);
+    puts("View Source passed: cached bytes, charsets, no-store, pushState, POST and a long line");
 }
 
 static void checkDeveloperTools(BrowserPage *web) {
     if (@available(macOS 13.3, *)) {
         WKWebView *view=(WKWebView *)web.view;
-        assert(!view.inspectable && PageCommandEnabled(@selector(developerTools:),web));
+        NSMenuItem *item=[[NSMenuItem alloc] initWithTitle:@"Developer Tools" action:@selector(developerTools:) keyEquivalent:@""];
+        assert(!view.inspectable && PageCommandValidate(item,web) && item.state==NSControlStateValueOff);
         smoke=YES;   // user_notice records instead of showing an alert.
+        lastNotice=nil;
+        PageCommandRun(@selector(developerTools:),web);
+        assert(view.inspectable && [lastNotice containsString:@"Web Inspector"]);
+        assert(PageCommandValidate(item,web) && item.state==NSControlStateValueOn);
+        // The same item turns it off again.
+        lastNotice=nil;
+        PageCommandRun(@selector(developerTools:),web);
+        assert(!view.inspectable && !lastNotice);
+        PageCommandValidate(item,web);
+        assert(item.state==NSControlStateValueOff);
+        // It stays on within the host and goes off when the tab leaves it.
         PageCommandRun(@selector(developerTools:),web);
         smoke=NO;
-        assert(view.inspectable && [lastNotice containsString:@"Web Inspector"]);
-        puts("Developer Tools passed");
+        NSString *home=view.URL.absoluteString;
+        [view loadSimulatedRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"https://a.example/other"]] responseHTMLString:FixtureHTML];
+        waitUntil(@"same host",^BOOL{ return [view.URL.path isEqual:@"/other"] && !view.loading; });
+        assert(view.inspectable);
+        [view loadSimulatedRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"https://c.example/"]] responseHTMLString:FixtureHTML];
+        waitUntil(@"other host",^BOOL{ return [view.URL.host isEqual:@"c.example"] && !view.loading; });
+        assert(!view.inspectable);
+        [view loadSimulatedRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:home]] responseHTMLString:FixtureHTML];
+        waitUntil(@"home",^BOOL{ return [view.URL.absoluteString isEqual:home] && !view.loading; });
+        assert(!view.inspectable);
+        puts("Developer Tools passed: toggle, check mark and reset on a host change");
     }
 }
 
@@ -265,7 +475,10 @@ static void checkContextMenu(BrowserPage *web) {
         NSMenuItem *item=[menu addItemWithTitle:id action:nil keyEquivalent:@""];
         item.identifier=[@"WKMenuItemIdentifier" stringByAppendingString:id];
     }
-    PageCommandsExtendMenu(view,menu);
+    // Through the page view's own menu hook (Links.h), as WebKit opens it.
+    NSEvent *click=[NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:NSMakePoint(20,20) modifierFlags:0
+        timestamp:0 windowNumber:view.window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1];
+    [(BrowserWebView *)view willOpenMenu:menu withEvent:click];
     assert([menuTitles(menu) isEqual:(@[@"GoBack",@"GoForward",@"Reload",@"-",@"Save As…",@"Print…",@"-",@"View Page Source"])]);
     // Running it twice adds nothing.
     PageCommandsExtendMenu(view,menu);
@@ -277,7 +490,46 @@ static void checkContextMenu(BrowserPage *web) {
     [link addItemWithTitle:@"Open Link" action:nil keyEquivalent:@""].identifier=@"WKMenuItemIdentifierOpenLink";
     PageCommandsExtendMenu(view,link);
     assert(link.numberOfItems==1);
-    puts("Page context menu passed");
+    // WebKit keeps the last menu alive; it must not keep a closed tab's view.
+    NSMenu *kept=[NSMenu new];
+    __weak WKWebView *weakView=nil;
+    @autoreleasepool {
+        BrowserPage *closing=webPage(60,@"https://a.example/closing",FixtureHTML);
+        weakView=(WKWebView *)closing.view;
+        [kept addItemWithTitle:@"Reload" action:nil keyEquivalent:@""].identifier=@"WKMenuItemIdentifierReload";
+        [(BrowserWebView *)closing.view willOpenMenu:kept withEvent:click];
+        assert(kept.numberOfItems==6);
+        page_close(60);
+        closing=nil;
+    }
+    waitUntil(@"closed tab's view freed",^BOOL{ @autoreleasepool { return weakView==nil; } });
+    [kept update];
+    assert(![kept itemWithTitle:@"Print…"].enabled);
+    puts("Page context menu passed: page hook, link menus left alone, closed views freed");
+}
+
+static NSString *hex(NSString *text) {
+    NSData *data=[text dataUsingEncoding:NSUTF8StringEncoding];
+    NSMutableString *out=[NSMutableString string];
+    for (NSUInteger i=0;i<data.length;i++) [out appendFormat:@"%02x",((const uint8_t *)data.bytes)[i]];
+    return out;
+}
+// The coordinator's window path: placed by the shell beside the front window,
+// named after its tab, with the tab's zoom level.
+static void checkPresentWindow(NSWindow *front) {
+    NSRect visible=NSScreen.mainScreen.visibleFrame;
+    [front setFrame:NSMakeRect(NSMinX(visible)+60,NSMaxY(visible)-60-520,720,520) display:NO];
+    [front orderFrontRegardless];
+    BrowserPage *page=webPage(70,@"https://a.example/placed",FixtureHTML);
+    NSString *snapshot=[NSString stringWithFormat:@"S\t7\t70\t70|%@|%@||||0",hex(@"Placed page"),hex(@"https://a.example/placed")];
+    present_window(snapshot.UTF8String,70);
+    NSWindow *placed=windows[@"7"];
+    assert(placed && placed!=front);
+    assert(NSEqualRects(placed.frame,NSOffsetRect(front.frame,22,-22)));
+    assert([placed.title isEqual:@"Placed page"] && ((ShellView *)placed.contentView).zoomPercent==100);
+    dismiss_window(7);
+    page_close(70);
+    puts("Window placement, title and zoom from present_window passed");
 }
 
 static void checkKeys(NSWindow *w, ShellView *shell, BrowserPage *a) {
@@ -328,6 +580,8 @@ int main(void) {
     assert([NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:NO attributes:@{NSFilePosixPermissions:@0700} error:nil]);
     atexit_b(^{ [NSFileManager.defaultManager removeItemAtPath:dir error:nil]; });
     pageZoomDirectory=dir;
+    shellTestPreferences=[NSMutableDictionary dictionary];
+    ShellUsePreferences(shellTestPreferences);
     BrowserHost *host=[BrowserHost new];
     NSApp.delegate=host;
     ShellInstallMainMenu(host,NULL,NULL);
@@ -366,6 +620,7 @@ int main(void) {
     checkSource();
     checkDeveloperTools(a);
     checkContextMenu(a);
+    checkPresentWindow(w);
     checkKeys(w,shell,a);
     puts("Page command checks passed");
  }

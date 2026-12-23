@@ -186,7 +186,7 @@ static BOOL ignoredFailure(NSError *error);
     [self stopBackup];
     self.playing = self.streaming = NO;
     self.address = web.URL.absoluteString ?: self.address;
-    PageZoomApply(self, web);
+    PageCommandsDidCommit(self, web);
     [self publish:web.URL.host ?: @"Loading…" failed:NO];
 }
 - (void)webView:(WKWebView *)web didFinishNavigation:(WKNavigation *)navigation {
@@ -1221,6 +1221,7 @@ static void finishSmoke(int code) {
     // The address navigation stage runs after every earlier stage has passed.
     if (!code && startNavigationOnce()) return;
     if (!code && LinkSmokeOnce()) return;
+    if (!code) code = PageCommandsSmoke();
     result = code;
     [NSApp stop:nil];
     [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
@@ -1755,7 +1756,7 @@ static void checkPDF(ShellView *shell, NSView *original) {
 - (void)zoomOut:(id)sender { PageCommandRun(_cmd, PageSelectedIn(PageCommandShell())); }
 - (void)zoomReset:(id)sender { PageCommandRun(_cmd, PageSelectedIn(PageCommandShell())); }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
-    if (PageCommandHandles(item.action)) return PageCommandEnabled(item.action, PageSelectedIn(PageCommandShell()));
+    if (PageCommandHandles(item.action)) return PageCommandValidate(item, PageSelectedIn(PageCommandShell()));
     if (item.action == @selector(toggleQuitWarning:))
         item.state = self.warnBeforeQuitting ? NSControlStateValueOn : NSControlStateValueOff;
     return YES;
@@ -1865,8 +1866,8 @@ int browser_run(ShellCommandSink sink, PageReport callback, bool (*refresh)(void
         draftAction = draft;
         pages = [NSMutableDictionary dictionary];
         windows = [NSMutableDictionary dictionary];
-        // Bookmarks bar and window frame. Tests keep them in memory.
-        if (!smoke) ShellUsePreferences(NSUserDefaults.standardUserDefaults);
+        // Bookmarks bar and window frame. The smoke test keeps them in memory.
+        ShellUsePreferences(smoke ? PageSmokePreferences() : NSUserDefaults.standardUserDefaults);
         ShellSetCommandSink(enqueue);
         NSApplication *app = NSApplication.sharedApplication;
         __attribute__((objc_precise_lifetime)) BrowserHost *host = [BrowserHost new];
