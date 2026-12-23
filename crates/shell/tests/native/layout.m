@@ -172,8 +172,10 @@ int main(void) {
         for (NSNumber *width in @[@440,@1470]) {
             ShellView *shell=[[ShellView alloc] initWithFrame:NSMakeRect(0,0,width.doubleValue,850)];
             [shell layout];
+            [shell apply:@[@"S",@"1",@"1",[NSString stringWithFormat:@"1|%@|%@||",encode(@"Example"),encode(@"https://example.org/")]]];
+            [shell layout];
             NSView *star=[shell viewWithTag:31];
-            assert(star && !NSIntersectsRect(star.frame,shell.address.frame));
+            assert(star && !star.hidden && !NSIntersectsRect(star.frame,shell.address.frame));
             assert(NSContainsRect(shell.addressPill,star.frame));
             assert(NSMinX([shell viewWithTag:33].frame)-NSMaxX(shell.addressPill)>=10);
             NSButton *groups=(NSButton *)[shell viewWithTag:35];
