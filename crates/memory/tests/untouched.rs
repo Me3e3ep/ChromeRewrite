@@ -17,7 +17,7 @@ fn page(tab: u64, load: u64) -> PageKey {
     }
 }
 
-const KEEPS: [u32; 13] = [
+const KEEPS: [u32; 14] = [
     signal::INPUT,
     signal::KEYS,
     signal::FRAME_CLICK,
@@ -31,6 +31,7 @@ const KEEPS: [u32; 13] = [
     signal::PICTURE_IN_PICTURE,
     signal::RELATED,
     signal::UNRESTORABLE,
+    signal::CLICK,
 ];
 
 #[test]
@@ -66,7 +67,7 @@ fn every_signal_keeps_the_page() {
 
 #[test]
 fn unknown_bits_keep_the_page() {
-    for bit in 15..32 {
+    for bit in 16..32 {
         assert_eq!(Signals(signal::ANSWERED | 1 << bit).class(), None);
     }
 }
@@ -164,12 +165,15 @@ fn kept_pages_are_offered_again_with_back_off() {
     assert_eq!(UNTOUCHED_RETRY_FIRST, time(120));
     // The back-off delays only offers, never the recheck of an answer.
     assert!(policy.untouched_due(&p, time(at + 1)));
-    // Showing the tab starts over.
-    policy.observe(time(30_000), &p, true, &Activity::default());
-    policy.observe(time(30_000), &p, false, &Activity::default());
-    assert!(!policy.untouched_idle_offer(&p, time(30_600)));
-    assert!(policy.untouched_idle_offer(&p, time(30_601)));
-    assert!(!policy.untouched_idle_offer(&p, time(30_602)));
+    // Showing the tab starts over, well before the 30-minute wait is over.
+    let shown = at + 1;
+    policy.observe(time(shown), &p, true, &Activity::default());
+    policy.observe(time(shown), &p, false, &Activity::default());
+    assert!(!policy.untouched_idle_offer(&p, time(shown + 600)));
+    assert!(policy.untouched_idle_offer(&p, time(shown + 601)));
+    assert!(shown + 601 < at + UNTOUCHED_RETRY_MAX.as_secs());
+    assert!(!policy.untouched_idle_offer(&p, time(shown + 602)));
+    assert!(policy.untouched_idle_offer(&p, time(shown + 721)));
     // So does a new page in the tab.
     let q = page(1, 2);
     policy.observe(time(30_602), &q, false, &Activity::default());

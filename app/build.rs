@@ -37,6 +37,7 @@ fn main() {
         "WebKit",
         "PDFKit",
         "UniformTypeIdentifiers",
+        "Network",
     ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }

@@ -42,9 +42,37 @@ pub(crate) fn forget_navigation_history(state: &mut NavigationState) {
     state.interaction = None;
 }
 
+/// A test key source: (create, quiet, key) -> found.
+#[cfg(test)]
+type FakeKey = std::rc::Rc<dyn Fn(bool, bool, &mut [u8; 32]) -> bool>;
+/// Where the session key comes from. Tests use a fake, never the Keychain.
+#[derive(Clone)]
+enum Keys {
+    Keychain,
+    /// The smoke test's all-zero key.
+    Smoke,
+    /// Called with (provision, quiet). Returns whether a key was written.
+    #[cfg(test)]
+    Fake(FakeKey),
+}
+
+/// One page the idle tick handles, in the order to try them.
+#[derive(Debug, PartialEq, Eq)]
+pub struct IdleOffer {
+    pub key: PageKey,
+    /// Probe it as an untouched script page now.
+    pub untouched: bool,
+    /// Not probed as untouched this tick, but the urgent slot may still.
+    pub urgent_may_try: bool,
+}
+
 pub struct Services {
     dir: Option<PathBuf>,
     smoke: bool,
+    keys: Keys,
+    // The session key was not available without Keychain UI for a release
+    // nobody asked for. No background release tries again in this run.
+    background_blocked: bool,
     /// The launch prompt for `last-session.enc` has not been answered yet.
     holding_last: std::cell::Cell<bool>,
     db: Option<Library>,
@@ -219,6 +247,8 @@ impl Services {
         Self {
             dir,
             smoke,
+            keys: if smoke { Keys::Smoke } else { Keys::Keychain },
+            background_blocked: false,
             holding_last: Default::default(),
             db,
             policy: MemoryPolicy::new(),
@@ -331,6 +361,15 @@ impl Services {
         json!({"bookmarks":bookmarks,"recent":recent})
     }
     fn store(&self, name: &str, create: bool) -> Result<RecoveryStore<SessionKey>, &'static str> {
+        self.store_with(name, create, false)
+    }
+    // `quiet` never shows Keychain UI: a key that needs it is an error.
+    fn store_with(
+        &self,
+        name: &str,
+        create: bool,
+        quiet: bool,
+    ) -> Result<RecoveryStore<SessionKey>, &'static str> {
         let path = self
             .dir
             .as_ref()
@@ -343,12 +382,27 @@ impl Services {
             return Err("No saved session yet.");
         }
         let mut key = Zeroizing::new([0; 32]);
-        if !self.smoke {
-            // Create a key only when no other encrypted work exists. A missing
-            // key next to such files must fail rather than replace it.
-            let provision = create && !exists && !other_keyed_work(&path, name)?;
-            identity::keychain::session_key(provision, &mut key)
-                .map_err(|_| "Session key unavailable. Check Keychain access.")?;
+        let unavailable = "Session key unavailable. Check Keychain access.";
+        // Create a key only when no other encrypted work exists. A missing
+        // key next to such files must fail rather than replace it.
+        let provision = || -> Result<bool, &'static str> {
+            Ok(create && !exists && !other_keyed_work(&path, name)?)
+        };
+        match &self.keys {
+            Keys::Smoke => {}
+            Keys::Keychain if quiet => {
+                identity::keychain::session_key_quiet(provision()?, &mut key)
+                    .map_err(|_| unavailable)?
+            }
+            Keys::Keychain => {
+                identity::keychain::session_key(provision()?, &mut key).map_err(|_| unavailable)?
+            }
+            #[cfg(test)]
+            Keys::Fake(fake) => {
+                if !fake(provision()?, quiet, &mut key) {
+                    return Err(unavailable);
+                }
+            }
         }
         Ok(RecoveryStore::new(path, SessionKey(key)))
     }
@@ -458,6 +512,38 @@ impl Services {
         }
         self.live.as_mut().ok_or("Recovery unavailable.")
     }
+    // live.enc for work nobody asked for, such as an idle release. It never
+    // shows Keychain UI. If the key needs it, the answer is remembered for the
+    // run, so later tabs and back-offs do not ask again, and pages stay loaded.
+    // A store opened meanwhile for the person's own action is used as is.
+    fn live_background(&mut self) -> Option<&mut RecoveryStore<SessionKey>> {
+        if self.live.is_none() && !self.background_blocked {
+            match self.store_with("live.enc", true, true) {
+                Ok(store) => self.live = Some(store),
+                Err(_) => self.background_blocked = true,
+            }
+        }
+        self.live.as_mut()
+    }
+    /// Whether background releases can save their state without Keychain UI.
+    pub fn background_ready(&mut self) -> bool {
+        self.live_background().is_some()
+    }
+    /// Remove every WebKit navigation checkpoint, at launch and on a normal
+    /// quit. No later run reads them, and they would otherwise pile up in
+    /// live.enc. PDF positions, drafts and window snapshots stay. Never shows
+    /// Keychain UI; if the key is not available, nothing changes.
+    pub fn drop_navigation(&mut self) {
+        let exists = self
+            .dir
+            .as_ref()
+            .is_some_and(|d| d.join("live.enc").try_exists().unwrap_or(false));
+        if exists {
+            if let Some(store) = self.live_background() {
+                let _ = store.clear_navigation();
+            }
+        }
+    }
     /// Keep a PDF position in memory. Nothing is written until `flush_pdf`.
     pub fn queue_pdf(&mut self, url: &str, pos: ReadingPosition) -> bool {
         if !url.starts_with("file:///") || !pos.valid() {
@@ -476,15 +562,25 @@ impl Services {
     /// checks no files, so it is safe on quit. On failure the positions stay
     /// queued and `retry_due` schedules another attempt with backoff.
     pub fn flush_pdf(&mut self) -> Result<(), &'static str> {
+        self.flush_pdf_with(false)
+    }
+    /// `flush_pdf` before a background release, without Keychain UI.
+    pub fn flush_pdf_background(&mut self) -> Result<(), &'static str> {
+        self.flush_pdf_with(true)
+    }
+    fn flush_pdf_with(&mut self, background: bool) -> Result<(), &'static str> {
         if self.pending.is_empty() {
             return Ok(());
         }
         let failed = "Could not save PDF reading position. Check Keychain and profile access.";
         let entries: Vec<_> = self.pending.iter().map(|(u, p)| (u.clone(), *p)).collect();
-        let saved = self
-            .live(true)
-            .map_err(|_| failed)
-            .and_then(|store| store.save_readings(&entries, |_| true).map_err(|_| failed));
+        let store = if background {
+            self.live_background().ok_or(failed)
+        } else {
+            self.live(true).map_err(|_| failed)
+        };
+        let saved =
+            store.and_then(|store| store.save_readings(&entries, |_| true).map_err(|_| failed));
         if saved.is_err() {
             self.retry_delay = (self.retry_delay * 2).clamp(FIRST_RETRY, LAST_RETRY);
             self.retry_at = Some(self.start.elapsed() + self.retry_delay);
@@ -624,7 +720,8 @@ impl Services {
         {
             return false;
         }
-        let Ok(store) = self.live(true) else {
+        // Releases are never asked for, so the key must not need Keychain UI.
+        let Some(store) = self.live_background() else {
             return false;
         };
         store.save_navigation(key, rev, state.clone()).is_ok()
@@ -663,13 +760,33 @@ impl Services {
     pub fn untouched_urgent_due(&self, key: &PageKey) -> bool {
         self.policy.untouched_urgent_due(key, self.clock())
     }
-    /// A normal idle release may probe this page as an untouched script
-    /// page: Memory Saver, after `memory::UNTOUCHED_IDLE_THRESHOLD`. A yes
-    /// backs off the next one, so a kept page is probed again after 2, 4, 8,
-    /// 16 and then every 30 minutes.
-    pub fn untouched_idle_offer(&mut self, key: &PageKey) -> bool {
+    /// The pages this idle tick handles. An untouched script page is
+    /// probed after `memory::UNTOUCHED_IDLE_THRESHOLD` (Memory Saver), and a
+    /// yes backs off the next one, so a kept page is probed again after 2, 4,
+    /// 8, 16 and then every 30 minutes. At most
+    /// `memory::UNTOUCHED_OFFERS_PER_TICK` are probed per tick, and none
+    /// while offline, since the page could not reload. A page probed here is
+    /// not offered to the urgent slot in the same tick.
+    pub fn idle_plan(&mut self, simulate: bool, online: bool) -> Vec<IdleOffer> {
         let now = self.clock();
-        self.policy.untouched_idle_offer(key, now)
+        let mut offered = 0;
+        let mut plan = Vec::new();
+        for key in self.candidates(simulate) {
+            let untouched = online
+                && offered < memory::UNTOUCHED_OFFERS_PER_TICK
+                && self.policy.untouched_idle_offer(&key, now);
+            offered += usize::from(untouched);
+            let urgent_may_try = !untouched && self.policy.untouched_urgent_due(&key, now);
+            plan.push(IdleOffer {
+                key,
+                untouched,
+                urgent_may_try,
+            });
+        }
+        plan
+    }
+    pub fn under_pressure(&self) -> bool {
+        self.policy.pressure() != Pressure::Normal
     }
     pub fn candidates(&self, simulate: bool) -> Vec<PageKey> {
         self.policy.candidates(self.now(simulate))
@@ -725,7 +842,8 @@ impl Services {
         activity: impl Fn(&PageKey) -> Activity,
     ) {
         let mut live = HashSet::new();
-        let now = self.start.elapsed();
+        // The deadlines are read on the same clock, which the smoke test moves.
+        let now = self.clock();
         for w in windows {
             for t in &w.tabs {
                 if t.state != PageState::Ready {
@@ -803,14 +921,16 @@ mod tests {
         s.set_smoke_clock(Duration::from_secs(300));
         assert!(s.releasable_as(&key, false, ReleaseClass::Passive));
         assert!(!s.releasable_as(&key, false, ReleaseClass::Untouched));
-        assert!(!s.untouched_idle_offer(&key));
+        assert!(!s.idle_plan(false, true)[0].untouched);
         // Memory Saver: after ten minutes, without pressure.
         s.set_smoke_clock(Duration::from_secs(3600));
         assert!(s.policy.untouched_idle_due(&key, s.clock()) && !s.untouched_urgent_due(&key));
         assert!(s.releasable_as(&key, false, ReleaseClass::Untouched));
+        // Never while offline: the page could not reload.
+        assert!(!s.idle_plan(false, false)[0].untouched);
         // One probe, then the back-off; the answer is still accepted.
-        assert!(s.untouched_idle_offer(&key));
-        assert!(!s.untouched_idle_offer(&key));
+        assert!(s.idle_plan(false, true)[0].untouched);
+        assert!(!s.idle_plan(false, true)[0].untouched);
         assert!(s.releasable_as(&key, false, ReleaseClass::Untouched));
         // Pressure adds the urgent slot and keeps the same answer.
         s.pressure(Pressure::Critical);
@@ -822,6 +942,122 @@ mod tests {
         s.policy
             .observe(Duration::from_secs(3600), &key, true, &Activity::default());
         assert!(!s.releasable_as(&key, false, ReleaseClass::Untouched));
+    }
+
+    fn web_key(tab: u64) -> PageKey {
+        PageKey {
+            tab: contracts::TabId(tab),
+            load: contracts::LoadId(tab + 100),
+        }
+    }
+
+    #[test]
+    fn idle_tick_caps_probes_and_keeps_them_from_the_urgent_slot() {
+        use std::time::Duration;
+        let mut s = Services::new(true);
+        let keys: Vec<_> = (1..=4).map(web_key).collect();
+        for key in &keys {
+            s.policy
+                .observe(Duration::ZERO, key, false, &Activity::default());
+        }
+        s.set_smoke_clock(Duration::from_secs(3600));
+        s.pressure(Pressure::Critical);
+        let plan = s.idle_plan(false, true);
+        let probed: Vec<_> = plan
+            .iter()
+            .filter(|o| o.untouched)
+            .map(|o| &o.key)
+            .collect();
+        assert_eq!(probed, [&keys[0], &keys[1]]);
+        assert_eq!(probed.len(), memory::UNTOUCHED_OFFERS_PER_TICK);
+        // The probed pages are not the urgent slot's; the rest still are.
+        assert!(plan.iter().all(|o| o.urgent_may_try != o.untouched));
+        let handled: Vec<_> = plan
+            .iter()
+            .filter(|o| !o.urgent_may_try)
+            .map(|o| o.key.clone())
+            .collect();
+        assert_eq!(
+            s.urgent_candidate(Duration::ZERO, &handled),
+            Some(keys[2].clone())
+        );
+        // The next tick probes the pages the cap held back, without waiting.
+        let next: Vec<_> = s
+            .idle_plan(false, true)
+            .into_iter()
+            .filter(|o| o.untouched)
+            .map(|o| o.key)
+            .collect();
+        assert_eq!(next, [keys[2].clone(), keys[3].clone()]);
+    }
+
+    fn web_state() -> NavigationState {
+        NavigationState {
+            current: "https://example.org/article".into(),
+            back: vec![],
+            forward: vec![],
+            pdf_page: None,
+            scroll_x: 0.,
+            scroll_y: 40.,
+            zoom: 1.,
+            interaction: None,
+        }
+    }
+
+    #[test]
+    fn background_release_never_asks_for_the_key() {
+        use std::{cell::Cell, rc::Rc};
+        let mut s = Services::new(true);
+        let (quiet, asked) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let (q, a) = (quiet.clone(), asked.clone());
+        // The fake key needs Keychain UI, which only the person's own action may show.
+        s.keys = Keys::Fake(Rc::new(move |_, silent, key: &mut [u8; 32]| {
+            if silent {
+                q.set(q.get() + 1);
+                return false;
+            }
+            a.set(a.get() + 1);
+            key.fill(7);
+            true
+        }));
+        let (key, rev) = (web_key(1), contracts::Revision(0));
+        assert!(!s.save_web(&key, rev, &web_state()));
+        assert!(!s.background_ready());
+        assert!(s.queue_pdf("file:///tmp/book.pdf", position(2)));
+        assert!(s.flush_pdf_background().is_err());
+        assert!(!s.save_web(&web_key(2), rev, &web_state()));
+        // Asked once without UI, remembered for the run, never with UI.
+        assert_eq!((quiet.get(), asked.get()), (1, 0));
+        // The person's own action may ask. Background releases then use it.
+        s.flush_pdf().unwrap();
+        assert_eq!(asked.get(), 1);
+        assert!(s.background_ready());
+        assert!(s.save_web(&key, rev, &web_state()));
+        assert_eq!((quiet.get(), asked.get()), (1, 1));
+    }
+
+    #[test]
+    fn navigation_checkpoints_are_dropped_but_positions_and_drafts_stay() {
+        let mut s = Services::new(true);
+        let (key, rev) = (web_key(1), contracts::Revision(0));
+        assert!(s.save_web(&key, rev, &web_state()));
+        assert!(s.queue_pdf("file:///tmp/book.pdf", position(3)));
+        s.flush_pdf().unwrap();
+        s.draft(chat(), Some("kept draft")).unwrap();
+        s.drop_navigation();
+        s.live = None;
+        let store = s.live(false).unwrap();
+        assert!(store.restore_navigation(&key, rev).unwrap().is_none());
+        assert_eq!(s.saved_pdf("file:///tmp/book.pdf"), Some(position(3)));
+        assert_eq!(
+            s.draft(chat(), None).unwrap().as_deref(),
+            Some("kept draft")
+        );
+        // Nothing to drop, or no live.enc yet, is fine.
+        s.drop_navigation();
+        let mut fresh = Services::new(true);
+        fresh.drop_navigation();
+        assert!(!fresh.dir.as_ref().unwrap().join("live.enc").exists());
     }
 
     #[test]

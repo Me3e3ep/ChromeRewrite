@@ -35,7 +35,9 @@ once they have been hidden longer than `UNTOUCHED_IDLE_THRESHOLD`
 `untouched_idle_offer` on each idle tick: it says yes when the page is due
 and then backs off, waiting `UNTOUCHED_RETRY_FIRST` (2 minutes) before the
 next yes and doubling up to `UNTOUCHED_RETRY_MAX` (30 minutes), so a page
-the probe keeps is not probed on every tick. Showing the tab or loading a
+the probe keeps is not probed on every tick. Ask for at most
+`UNTOUCHED_OFFERS_PER_TICK` (2) per tick; the rest are asked on the next
+tick, since each release rewrites the encrypted store. Showing the tab or loading a
 new page resets the back-off. Under pressure the urgent slot may also offer
 an untouched page once per episode, after `untouched_urgent_due` confirms it
 has been hidden longer than both the pressure wait and

@@ -24,6 +24,9 @@ pub const UNTOUCHED_IDLE_THRESHOLD: Option<Duration> = Some(Duration::from_secs(
 /// loading a new page starts over.
 pub const UNTOUCHED_RETRY_FIRST: Duration = Duration::from_secs(120);
 pub const UNTOUCHED_RETRY_MAX: Duration = Duration::from_secs(1800);
+/// At most this many untouched pages are probed per idle tick, so many tabs
+/// due at once do not all wake their web processes in the same tick.
+pub const UNTOUCHED_OFFERS_PER_TICK: usize = 2;
 /// An untouched page stays loaded this long after it was last seen playing,
 /// like Chrome's `kTabAudioProtectionTime`.
 pub const AUDIO_GRACE: Duration = Duration::from_secs(60);
@@ -59,11 +62,17 @@ pub mod signal {
     pub const PICTURE_IN_PICTURE: u32 = 1 << 12;
     /// A window.open child or opener that still references the other page.
     pub const RELATED: u32 = 1 << 13;
-    /// The reading position cannot be restored: a selection, design mode, a
-    /// scrolled inner element, an unfinished load or a changed address.
+    /// The page cannot be restored as it is: a selection, design mode, a
+    /// scrolled inner element, an unfinished load, a changed address, a
+    /// document other than HTML or plain text (such as a PDF, which scrolls
+    /// inside WebKit) or non-empty `sessionStorage` in any frame.
     pub const UNRESTORABLE: u32 = 1 << 14;
+    /// A trusted click in any frame that neither followed a link nor changed
+    /// the page's address within a second. It may have started a timer or
+    /// changed a counter that only memory holds.
+    pub const CLICK: u32 = 1 << 15;
     /// Every bit this version understands. Any other bit keeps the page.
-    pub const KNOWN: u32 = (1 << 15) - 1;
+    pub const KNOWN: u32 = (1 << 16) - 1;
 }
 
 /// Which rules made a web page releasable.

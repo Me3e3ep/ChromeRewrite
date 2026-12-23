@@ -3,6 +3,7 @@
 #import <WebKit/WebKit.h>
 #import <PDFKit/PDFKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <Network/Network.h>
 
 #include <sys/stat.h>
 #import "SiteInfo.h"
@@ -100,6 +101,9 @@ void user_notice(const char *message) {
 @property BOOL observingLoading, recheckMedia;
 @property(nonatomic, strong) NSView *view;
 @property(nonatomic, copy) NSString *address;
+// The back/forward list an unloaded tab was reopened with, until a document
+// commits. Retry after a failed load applies it again.
+@property(nonatomic, strong) NSArray *restoredHistory;
 @end
 
 // Load IDs are unique across all windows. Closing a page removes the only
@@ -177,6 +181,7 @@ static BOOL ignoredFailure(NSError *error);
     }
     self.generation++;
     self.finished = NO;
+    self.restoredHistory = nil;
     // Safety is per main-frame document, so history no longer blocks unloading.
     // Until a navigation commits, the current document stays marked unsafe.
     self.unsafeNavigation = self.pendingUnsafe;
@@ -243,6 +248,15 @@ static BOOL ignoredFailure(NSError *error) {
     ErrorPage *overlay = self.errorPage;
     if (!overlay || ![self.view isKindOfClass:WKWebView.class]) return;
     WKWebView *web = (WKWebView *)self.view;
+    // A reopened unloaded tab that failed to load keeps its Back and Forward
+    // entries: a plain load would replace the forward list.
+    if (@available(macOS 12.0, *)) {
+        NSArray *saved = self.restoredHistory;
+        if (overlay.beforeCommit && [saved.firstObject isEqual:overlay.failedURL.absoluteString]) {
+            web.interactionState = saved.lastObject;
+            return;
+        }
+    }
     if (overlay.beforeCommit && overlay.failedURL) [web loadRequest:[NSURLRequest requestWithURL:overlay.failedURL]];
     else [web reload];
 }
@@ -330,7 +344,10 @@ static BOOL restoreHistory(BrowserPage *page, WKWebView *web, NSString *address)
     if (![staged.firstObject isEqual:address]) return NO;
     if (@available(macOS 12.0, *)) {
         web.interactionState = staged.lastObject;
-        if ([web.backForwardList.currentItem.URL.absoluteString isEqual:address]) return YES;
+        if ([web.backForwardList.currentItem.URL.absoluteString isEqual:address]) {
+            page.restoredHistory = staged;
+            return YES;
+        }
         [web stopLoading];
     }
     return NO;
@@ -562,7 +579,22 @@ static NSData *sessionHistory(WKWebView *web) API_AVAILABLE(macos(12.0)) {
     return [state isKindOfClass:NSData.class] && [state length] ? state : nil;
 }
 
+// Whether a released web page could reload. The smoke test cannot depend on
+// the machine's network, so it sets its own flag instead.
+static BOOL networkDown = YES, smokeOffline;
+bool web_online(void) { return smoke ? !smokeOffline : !networkDown; }
+static void watchNetwork(void) {
+    static nw_path_monitor_t monitor;
+    monitor = nw_path_monitor_create();
+    nw_path_monitor_set_queue(monitor, dispatch_get_main_queue());
+    nw_path_monitor_set_update_handler(monitor, ^(nw_path_t path) {
+        networkDown = nw_path_get_status(path) != nw_path_status_satisfied;
+    });
+    nw_path_monitor_start(monitor);
+}
+
 static BOOL canProbe(BrowserPage *page, uint64_t generation) {
+    if (!web_online()) return NO;
     if (!page || page.historyCleared || pages[@(page.load)] != page || page.generation != generation ||
         ![page.view isKindOfClass:WKWebView.class] || page.view.superview || page.errorPage ||
         page.unsafeNavigation || !page.finished || page.saving || page.backupChat ||
@@ -580,10 +612,13 @@ bool web_certified(uint64_t load) {
 
 // The passive check runs once per hidden document. An untouched check, which
 // Rust asks for with back-off after ten minutes hidden, runs at most once a minute.
+// The smoke test checks which pages an idle tick probed as untouched.
+static NSMutableSet<NSNumber *> *smokeProbed;
 void web_probe(uint64_t load, bool simulate, bool untouched, WebReady ready) {
     BrowserPage *page = pages[@(load)];
     uint64_t generation = page.generation;
     if (!canProbe(page, generation) || (untouched ? !UnloadMayProbe(page) : page.probe == generation)) return;
+    if (smoke && untouched) [smokeProbed ?: (smokeProbed = [NSMutableSet set]) addObject:@(load)];
     // Once per hidden document, including rejection or a hung web process.
     if (!untouched) page.probe = generation;
     WKWebView *web = (WKWebView *)page.view;
@@ -1676,6 +1711,7 @@ static void checkPDF(ShellView *shell, NSView *original) {
         [NSTimer scheduledTimerWithTimeInterval:2 repeats:YES block:^(NSTimer *timer) {
             for (BrowserPage *page in pages.allValues) backupTick(page, nil);
         }];
+        watchNetwork();
         // Release eligible tabs early under memory pressure: one per event, then
         // one per idle tick while it lasts. Busy and selected tabs never qualify.
         static dispatch_source_t pressure;

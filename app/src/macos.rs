@@ -59,6 +59,7 @@ unsafe extern "C" {
     fn page_activity(load: u64) -> u32;
     fn web_probe(load: u64, simulate: bool, untouched: bool, ready: WebReady);
     fn web_certified(load: u64) -> bool;
+    fn web_online() -> bool;
     fn web_scroll(load: u64, x: f64, y: f64, zoom: f64);
     fn pdf_eligible(load: u64) -> bool;
     fn pdf_capture(load: u64, pos: *mut ReadingPosition) -> *const c_char;
@@ -161,7 +162,19 @@ impl Browser {
     }
     /// Write queued PDF positions to live.enc. Required before any release.
     fn flush(&mut self) -> bool {
-        match self.services.flush_pdf() {
+        self.flush_with(false)
+    }
+    // Before a release nobody asked for: never shows Keychain UI.
+    fn flush_background(&mut self) -> bool {
+        self.flush_with(true)
+    }
+    fn flush_with(&mut self, background: bool) -> bool {
+        let flushed = if background {
+            self.services.flush_pdf_background()
+        } else {
+            self.services.flush_pdf()
+        };
+        match flushed {
             Ok(()) => {
                 self.flush_warned = false;
                 true
@@ -182,29 +195,38 @@ impl Browser {
     fn sweep_with(&mut self, simulate: bool, advance: std::time::Duration) {
         let windows = self.tabs.windows();
         self.services.observe_activity(&windows, activity);
+        // Saving a released page needs the session key. Without it, nothing
+        // is released, and no Keychain UI appears for a release nobody asked for.
+        if (!self.services.candidates(simulate).is_empty() || self.services.under_pressure())
+            && !self.services.background_ready()
+        {
+            return;
+        }
+        // A web page released offline could not reload.
+        let online = unsafe { web_online() };
         // Pages the normal deadline handles, which the urgent slot skips.
         let mut handled = Vec::new();
-        for key in self.services.candidates(simulate) {
-            // Memory Saver: untouched script pages after ten minutes hidden,
-            // probed again with back-off while they stay loaded.
-            let untouched = self.services.untouched_idle_offer(&key);
-            let released = self.release(key.clone(), &windows, simulate, untouched);
+        for offer in self.services.idle_plan(simulate, online) {
+            let released = self.release(
+                offer.key.clone(),
+                &windows,
+                simulate,
+                offer.untouched,
+                online,
+            );
             // A page past the normal deadline that only passed the passive
-            // check, or whose untouched probe is backed off, stays open to the
-            // urgent slot's untouched check.
-            if untouched
-                || released == Release::Released
-                || !self.services.untouched_urgent_due(&key)
-            {
-                handled.push(key);
+            // check, or whose untouched probe waits, stays open to the urgent
+            // slot's untouched check.
+            if released == Release::Released || !offer.urgent_may_try {
+                handled.push(offer.key);
             }
         }
         // A page the native side refuses, such as a parked form PDF, passes
         // the urgent slot to the next candidate in the same tick. Only this
         // slot may release an untouched script page under pressure.
         while let Some(key) = self.services.urgent_candidate(advance, &handled) {
-            let untouched = self.services.untouched_urgent_due(&key);
-            if self.release(key, &windows, simulate, untouched) != Release::Refused {
+            let untouched = online && self.services.untouched_urgent_due(&key);
+            if self.release(key, &windows, simulate, untouched, online) != Release::Refused {
                 break;
             }
             self.services.urgent_refused(advance);
@@ -216,12 +238,14 @@ impl Browser {
         windows: &[contracts::WindowSnapshot],
         simulate: bool,
         untouched: bool,
+        online: bool,
     ) -> Release {
         let Some((load, url, pos)) = self.positions.get(&key.tab) else {
-            if windows
-                .iter()
-                .flat_map(|w| &w.tabs)
-                .any(|t| t.id == key.tab && t.load == key.load && web_candidate(&t.url))
+            if online
+                && windows
+                    .iter()
+                    .flat_map(|w| &w.tabs)
+                    .any(|t| t.id == key.tab && t.load == key.load && web_candidate(&t.url))
             {
                 unsafe { web_probe(key.load.0, simulate, untouched, web_ready) };
                 return Release::Probing;
@@ -267,7 +291,7 @@ impl Browser {
             return Release::Refused;
         }
         // A failed write stops urgent releases for this tick.
-        if !self.flush() {
+        if !self.flush_background() {
             self.tabs.saved(SaveResult::Failed(key));
             return Release::Blocked;
         }
@@ -298,7 +322,7 @@ impl Browser {
         };
         if !self.services.releasable_as(&key, simulate, class)
             || !unsafe { web_certified(key.load.0) }
-            || !self.flush()
+            || !self.flush_background()
         {
             return;
         }
@@ -569,28 +593,33 @@ impl Browser {
                 self.services.save(self.tabs.windows())?;
                 notice("Saved tab addresses and groups. Unsent text is not included.");
             }
-            // At launch, offer the windows saved at the last quit.
-            "launch" => match self.services.last_summary() {
-                Ok(Some((windows, tabs))) => unsafe {
-                    // Quitting before an answer must keep the offered session.
-                    self.services.hold_last(true);
-                    offer_restore(
-                        windows.min(u32::MAX as usize) as u32,
-                        tabs.min(u32::MAX as usize) as u32,
-                    )
-                },
-                Ok(None) => self.dispatch(Command::NewWindow),
-                Err(_) => {
-                    self.services.hold_last(true);
-                    unsafe { offer_restore(0, 0) };
+            // At launch, offer the windows saved at the last quit. Navigation
+            // checkpoints of an earlier run, even one that crashed, are unused.
+            "launch" => {
+                self.services.drop_navigation();
+                match self.services.last_summary() {
+                    Ok(Some((windows, tabs))) => unsafe {
+                        // Quitting before an answer must keep the offered session.
+                        self.services.hold_last(true);
+                        offer_restore(
+                            windows.min(u32::MAX as usize) as u32,
+                            tabs.min(u32::MAX as usize) as u32,
+                        )
+                    },
+                    Ok(None) => self.dispatch(Command::NewWindow),
+                    Err(_) => {
+                        self.services.hold_last(true);
+                        unsafe { offer_restore(0, 0) };
+                    }
                 }
-            },
+            }
             // Quitting never waits for Keychain errors or unfinished pages.
             // applicationWillTerminate: sends save-positions just before this.
             "session-quit-save" => {
                 if let Err(message) = self.services.save_last(self.tabs.windows()) {
                     eprintln!("{message}");
                 }
+                self.services.drop_navigation();
             }
             "session-restore-last" => {
                 // Only each window's selected tab loads; the rest wait for a click.
