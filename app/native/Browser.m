@@ -11,6 +11,7 @@
 #import "Library.h"
 #import "MainMenu.h"
 #import "QuitGuard.h"
+#import "TypedInput.h"
 
 // Mirror recovery::ReadingPosition.
 typedef struct {
@@ -100,7 +101,17 @@ void user_notice(const char *message) {
 @property BOOL observingLoading, recheckMedia;
 @property(nonatomic, strong) NSView *view;
 @property(nonatomic, copy) NSString *address;
+// The http address to try if this typed https upgrade fails to connect.
+@property(nonatomic, copy) NSURL *httpFallback;
+// The error page is for a certificate failure: the red "Not secure" chip.
+@property BOOL certificateError;
 @end
+
+// Typed bare hosts are upgraded to https (TypedInput.h). webURL records the
+// http fallback here, keyed by the https address; the first navigation to
+// start with that address claims it, so only the typed load can fall back.
+static NSMutableDictionary<NSString *, NSURL *> *httpFallbacks;
+static NSUInteger httpFallbackCount;  // For the smoke test.
 
 // Load IDs are unique across all windows. Closing a page removes the only
 // owning entry and makes any queued callbacks for that generation harmless.
@@ -168,7 +179,13 @@ static BOOL ignoredFailure(NSError *error);
         if (smoke && visit) checkSmoke(self, title);
     });
 }
+- (void)webView:(WKWebView *)web didStartProvisionalNavigation:(WKNavigation *)navigation {
+    NSString *key = web.URL.absoluteString;
+    self.httpFallback = key ? httpFallbacks[key] : nil;
+    if (key) [httpFallbacks removeObjectForKey:key];
+}
 - (void)webView:(WKWebView *)web didCommitNavigation:(WKNavigation *)navigation {
+    self.httpFallback = nil;
     [self.sitePopup close];
     if (self.playbackSuspended) {
         [web setAllMediaPlaybackSuspended:NO completionHandler:nil];
@@ -199,6 +216,16 @@ static BOOL ignoredFailure(NSError *error) {
 }
 - (void)webView:(WKWebView *)web didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     if (TransferInterrupted(self, error) || ignoredFailure(error)) return;
+    // HTTPS-Upgrades: a connection or TLS failure retries the typed address
+    // over http. HTTP responses of any status never reach this callback.
+    NSURL *fallback = self.httpFallback;
+    self.httpFallback = nil;
+    if (fallback && ShellHTTPSFallbackError(error)) {
+        httpFallbackCount++;
+        [web loadRequest:[NSURLRequest requestWithURL:fallback]];
+        return;
+    }
+    self.certificateError = ShellCertificateError(error);
     NSURL *url = error.userInfo[NSURLErrorFailingURLErrorKey];
     if (![url isKindOfClass:NSURL.class]) url = [NSURL URLWithString:error.userInfo[NSURLErrorFailingURLStringErrorKey] ?: self.address];
     ErrorPage *overlay = ErrorPageForFailure(error, url ?: web.URL);
@@ -207,6 +234,7 @@ static BOOL ignoredFailure(NSError *error) {
 }
 - (void)webView:(WKWebView *)web didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     if (ignoredFailure(error)) return;
+    self.certificateError = ShellCertificateError(error);
     [self showError:ErrorPageForFailure(error, web.URL)];
 }
 // Keep the view. WebKit keeps the back/forward list and relaunches on reload.
@@ -232,6 +260,7 @@ static BOOL ignoredFailure(NSError *error) {
     if (smoke) dispatch_async(dispatch_get_main_queue(), ^{ checkSmoke(self, nil); });
 }
 - (void)hideError {
+    self.certificateError = NO;
     [self.errorPage removeFromSuperview];
     self.errorPage = nil;
 }
@@ -285,22 +314,27 @@ static BOOL ignoredFailure(NSError *error) {
 }
 @end
 
+// Typed text to an address, as Chrome's omnibox classifies it (TypedInput.h).
 static NSURL *webURL(NSString *input) {
-    NSURL *url = [NSURL URLWithString:input];
-    if (url.scheme.length) {
-        if (url.host.length && [@[@"https", @"http"] containsObject:url.scheme.lowercaseString]) return url;
-        return nil;
+    NSURL *url = nil, *fallback = nil;
+    ShellInputKind kind = ShellClassifyInput(input, &url, &fallback);
+    if (kind != ShellInputURL && kind != ShellInputSearch) return nil;
+    if (fallback && url.absoluteString) {
+        if (!httpFallbacks) httpFallbacks = [NSMutableDictionary dictionary];
+        if (httpFallbacks.count >= 16) [httpFallbacks removeAllObjects];
+        httpFallbacks[url.absoluteString] = fallback;
     }
-    if ([input containsString:@"."] && [input rangeOfCharacterFromSet:NSCharacterSet.whitespaceCharacterSet].location == NSNotFound)
-        return [NSURL URLWithString:[@"https://" stringByAppendingString:input]];
-    NSURLComponents *search = [NSURLComponents componentsWithString:@"https://www.google.com/search"];
-    search.queryItems = @[[NSURLQueryItem queryItemWithName:@"q" value:input]];
-    return search.URL;
+    return url;
 }
 
 // The smoke test may load its own loopback server. Nothing else leaves the process.
 static BOOL loopbackFixture(NSString *text) {
-    return smoke && [text hasPrefix:@"http://127.0.0.1:"];
+    if (!smoke) return NO;
+    if ([text hasPrefix:@"http://127.0.0.1:"]) return YES;
+    // Typed loopback addresses: "127.0.0.1:PORT/…" and "localhost:PORT/…".
+    NSURL *url = nil;
+    if ([text containsString:@"://"] || ShellClassifyInput(text, &url, NULL) != ShellInputURL) return NO;
+    return [url.host isEqual:@"127.0.0.1"] || [url.host isEqual:@"localhost"];
 }
 
 // Session history staged by the coordinator for the next open of a tab.
@@ -830,7 +864,9 @@ void present_window(const char *snapshot, uint64_t load) {
     }
     shell.showSiteInfo=^(ShellView *current) { showSiteCard(current,pages[@(load)]); };
     bindNavigation(shell,pages[@(load)]);
-    if (![shell.selected isEqual:parts[2]]) [shell closeFind];
+    // apply: stashes the previous tab's Find bar while its view is still bound.
+    BrowserPage *selectedPage = pages[@(load)];
+    shell.certificateError = selectedPage.errorPage && selectedPage.certificateError;
     [shell apply:parts];
     [shell layoutSubtreeIfNeeded];
     BrowserPage *page = pages[@(load)];
@@ -1214,10 +1250,12 @@ static void checkLoneSurrogate(BrowserPage *page, NSString *chat, ShellView *she
         }];
 }
 static BOOL startNavigationOnce(void);
+static BOOL TypedSmokeOnce(void);
 static void finishSmoke(int code) {
     // The address navigation stage runs after every earlier stage has passed.
     if (!code && startNavigationOnce()) return;
     if (!code && LinkSmokeOnce()) return;
+    if (!code && TypedSmokeOnce()) return;
     result = code;
     [NSApp stop:nil];
     [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
@@ -1227,6 +1265,7 @@ static void finishSmoke(int code) {
 
 static BOOL checkLoadingObservers(void);
 #import "NavigationSmoke.h"
+#import "TypedSmoke.h"
 
 // The speaker must clear when a page stops playing, visible or not. These
 // pages play nothing, so a forced stale flag must be corrected by WebKit.
@@ -1335,7 +1374,7 @@ static void checkWebIdle(BrowserPage *page) {
 // without external network access, credentials or a visible window. Address
 // navigation uses only a loopback server owned by this process.
 static void checkSmoke(BrowserPage *page, NSString *title) {
-    if (![page.view isKindOfClass:WKWebView.class] || linkTest) return;
+    if (![page.view isKindOfClass:WKWebView.class] || linkTest || typedTest) return;
     if (navTest) { checkNavigation(page); return; }
     if (webTest) { checkWebIdle(page); return; }
     if (!activeRules) { finishSmoke(5); return; }

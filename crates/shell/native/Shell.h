@@ -13,16 +13,32 @@ NSString *ShellLinkDisposition(NSEventModifierFlags flags, BOOL middle);
 typedef void (*ShellDownloadsHandler)(ShellView *shell, NSView *anchor);
 void ShellSetDownloadsHandler(ShellDownloadsHandler handler);
 
+typedef NS_ENUM(NSInteger, ShellSecurityLevel) {
+    ShellSecurityNone,       // No chip label: https, local files, loopback http, error pages
+    ShellSecurityWarning,    // Grey "Not secure": http (security_state WARNING)
+    ShellSecurityDangerous,  // Red "Not secure": certificate error (DANGEROUS)
+};
+// The selected tab's chip state from its URL, tab state letter and the host's
+// certificate error flag.
+ShellSecurityLevel ShellSecurityLevelFor(NSString *url, NSString *state, BOOL certificateError);
+
 @interface ShellView : NSView <NSTextFieldDelegate>
 // Bookmark nodes are dictionaries with title, url, and optional children arrays.
 @property(nonatomic,copy) NSArray *bookmarkNodes;
 @property(nonatomic,copy) NSArray *recentPages;
 @property(nonatomic,strong) NSView *content;
-@property(nonatomic,copy) void (^findHandler)(NSString *, NSInteger, void (^)(BOOL));
+// The result reports the active match (1-based, 0 when unknown) and the total:
+// 0 for no match, -1 when the count is unavailable. Setting a handler restores
+// the Find bar the selected tab had when it was last left.
+@property(nonatomic,copy) void (^findHandler)(NSString *, NSInteger, void (^)(NSInteger ordinal, NSInteger total));
 -(void)closeFind;
 -(void)setFindLimitReached:(BOOL)limited;
 @property(nonatomic,strong) NSTextField *address;
 @property(nonatomic,strong) NSButton *siteButton;
+// Set by the host for the selected page before apply: when its error page is
+// for a certificate failure. Shows the red "Not secure" chip.
+@property(nonatomic) BOOL certificateError;
+@property(nonatomic,readonly) ShellSecurityLevel securityLevel;
 @property(nonatomic,strong) id navigationObserver;
 @property(nonatomic,copy) void (^stopNavigation)(void);
 @property(nonatomic) BOOL navigationLoading;

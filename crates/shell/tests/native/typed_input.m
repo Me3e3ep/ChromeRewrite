@@ -1,0 +1,113 @@
+// Table test for typed address classification and search encoding. Pure
+// Foundation: no window, network or profile.
+#import "../../native/TypedInput.h"
+#include <stdio.h>
+
+static int failures;
+
+static void row(NSString *input, ShellInputKind kind, NSString *expected, NSString *fallback) {
+    NSURL *url = nil, *back = nil;
+    ShellInputKind got = ShellClassifyInput(input, &url, &back);
+    NSString *u = url.absoluteString, *b = back.absoluteString;
+    BOOL ok = got == kind && (expected ? [u isEqual:expected] : !u) && (fallback ? [b isEqual:fallback] : !b);
+    if (!ok) {
+        failures++;
+        fprintf(stderr, "FAIL %-28s kind %ld want %ld  url %s want %s  fallback %s want %s\n",
+                input.UTF8String, (long)got, (long)kind, u.UTF8String ?: "-", expected.UTF8String ?: "-",
+                b.UTF8String ?: "-", fallback.UTF8String ?: "-");
+    }
+}
+static NSString *q(NSString *value) { return [@"https://www.google.com/search?q=" stringByAppendingString:value]; }
+
+int main(void) {
+ @autoreleasepool {
+    ShellInputKind S = ShellInputSearch, U = ShellInputURL, L = ShellInputLocal, E = ShellInputEmpty;
+    // F02: reserved characters in searches.
+    row(@"what is c++", S, q(@"what+is+c%2B%2B"), nil);
+    row(@"c++", S, q(@"c%2B%2B"), nil);
+    row(@"2+2", S, q(@"2%2B2"), nil);
+    row(@"a&b=c #1 100%", S, q(@"a%26b%3Dc+%231+100%25"), nil);
+    row(@"café naïve", S, q(@"caf%C3%A9+na%C3%AFve"), nil);
+    row(@"日本 語", S, q(@"%E6%97%A5%E6%9C%AC+%E8%AA%9E"), nil);
+    row(@"a/b?c", S, q(@"a%2Fb%3Fc"), nil);  // no known TLD and no trailing slash
+    row(@"intranet/wiki/", U, @"http://intranet/wiki/", nil);
+    row(@"?example.com", S, q(@"example.com"), nil);
+    // F06: hosts Chrome treats as URLs without a scheme.
+    row(@"localhost", U, @"http://localhost/", nil);
+    row(@"localhost:8000", U, @"http://localhost:8000/", nil);
+    row(@"localhost:8000/index.html?x=1#y", U, @"http://localhost:8000/index.html?x=1#y", nil);
+    row(@"app.localhost", U, @"http://app.localhost/", nil);
+    row(@"127.0.0.1:8080", U, @"http://127.0.0.1:8080/", nil);
+    row(@"127.0.0.1", U, @"http://127.0.0.1/", nil);
+    row(@"192.168.1.10", U, @"http://192.168.1.10/", nil);
+    row(@"10.0.0.1/admin", U, @"http://10.0.0.1/admin", nil);
+    row(@"[::1]", U, @"http://[::1]/", nil);
+    row(@"[::1]:8080/x", U, @"http://[::1]:8080/x", nil);
+    row(@"intranet:8080", U, @"http://intranet:8080/", nil);
+    row(@"intranet/", U, @"http://intranet/", nil);
+    row(@"node.js/", U, @"http://node.js/", nil);
+    // Known TLDs: https first, then http after a connection or TLS failure.
+    row(@"example.com", U, @"https://example.com/", @"http://example.com/");
+    row(@"Example.COM/Path?q=1", U, @"https://example.com/Path?q=1", @"http://example.com/Path?q=1");
+    row(@"neverssl.com", U, @"https://neverssl.com/", @"http://neverssl.com/");
+    row(@"en.wikipedia.org/wiki/C++", U, @"https://en.wikipedia.org/wiki/C++", @"http://en.wikipedia.org/wiki/C++");
+    row(@"example.com:80", U, @"https://example.com/", @"http://example.com/");
+    row(@"example.com:8080", U, @"http://example.com:8080/", nil);
+    row(@"main.py", U, @"https://main.py/", @"http://main.py/");
+    // Searches: Chrome's QUERY and UNKNOWN inputs.
+    row(@"intranet", S, q(@"intranet"), nil);
+    row(@"node.js", S, q(@"node.js"), nil);
+    row(@"3.14", S, q(@"3.14"), nil);
+    row(@"1.2.3", S, q(@"1.2.3"), nil);
+    row(@"42", S, q(@"42"), nil);
+    row(@"300.1.1.1", S, q(@"300.1.1.1"), nil);
+    row(@"user@example.com", S, q(@"user%40example.com"), nil);
+    row(@"note:remember", S, q(@"note%3Aremember"), nil);
+    row(@"localhost:99999", S, q(@"localhost%3A99999"), nil);
+    row(@"example.com is down", S, q(@"example.com+is+down"), nil);
+    row(@"printer.local", S, q(@"printer.local"), nil);
+    row(@"javascript:alert(1)", S, q(@"javascript%3Aalert%281%29"), nil);
+    // Explicit schemes are kept, spaces in the path included.
+    row(@"http://example.com", U, @"http://example.com", nil);
+    row(@"HTTP://localhost:8000/a", U, @"HTTP://localhost:8000/a", nil);
+    row(@"https://example.com/a b", U, @"https://example.com/a%20b", nil);
+    row(@"http://[::1]:8080/", U, @"http://[::1]:8080/", nil);
+    row(@"http://exa mple.com", S, q(@"http%3A%2F%2Fexa+mple.com"), nil);
+    row(@"http:example.com", S, q(@"http%3Aexample.com"), nil);
+    // Local and empty input is left to the host.
+    row(@"file:///tmp/a.pdf", L, nil, nil);
+    row(@"/Users/me/a.pdf", L, nil, nil);
+    row(@"about:blank", L, nil, nil);
+    row(@"   ", E, nil, nil);
+    row(@"?", E, nil, nil);
+    // The smoke test's https port hook upgrades loopback only.
+    ShellTypedInputHTTPSPortForTesting = 4443;
+    row(@"127.0.0.1:8080/x", U, @"https://127.0.0.1:4443/x", @"http://127.0.0.1:8080/x");
+    row(@"localhost:8080/x", U, @"http://localhost:8080/x", nil);
+    ShellTypedInputHTTPSPortForTesting = 0;
+
+    // Loopback hosts are potentially trustworthy: no "Not secure".
+    for (NSString *h in @[@"localhost", @"a.localhost", @"127.0.0.1", @"127.9.8.7", @"[::1]", @"::1", @"LOCALHOST."])
+        if (!ShellLoopbackHost(h)) { failures++; fprintf(stderr, "FAIL loopback %s\n", h.UTF8String); }
+    for (NSString *h in @[@"example.com", @"10.0.0.1", @"128.0.0.1", @"localhost.example.com", @"[::2]"])
+        if (ShellLoopbackHost(h)) { failures++; fprintf(stderr, "FAIL not loopback %s\n", h.UTF8String); }
+
+    // Fallback errors: connection and TLS failures only.
+    NSError *(^err)(NSInteger) = ^(NSInteger code) { return [NSError errorWithDomain:NSURLErrorDomain code:code userInfo:nil]; };
+    for (NSNumber *code in @[@(NSURLErrorCannotConnectToHost), @(NSURLErrorSecureConnectionFailed),
+                              @(NSURLErrorServerCertificateUntrusted), @(NSURLErrorTimedOut)])
+        if (!ShellHTTPSFallbackError(err(code.integerValue))) { failures++; fprintf(stderr, "FAIL fallback %ld\n", code.longValue); }
+    for (NSNumber *code in @[@(NSURLErrorCannotFindHost), @(NSURLErrorDNSLookupFailed), @(NSURLErrorNotConnectedToInternet),
+                              @(NSURLErrorCancelled), @(NSURLErrorBadURL)])
+        if (ShellHTTPSFallbackError(err(code.integerValue))) { failures++; fprintf(stderr, "FAIL no fallback %ld\n", code.longValue); }
+    if (ShellHTTPSFallbackError([NSError errorWithDomain:@"WebKitErrorDomain" code:102 userInfo:nil])) failures++;
+    if (!ShellCertificateError(err(NSURLErrorServerCertificateHasUnknownRoot)) ||
+        ShellCertificateError(err(NSURLErrorSecureConnectionFailed))) { failures++; fprintf(stderr, "FAIL certificate errors\n"); }
+    if (!ShellKnownTLD(@"com") || !ShellKnownTLD(@"py") || ShellKnownTLD(@"js") || ShellKnownTLD(@"local") ||
+        !ShellKnownTLD(@"xn--p1ai") || !ShellKnownTLD(@"COM")) { failures++; fprintf(stderr, "FAIL known TLDs\n"); }
+
+    if (failures) { fprintf(stderr, "%d typed input rows failed\n", failures); return 1; }
+    puts("Typed input classification and search encoding checks passed");
+ }
+ return 0;
+}

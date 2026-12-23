@@ -90,6 +90,12 @@ The shared interfaces are a first version. Engine-specific checkpoint encoding, 
 
 `cargo test --workspace` also builds `app/native/KeyboardTest.m`. It uses the real menu bar with synthetic keys against local HTML: Undo and Redo in a web textarea, shortcuts while a page has focus, the focused element after a tab switch and Space scrolling. `crates/shell/tests/native/keyboard.m` checks the same menu with native fields, focus rules and the ⌘Q guard. Holding a physical ⌘Q and the real Delete key still need a manual check.
 
+## Check Find and typed addresses
+
+Typed text is classified as in Chrome. A bare domain with a known top-level domain tries HTTPS first and falls back to HTTP if the connection or TLS handshake fails. HTTP errors never trigger the fallback. `localhost`, `localhost:8000`, IP addresses, hosts with a port and `intranet/` load over HTTP. Anything with spaces, `3.14`, `node.js` and single words go to Google, with `+`, `&`, `#` and non-ASCII characters encoded. HTTP pages show a grey "Not secure" chip, and certificate errors show a red one. The Find bar shows Chrome's "n/m" match count, and each tab keeps its own Find bar.
+
+`cargo test --workspace` also builds `app/native/FindPageTest.m` (WebKit and PDFKit counts), `crates/shell/tests/native/find_bar.m` (count, icons, per-tab state and the security chip) and `crates/shell/tests/native/typed_input.m` (a table of typed inputs and search encodings). `--smoke-test` loads `localhost:PORT` and checks the HTTPS-to-HTTP fallback against a loopback server.
+
 ## Check tab movement in WebKit
 
 From a logged-in Mac desktop, run the isolated keyboard fixture from the project root. It checks ⇧⌘← and ⇧⌘→ in the page and an embedded frame, text selection in editors, and rejection of script-generated keyboard events.
