@@ -524,7 +524,14 @@ static void checkChipVisibility(void) {
 
 // The render after a drop keeps the dropped tab in view, even when the
 // selected tab moved too.
-static void checkDropStaysInView(void) {
+static void enqueueDrop(const char *raw) {
+    NSString *line=@(raw);
+    dispatch_async(dispatch_get_main_queue(),^{
+        assert(host.stripSettling);
+        receive(line.UTF8String);
+    });
+}
+static void checkDropStaysInView(BOOL queued) {
     NSMutableArray *many=[NSMutableArray array];
     for (int i=1;i<=30;i++) [many addObject:@[[NSString stringWithFormat:@"%d",i],@""]];
     reset(many);
@@ -535,7 +542,17 @@ static void checkDropStaysInView(void) {
     NSMutableArray *steps=[@[moved(NSMidX(t2.frame)+20)] mutableCopy];
     for (int i=0;i<40;i++) [steps addObject:moved(edge)];
     [steps addObject:up(edge)];
+    if (queued) ShellSetQueuedCommandSink(enqueueDrop);
     press(t2,NSMidX(t2.frame),steps);
+    if (queued) {
+        // The release cannot snap back to tab 2's old slot while the
+        // selection and drop are waiting on the host's main queue.
+        assert(host.stripSettling && !host.stripDrag);
+        assert(NSMinX(host.strip.visibleRect)>0 && NSIntersectsRect(host.strip.visibleRect,t2.frame));
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+        assert(!host.stripSettling);
+        ShellSetCommandSink(receive);
+    }
     NSLog(@"dropped far: %@ visible %@ tab %@",command,NSStringFromRect(host.strip.visibleRect),NSStringFromRect(tab(@"2").frame));
     assert([command hasPrefix:@"drop\t1\t2\t"]);
     assert([command componentsSeparatedByString:@"\t"][3].integerValue>5);
@@ -602,7 +619,8 @@ int main(void) {
         checkCollapsedNeighbour();
         checkBand();
         checkChipVisibility();
-        checkDropStaysInView();
+        checkDropStaysInView(NO);
+        checkDropStaysInView(YES);
         // Narrower tabs.
         [window setContentSize:NSMakeSize(640,340)]; [host layout];
         checkTabFollows();

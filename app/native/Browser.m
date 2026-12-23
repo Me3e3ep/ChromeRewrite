@@ -1978,7 +1978,7 @@ int browser_run(ShellCommandSink sink, PageReport callback, bool (*refresh)(void
         windows = [NSMutableDictionary dictionary];
         // Bookmarks bar and window frame. The smoke test keeps them in memory.
         ShellUsePreferences(PagePreferencesStore(smoke));
-        ShellSetCommandSink(enqueue);
+        ShellSetQueuedCommandSink(enqueue);
         NSApplication *app = NSApplication.sharedApplication;
         __attribute__((objc_precise_lifetime)) BrowserHost *host = [BrowserHost new];
         app.delegate = host;
