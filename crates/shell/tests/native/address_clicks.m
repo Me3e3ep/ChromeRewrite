@@ -6,12 +6,15 @@
 // editor, as in the other fixtures, because the editor's press recognizers
 // hold synthetic presses that arrive through the window. Tracking loops take
 // the queued drag and release events, so the real mouse-up path runs without
-// moving the pointer. Events left in the queue are sent afterwards.
+// moving the pointer. Events left in the queue are sent afterwards. Mouse
+// coalescing is off, so queued drag events arrive one by one as they would
+// from a moving pointer.
 // Synthetic URLs only. No web engine, files or user profile are opened.
 #define SHELL_EMBEDDED
 #import "../../native/Shell.m"
 #include <assert.h>
 #include <stdio.h>
+#include <unistd.h>
 
 static NSString *const kURL=@"https://example.org/alpha/beta/gamma";
 static NSString *const kNext=@"https://example.net/next/page";
@@ -28,6 +31,12 @@ static NSString *hex(NSString *s) {
 }
 static void show(NSString *title,NSString *url) {
     [shell apply:@[@"S",@"1",@"1",[NSString stringWithFormat:@"1|%@|%@||",hex(title),hex(url)]]];
+    [shell layoutSubtreeIfNeeded];
+}
+// Tab 1 at kURL and tab 2 at kNext, with `selected` chosen.
+static void showTwo(NSString *selected) {
+    [shell apply:@[@"S",@"1",selected,[NSString stringWithFormat:@"1|%@|%@||",hex(@"Alpha"),hex(kURL)],
+                   [NSString stringWithFormat:@"2|%@|%@||",hex(@"Next"),hex(kNext)]]];
     [shell layoutSubtreeIfNeeded];
 }
 static void drain(void) {
@@ -104,8 +113,11 @@ static void escape(void) {
 @end
 
 int main(void) {
+ // A context menu or tracking loop left open fails the test instead of hanging.
+ alarm(30);
  @autoreleasepool {
     [NSApplication sharedApplication];
+    [NSEvent setMouseCoalescingEnabled:NO];
     window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,1000,680) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
     shell=[[ShellView alloc] initWithFrame:window.contentView.bounds]; window.contentView=shell;
     show(@"Alpha",kURL);
@@ -143,14 +155,19 @@ int main(void) {
     assert(dragged.length>0 && dragged.length<kURL.length);
     drain();
     assert(NSEqualRanges(selection(),dragged));
-    // Dragging away and back to the starting point is still a drag.
+    // Dragging away and releasing exactly at the press point is still a drag:
+    // it leaves a caret, not everything selected.
     blur();
     NSPoint a=at(60);
-    [NSApp postEvent:mouse(NSEventTypeLeftMouseDragged,at(160),1,0) atStart:NO];
-    [NSApp postEvent:mouse(NSEventTypeLeftMouseDragged,NSMakePoint(a.x,a.y+6),1,0) atStart:NO];
-    [NSApp postEvent:mouse(NSEventTypeLeftMouseUp,NSMakePoint(a.x,a.y+6),1,0) atStart:NO];
+    for (CGFloat x=70;x<=160;x+=10) [NSApp postEvent:mouse(NSEventTypeLeftMouseDragged,at(x),1,0) atStart:NO];
+    for (CGFloat x=150;x>=60;x-=10) [NSApp postEvent:mouse(NSEventTypeLeftMouseDragged,at(x),1,0) atStart:NO];
+    [NSApp postEvent:mouse(NSEventTypeLeftMouseUp,a,1,0) atStart:NO];
     dispatch(mouse(NSEventTypeLeftMouseDown,a,1,0));
-    assert(editor() && !allSelected());
+    assert(editor() && selection().length==0);
+    // Movement within the 8-point threshold is still a click.
+    blur();
+    press(60,66,1);
+    assert(allSelected());
     puts("a drag on the first click selects the dragged range");
 
     // 4. ⌘L and Tab-style focus select everything.
@@ -161,6 +178,16 @@ int main(void) {
     blur();
     [window makeFirstResponder:shell.address];
     assert(allSelected());
+    // Keyboard focus brings back an unsubmitted edit, all selected, though
+    // the unfocused field showed the committed address.
+    [editor() setSelectedRange:NSMakeRange(kURL.length,0)];
+    type(@" notes");
+    blur();
+    assert([shell.address.stringValue isEqual:kURL]);
+    [window makeFirstResponder:shell.address];
+    assert([editor().string isEqual:[kURL stringByAppendingString:@" notes"]] && allSelected());
+    escape();
+    assert([editor().string isEqual:kURL]);
     puts("⌘L and keyboard focus select all");
 
     // 5. A navigation while unfocused re-arms select-all on the next click.
@@ -181,6 +208,11 @@ int main(void) {
     show(@"Next",kNext);
     assert([editor().string isEqual:@"study notes"]);
     assert(NSEqualRanges(selection(),NSMakeRange(5,0)));
+    // Editing back to exactly the current address is still input.
+    [editor() setSelectedRange:NSMakeRange(0,editor().string.length)];
+    type(kNext);
+    show(@"Alpha",kURL);
+    assert([editor().string isEqual:kNext]);
     puts("updates while editing keep typed text and the caret");
 
     // Submitted text is no longer in progress. With no page to take focus,
@@ -205,13 +237,12 @@ int main(void) {
     dispatch(mouse(NSEventTypeRightMouseDown,at(40),1,0));
     drain();
     assert(allSelected() && [editor().string isEqual:kURL]);
-    NSUInteger rightMenus=menus;
+    assert(menus==1);
     blur();
     dispatch(mouse(NSEventTypeLeftMouseDown,at(40),1,NSEventModifierFlagControl));
     drain();
-    assert(allSelected());
-    printf("right-click and Control-click select all (%lu context menus opened)\n",(unsigned long)menus);
-    (void)rightMenus;
+    assert(allSelected() && menus==2);
+    puts("right-click and Control-click select all, then show the menu");
 
     // 7. Typing replaces the selection, suggestions appear, and Esc restores.
     blur();
@@ -238,6 +269,34 @@ int main(void) {
     type(@"x");
     assert([editor().string isEqual:@"x"]);
     puts("an unsubmitted edit returns selected on the next click");
+
+    // A submitted address saves no draft on leaving the field. When the URL
+    // stays the same (a reload or a download), the next focus shows the URL.
+    show(@"Alpha",kURL);
+    blur();
+    click(40);
+    type(@"example.org/file.zip");
+    [shell navigate:nil];
+    blur();
+    assert(!shell.addressDrafts[@"1"] && [shell.address.stringValue isEqual:kURL]);
+    click(40);
+    assert([editor().string isEqual:kURL] && allSelected());
+    puts("a submitted address does not return as a draft");
+
+    // Returning to a tab left while its address was edited restores the
+    // draft, all selected. A tab switch while the field keeps focus is not a
+    // new focus: the caret goes to the end.
+    blur();
+    showTwo(@"1");
+    click(40);
+    type(@"tab one draft");
+    showTwo(@"2");
+    assert([editor().string isEqual:kNext] && NSEqualRanges(selection(),NSMakeRange(kNext.length,0)));
+    blur();
+    showTwo(@"1");
+    [shell restoreFocusForSelectedTab];
+    assert([editor().string isEqual:@"tab one draft"] && allSelected());
+    puts("returning to an edited tab restores its draft, all selected");
  }
  return 0;
 }
