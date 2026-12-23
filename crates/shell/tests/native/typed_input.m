@@ -94,6 +94,23 @@ int main(void) {
     row(@"what does foo:bar@baz mean", S, q(@"what+does+foo%3Abar%40baz+mean"), nil);
     row(@"mailto:bob@example.com", S, q(@"mailto%3Abob%40example.com"), nil);
     row(@"MAILTO:bob@example.com", S, q(@"MAILTO%3Abob%40example.com"), nil);
+    row(@"sip:alice@example.com", S, q(@"sip%3Aalice%40example.com"), nil);
+    row(@"xmpp:alice@example.com", S, q(@"xmpp%3Aalice%40example.com"), nil);
+    row(@"acct:alice@example.com", S, q(@"acct%3Aalice%40example.com"), nil);
+    // A port before the first "/", "?" or "#": the '@' is in the path,
+    // query or fragment, never credentials.
+    row(@"localhost:3000/@scope/pkg", U, @"http://localhost:3000/@scope/pkg", nil);
+    row(@"https://example.com:8443/@user/post", U, @"https://example.com:8443/@user/post", nil);
+    row(@"http://localhost:3000/?email=a@b.com", U, @"http://localhost:3000/?email=a@b.com", nil);
+    row(@"localhost:3000/?email=a@b.com", U, @"http://localhost:3000/?email=a@b.com", nil);
+    row(@"[::1]:8080/@x", U, @"http://[::1]:8080/@x", nil);
+    row(@"http://[::1]:8080/@x/y", U, @"http://[::1]:8080/@x/y", nil);
+    row(@"example.com/?to=a@b.org", U, @"https://example.com/?to=a@b.org", @"http://example.com/?to=a@b.org");
+    row(@"example.com/#a@b.org", U, @"https://example.com/#a@b.org", @"http://example.com/#a@b.org");
+    row(@"https://example.com/?to=a@b.org", U, @"https://example.com/?to=a@b.org", nil);
+    row(@"https://example.com/#x:y@b.org", U, @"https://example.com/#x:y@b.org", nil);
+    row(@"user:8080@example.com", U, @"https://user:8080@example.com/", nil);
+    row(@"user:pa/ss@intranet", U, @"http://user:pa%2Fss@intranet", nil);
     row(@"note:remember", S, q(@"note%3Aremember"), nil);
     row(@"localhost:99999", S, q(@"localhost%3A99999"), nil);
     row(@"example.com is down", S, q(@"example.com+is+down"), nil);
@@ -109,6 +126,12 @@ int main(void) {
     row(@"http://user:secret@example.com/", U, @"http://user:secret@example.com/", nil);
     row(@"http://exa mple.com", S, q(@"http%3A%2F%2Fexa+mple.com"), nil);
     row(@"http:example.com", S, q(@"http%3Aexample.com"), nil);
+    // Addresses that already parse, as restored tabs and copied links are,
+    // load exactly as given.
+    for (NSString *address in @[@"https://example.com/", @"http://neverssl.example/a?b=c#d", @"https://example.com:8443/@user/post",
+                                 @"http://localhost:3000/?email=a@b.com", @"https://user:pw@example.com/x", @"http://[::1]:8080/@x",
+                                 @"https://example.com/a%20b?q=c%2B%2B", @"http://intranet/", @"https://xn--p1ai/", @"http://127.0.0.1:8000/x@y"])
+        row(address, U, address, nil);
     // Local and empty input is left to the host.
     row(@"file:///tmp/a.pdf", L, nil, nil);
     row(@"/Users/me/a.pdf", L, nil, nil);

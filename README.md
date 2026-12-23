@@ -92,9 +92,9 @@ The shared interfaces are a first version. Engine-specific checkpoint encoding, 
 
 ## Check Find and typed addresses
 
-Typed text is classified as in Chrome. A bare domain with a known top-level domain tries HTTPS first and falls back to HTTP if the connection or TLS handshake fails. HTTP errors never trigger the fallback. `localhost`, `localhost:8000`, IP addresses, hosts with a port and `intranet/` load over HTTP. Text with spaces goes to Google unless it starts with `http://` or `https://`, and so do `3.14`, `node.js`, single words and `mailto:` addresses. Searches encode `+`, `&`, `#` and non-ASCII characters.
+Typed text is classified as in Chrome. A bare domain with a known top-level domain tries HTTPS first and falls back to HTTP if the connection or TLS handshake fails. HTTP errors never trigger the fallback. `localhost`, `localhost:8000`, IP addresses, hosts with a port and `intranet/` load over HTTP. Text with spaces goes to Google unless it starts with `http://` or `https://`, and so do `3.14`, `node.js`, single words and `mailto:`, `sip:`, `xmpp:` and `acct:` addresses. Searches encode `+`, `&`, `#` and non-ASCII characters.
 
-A single word shaped like `user:password@host` loads as an address. It is upgraded to HTTPS where a bare domain would be, but never retried over HTTP, so the password is not sent in cleartext. If it can't be parsed as an address, nothing loads. It is never sent to search or saved as a search.
+A single word shaped like `user:password@host` loads as an address. A port before the first `/`, `?` or `#` makes it a host and port instead, so `localhost:3000/@scope/pkg` opens `localhost`. An `http://` or `https://` address that already parses keeps its host. It is upgraded to HTTPS where a bare domain would be, but never retried over HTTP, so the password is not sent in cleartext. If it can't be parsed as an address, nothing loads. It is never sent to search or saved as a search.
 
 HTTP pages show a grey "Not secure" chip, and certificate errors show a red one. The Find bar shows Chrome's "n/m" match count, matching letters as WebKit does, and each tab keeps its own Find bar. The text it counts is kept for at most 2 seconds and is dropped when Find closes.
 

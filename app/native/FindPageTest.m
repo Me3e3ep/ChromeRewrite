@@ -200,6 +200,13 @@ int main(void) {
     shell.findHandler(@"",2,^(NSInteger a, NSInteger b){});
     CFRunLoopRunInMode(kCFRunLoopDefaultMode,0.2,false);
     assert([cache() isEqual:@"none"]);
+    // A search still in flight when Find ends never rebuilds the cache.
+    __block BOOL late=NO;
+    shell.findHandler(@"otter",1,^(NSInteger a, NSInteger b){late=YES;});
+    shell.findHandler(@"",2,^(NSInteger a, NSInteger b){});
+    assert(waitFor(^BOOL{return late;}));
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode,0.3,false);
+    assert([cache() isEqual:@"none"]);
 
     // Linear in the page: a 2.8 MB page with long whitespace runs. The limit is
     // generous; the old script took about 22 s here.

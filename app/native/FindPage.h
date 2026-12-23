@@ -264,10 +264,14 @@ static WKContentWorld *FindWorld(void) {
 static void bindFind(ShellView *shell, NSView *view) {
     if ([view isKindOfClass:WKWebView.class]) {
         __weak WKWebView *web=(WKWebView *)view;
+        // Ending Find retires searches still in flight, so a late count cannot
+        // rebuild the cache and its observers after FindEndScript removed them.
+        __block NSUInteger session=0;
         shell.findHandler=^(NSString *query, NSInteger direction, void (^result)(NSInteger, NSInteger)) {
             WKWebView *current=web;
             if (!current) { result(0,0); return; }
             if (direction==2) {
+                session++;
                 WKFindConfiguration *config=[WKFindConfiguration new];
                 [current findString:@"" withConfiguration:config completionHandler:^(WKFindResult *r){}];
                 [current callAsyncJavaScript:FindEndScript arguments:@{} inFrame:nil inContentWorld:FindWorld() completionHandler:nil];
@@ -276,12 +280,13 @@ static void bindFind(ShellView *shell, NSView *view) {
             WKFindConfiguration *config=[WKFindConfiguration new];
             config.caseSensitive=NO; config.wraps=YES; config.backwards=direction<0;
             NSURL *url=current.URL;
+            NSUInteger mine=session;
             void (^find)(void)=^{
                 WKWebView *now=web;
-                if (!now) { result(0,0); return; }
+                if (!now || session!=mine) { result(0,0); return; }
                 [now findString:query withConfiguration:config completionHandler:^(WKFindResult *r) {
                     WKWebView *live=web;
-                    if (!live || (url && ![url isEqual:live.URL])) { result(0,0); return; }
+                    if (!live || session!=mine || (url && ![url isEqual:live.URL])) { result(0,0); return; }
                     if (!r.matchFound) { result(0,0); return; }
                     [live callAsyncJavaScript:FindCountScript arguments:@{@"query":query} inFrame:nil inContentWorld:FindWorld()
                             completionHandler:^(id value, NSError *error) {

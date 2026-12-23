@@ -109,14 +109,23 @@ static ShellInputKind ShellSearchKind(NSString *text, NSURL **url) {
 // or NSNotFound. The password may hold '/', '?', '#' and '@'; when several
 // '@' could end it, the last one whose credentials hold none of "/?#" wins,
 // so "u:p@ss@example.com" keeps "p@ss" and "u:p@example.com/?to=a@b" keeps "p".
-// "mailto:" is a scheme, never credentials.
+// A port before the first "/", "?" or "#" makes it host:port, and a later
+// '@' belongs to the path or query ("localhost:3000/@scope/pkg"), while
+// "user:8080@example.com" has no delimiter before the '@' and stays
+// credentials. "mailto:", "sip:", "xmpp:" and "acct:" are schemes whose
+// "user@host" is not an address to open.
 static NSUInteger ShellCredentialsEnd(NSString *token) {
     NSRange colon = [token rangeOfString:@":"];
     if (colon.location == NSNotFound || colon.location == 0) return NSNotFound;
     NSString *user = [token substringToIndex:colon.location];
     NSCharacterSet *delimiters = [NSCharacterSet characterSetWithCharactersInString:@"/?#"];
     if ([user rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/?#@[]"]].location != NSNotFound ||
-        [user.lowercaseString isEqual:@"mailto"]) return NSNotFound;
+        [@[@"mailto", @"sip", @"sips", @"xmpp", @"acct"] containsObject:user.lowercaseString]) return NSNotFound;
+    NSString *afterColon = [token substringFromIndex:NSMaxRange(colon)];
+    NSRange cut = [afterColon rangeOfCharacterFromSet:delimiters];
+    NSString *port = cut.location == NSNotFound ? afterColon : [afterColon substringToIndex:cut.location];
+    if (port.length && port.length <= 5 && [port rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet].location == NSNotFound)
+        return NSNotFound;  // host:port, then a path, query or fragment
     NSUInteger plain = NSNotFound, any = NSNotFound;
     for (NSUInteger i = colon.location + 1; i < token.length; i++) {
         if ([token characterAtIndex:i] != '@') continue;
@@ -172,7 +181,12 @@ static ShellInputKind ShellClassifyInput(NSString *raw, NSURL **url, NSURL **fal
     NSString *scheme = separator.location != NSNotFound && separator.location > 0 ?
         [lower substringToIndex:separator.location] : nil;
     NSString *token = scheme ? [text substringFromIndex:NSMaxRange(separator)] : text;
-    NSUInteger credentials = ShellCredentialsEnd(token);
+    // An http(s) address that already parses keeps the host its parser gives
+    // it, so restored and copied addresses are never reinterpreted; only one
+    // that does not parse is repaired ("https://u:pa#ss@host").
+    BOOL web = [scheme isEqual:@"http"] || [scheme isEqual:@"https"];
+    NSURL *strict = web ? [NSURL URLWithString:text] : nil;
+    NSUInteger credentials = strict.host.length ? NSNotFound : ShellCredentialsEnd(token);
     BOOL spaced = [text rangeOfCharacterFromSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].location != NSNotFound;
     if (credentials != NSNotFound && !spaced) {
         NSString *user = [[token substringToIndex:[token rangeOfString:@":"].location] lowercaseString];
