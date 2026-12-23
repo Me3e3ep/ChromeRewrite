@@ -23,6 +23,19 @@ typedef NS_ENUM(NSInteger, ShellSecurityLevel) {
 // certificate error flag.
 ShellSecurityLevel ShellSecurityLevelFor(NSString *url, NSString *state, BOOL certificateError);
 
+// Browser preferences (bookmarks bar, last window frame) live in a store
+// that answers objectForKey: and setObject:forKey:, such as NSUserDefaults or
+// an NSMutableDictionary. Until the app passes one they stay in memory, so
+// tests never write a plist.
+void ShellUsePreferences(id store);
+BOOL ShellShowsBookmarksBar(void);
+void ShellSetShowsBookmarksBar(BOOL show);
+// Sizes and positions a new browser window as Chrome does: cascaded from the
+// frontmost browser window at its size, otherwise at the last saved frame.
+// Moving or resizing a browser window (one whose content is a ShellView)
+// saves its frame; other windows are only placed.
+void ShellPlaceNewWindow(NSWindow *window);
+
 @interface ShellView : NSView <NSTextFieldDelegate>
 // Bookmark nodes are dictionaries with title, url, and optional children arrays.
 @property(nonatomic,copy) NSArray *bookmarkNodes;
@@ -78,6 +91,21 @@ void ShellSetSwipeTestingHooks(int enabled, ShellSwipeTracker tracker);
 -(BOOL)trackHistorySwipe:(NSEvent *)e;
 // Three-finger swipe events. YES when one sent Back or Forward.
 -(BOOL)historySwipeWithEvent:(NSEvent *)e;
+@end
+
+// The ⋮ menu, bookmarks bar visibility and window title. See ShellMenus.h.
+@interface ShellView (Menus)
+// The selected page's zoom in percent for the ⋮ menu, or 0 when it cannot zoom.
+@property(nonatomic) NSInteger zoomPercent;
+// The bookmarks bar shows when the preference is on, and always on new tabs.
+@property(nonatomic,readonly) BOOL bookmarksBarVisible;
+// Height of the toolbar above the page: 120 pt with the bookmarks bar, else 84.
+@property(nonatomic,readonly) CGFloat toolbarHeight;
+// Updates the window title and bar visibility after a snapshot.
+-(void)menusDidApply;
+-(void)toggleBookmarksBar:(id)sender;
+// The Downloads list, anchored to the toolbar button (⇧⌘J).
+-(void)showDownloads:(id)sender;
 @end
 
 // Menu bar actions (nil target) and keyboard focus. See ShellKeyboard.h.

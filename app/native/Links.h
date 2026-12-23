@@ -133,6 +133,7 @@ static NSString *linkMenuInvoke; // smoke only: our item to choose from the next
                                     forward:original disposition:@"bg"] atIndex:at];
         }
     }
+    PageCommandsExtendMenu(self, menu);
     if (smoke && linkMenuInvoke) {
         NSMenuItem *chosen = nil;
         for (NSMenuItem *item in menu.itemArray) if ([item.identifier isEqual:linkMenuInvoke]) chosen = item;

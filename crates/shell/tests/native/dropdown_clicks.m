@@ -132,14 +132,33 @@ int main(void) {
             click([s viewWithTag:35],nil);
         }
         click(s.dropdown.rows.firstObject,@"groupnew");
-        NSArray *commands=@[@"new",@"window",@"reopen",@"downloads",@""];
-        for(int j=0;j<5;j++){
+        // New Tab, New Window, History ▸, Downloads, Bookmarks ▸, Clear Browsing
+        // Data…, Zoom, Print…, Find and Edit ▸, Save and Share ▸, More Tools ▸.
+        NSArray *commands=@[@"new",@"window",@"",@"downloads"];
+        for(int j=0;j<4;j++){
+            if(j==2) continue;
             click([s viewWithTag:30],nil);
-            assert(s.dropdown.rows.count==5);
+            assert(s.dropdown.rows.count==11);
             if(!j) draw(s,[NSString stringWithFormat:@"menu%@.png",width]);
-            click(s.dropdown.rows[j],j==4?nil:commands[j]);
-             if(j==4){assert(s.tabSearchController.popover.shown);[s.tabSearchController dismiss];}
+            click(s.dropdown.rows[j],commands[j]);
+            assert(!s.dropdown.superview);
         }
+        // History ▸ Reopen Closed Tab.
+        click([s viewWithTag:30],nil);
+        click(s.dropdown.rows[2],nil);
+        assert(s.dropdown.rows.count==3);
+        click(s.dropdown.rows[2],@"reopen");
+        // Without an application delegate, page commands are disabled and a
+        // click leaves the menu open.
+        click([s viewWithTag:30],nil);
+        assert(!s.dropdown.rows[7].enabled && !s.dropdown.rows[5].enabled);
+        click(s.dropdown.rows[7],nil);
+        assert(s.dropdown.superview);
+        // More Tools ▸ Search Tabs….
+        click(s.dropdown.rows[10],nil);
+        assert([s.dropdown.rows[1].title isEqual:@"Search Tabs…"]);
+        click(s.dropdown.rows[1],nil);
+        assert(s.tabSearchController.popover.shown);[s.tabSearchController dismiss];
         [s apply:@[@"S",@"1",@"1",@"1|41||41|626c7565|10|0",@"2|42||41|626c7565|10|0",@"3|43|||||0"]];
     }
     [w setContentSize:NSMakeSize(440,340)];

@@ -38,6 +38,9 @@ static NSImage *dropdownIcon(NSString *name) {
 @property(nonatomic,strong) NSMenuItem *item;
 @property(nonatomic,copy) NSString *shortcut;
 @property(nonatomic,weak) ToolbarDropdown *dropdown;
+// Where the ✓ of a checked item goes: in the icon column, or before the
+// shortcut when the item has an icon. Empty when unchecked.
+-(NSRect)checkRect;
 @end
 
 @interface DropdownDocument : NSView
@@ -61,24 +64,39 @@ static NSImage *dropdownIcon(NSString *name) {
 -(void)mouseExited:(NSEvent *)event {
     if (self.dropdown.highlight==self) self.dropdown.highlight=nil;
 }
+-(NSDictionary *)textStyle {
+    NSColor *ink=ThemeColor(self.item.enabled ? ThemeMenuText : ThemeIconDisabled);
+    return @{NSFontAttributeName:[NSFont systemFontOfSize:13],NSForegroundColorAttributeName:ink};
+}
+-(CGFloat)shortcutLeft {
+    CGFloat right=NSWidth(self.bounds)-20;
+    if (self.shortcut.length) right-=ceil([self.shortcut sizeWithAttributes:self.textStyle].width)+9;
+    return right;
+}
+-(NSRect)checkRect {
+    if (self.item.state!=NSControlStateValueOn) return NSZeroRect;
+    NSSize size=[@"✓" sizeWithAttributes:self.textStyle];
+    CGFloat center=NSMidY(self.bounds);
+    CGFloat x=self.item.image ? self.shortcutLeft-ceil(size.width) : 22;
+    return NSMakeRect(x,center-8,ceil(size.width),ceil(size.height));
+}
 -(void)drawRect:(NSRect)dirty {
-    if (self.dropdown.highlight==self || self.highlighted) {
+    // A row that embeds controls (the zoom row) highlights only its controls.
+    if (!self.item.view && (self.dropdown.highlight==self || self.highlighted)) {
         [ThemeColor(ThemeMenuHover) setFill]; NSRectFillUsingOperation(self.bounds,NSCompositingOperationSourceOver);
     }
     CGFloat center=NSMidY(self.bounds);
-    NSColor *ink=ThemeColor(ThemeMenuText);
-    NSDictionary *style=@{NSFontAttributeName:[NSFont systemFontOfSize:13],NSForegroundColorAttributeName:ink};
+    NSDictionary *style=self.textStyle;
     if (self.item.image) {
         CGFloat size=self.item.submenu ? 13 : 16;
         [self.item.image drawInRect:NSMakeRect(28-size/2,center-size/2,size,size)];
-    } else if (self.item.state==NSControlStateValueOn) {
-        [@"✓" drawAtPoint:NSMakePoint(22,center-8) withAttributes:style];
     }
-    CGFloat right=NSWidth(self.bounds)-20;
-    if (self.shortcut.length) {
-        right-=ceil([self.shortcut sizeWithAttributes:style].width);
-        [self.shortcut drawAtPoint:NSMakePoint(right,center-8) withAttributes:style];
-        right-=9;
+    CGFloat right=self.shortcutLeft;
+    if (self.shortcut.length) [self.shortcut drawAtPoint:NSMakePoint(right+9,center-8) withAttributes:style];
+    NSRect check=self.checkRect;
+    if (!NSIsEmptyRect(check)) {
+        [@"✓" drawAtPoint:check.origin withAttributes:style];
+        if (self.item.image) right=NSMinX(check)-9;
     }
     NSMutableParagraphStyle *paragraph=[NSMutableParagraphStyle new];
     paragraph.lineBreakMode=NSLineBreakByTruncatingTail;
@@ -144,6 +162,13 @@ static NSImage *dropdownIcon(NSString *name) {
         row.title=item.title; row.item=item; row.target=self; row.action=@selector(activate:);
         row.shortcut=item.toolTip;
         row.accessibilityLabel=row.title;
+        // Items the menu model disabled stay visible but do nothing, as in Chrome.
+        row.enabled=item.enabled;
+        if (item.view) {
+            item.view.frame=row.bounds;
+            item.view.autoresizingMask=NSViewWidthSizable|NSViewHeightSizable;
+            [row addSubview:item.view];
+        }
         if ([row.title sizeWithAttributes:@{NSFontAttributeName:[NSFont systemFontOfSize:13]}].width>width-68)
             row.toolTip=row.title;
         [row addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseEnteredAndExited|NSTrackingActiveInKeyWindow|NSTrackingInVisibleRect owner:row userInfo:nil]];
@@ -166,6 +191,7 @@ static NSImage *dropdownIcon(NSString *name) {
     }
 }
 -(void)activate:(DropdownRow *)row {
+    if (row.item.view || !row.item.enabled) return;
     if (row.item.submenu) { [self show:row.item.submenu]; return; }
     if (!row.item.action) { [self show:self.root]; return; }
     NSMenuItem *item=row.item;

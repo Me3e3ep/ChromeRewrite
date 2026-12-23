@@ -15,6 +15,9 @@ NSDictionary *LibraryRequest(NSDictionary *request);
 // clearer removes WebKit cookies and site data or caches modified since a date.
 void LibrarySetOpener(void (^opener)(NSString *url));
 void LibrarySetWebsiteDataClearer(void (^clearer)(BOOL cookies, BOOL cache, NSDate *since, void (^done)(void)));
+// Called after history is cleared for any range (site nil) or after Delete
+// Site removes one site's history, so the host can forget per-site state.
+void LibrarySetHistoryCleared(void (^cleared)(NSString *site));
 
 // Each returns the presented UI so tests can render it offscreen.
 NSPopover *LibraryShowEditor(ShellView *shell);
