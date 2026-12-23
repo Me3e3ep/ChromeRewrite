@@ -61,7 +61,7 @@ static NSString *UnloadSmokeHTML(NSString *address) {
     NSString *frame = @"<iframe id=fr style='position:fixed;left:0;top:60px;width:200px;height:100px;border:0' srcdoc='%@'></iframe>";
     NSString *shadowAudio = [NSString stringWithFormat:@"<audio autoplay loop src=%@></audio>", silence];
     NSDictionary *bodies = @{
-        @"read": read, @"hist-a": read, @"hist-b": read, @"hist-c": read,
+        @"read": read, @"hist-a": read, @"hist-b": read, @"hist-c": read, @"hist-d": read,
         @"typed": [read stringByAppendingString:@"<textarea id=t style='position:fixed;left:0;top:60px;width:200px;height:60px'></textarea>"],
         @"focus": [read stringByAppendingString:@"<textarea id=t></textarea><script>document.getElementById('t').focus()</script>"],
         @"playing": [read stringByAppendingFormat:@"<audio id=a loop src='%@'></audio><script>document.getElementById('a').play()</script>", unloadSilence()],
@@ -72,6 +72,14 @@ static NSString *UnloadSmokeHTML(NSString *address) {
         @"consent": read,
         // A followed link changes the address, so its click does not count.
         @"link-hash": [plain stringByAppendingString:@"<a id=lk href='#part' style='position:fixed;left:0;top:60px;width:120px;height:40px'>part</a><p id=part>part</p>"],
+        // A counter behind a link that runs page code instead of navigating.
+        @"js-link": [plain stringByAppendingString:@"<a id=lk href='javascript:void(0)' onclick='window.count = (window.count || 0) + 1'"
+                     " style='position:fixed;left:0;top:60px;width:120px;height:40px'>count</a>"],
+        // A click that changes state and gives the page a new address of its own.
+        @"pushstate": [plain stringByAppendingString:@"<button id=bt onclick=\"window.step = 2; history.pushState({}, '', '/unload-pushstate-2'); document.title = 'Step 2'\""
+                       " style='position:fixed;left:0;top:60px;width:120px;height:40px'>next</button>"],
+        // A frame scrolled on its own: the saved reading point is the top page's.
+        @"frame-scroll": [plain stringByAppendingFormat:frame, @"<p style=\"height:900px\">tall</p><script>scrollTo(0, 300)</script>"],
         // A game keeps arrow keys from scrolling the page.
         @"arrows": [read stringByAppendingString:@"<script>addEventListener('keydown', e => { if (e.key.startsWith('Arrow')) e.preventDefault() })</script>"],
         // A reload would start with empty sessionStorage and sign the site out.
@@ -284,6 +292,17 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                 });
             });
         },
+        @"js-link": ^(BrowserPage *page, WKWebView *web, dispatch_block_t next) {
+            linkClick(web, @"lk", 0, LinkLeft, ^{
+                unloadWait(^BOOL { return (UnloadStateFor(page).marks & UnloadClick) != 0; }, 3, 188, @"javascript: link click not noted", next);
+            });
+        },
+        @"pushstate": ^(BrowserPage *page, WKWebView *web, dispatch_block_t next) {
+            linkClick(web, @"bt", 0, LinkLeft, ^{
+                unloadWait(^BOOL { return (UnloadStateFor(page).marks & UnloadClick) != 0 && [web.URL.path isEqual:@"/unload-pushstate-2"]; },
+                           3, 189, @"click before pushState not noted", next);
+            });
+        },
         @"arrows": ^(BrowserPage *page, WKWebView *web, dispatch_block_t next) {
             unloadKey(web, 124, [NSString stringWithFormat:@"%C", (unichar)NSRightArrowFunctionKey]);
             unloadWait(^BOOL { return (UnloadStateFor(page).marks & UnloadKeys) != 0; }, 3, 182, @"cancelled arrow key not noted", next);
@@ -313,15 +332,19 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
             unloadWait(^BOOL { return page.finished && !web.loading && [web.URL.path isEqual:@"/unload-hist-b"]; }, 5, 144,
                        @"second history entry", ^{
                 navigate(shell, @"https://reader.invalid/unload-hist-c");
-                unloadWait(^BOOL { return page.finished && !web.loading && web.backForwardList.backList.count >= 1; }, 5, 144,
+                unloadWait(^BOOL { return page.finished && !web.loading && [web.URL.path isEqual:@"/unload-hist-c"]; }, 5, 144,
                            @"third history entry", ^{
+                navigate(shell, @"https://reader.invalid/unload-hist-d");
+                unloadWait(^BOOL { return page.finished && !web.loading && web.backForwardList.backList.count >= 2; }, 5, 144,
+                           @"fourth history entry", ^{
                     // Back once, so the list has a forward entry to keep.
                     [web goBack];
-                    unloadWait(^BOOL { return page.finished && !web.loading && [web.URL.path isEqual:@"/unload-hist-b"] &&
-                                              web.backForwardList.forwardList.count == 1; }, 5, 144, @"back to the second entry", ^{
+                    unloadWait(^BOOL { return page.finished && !web.loading && [web.URL.path isEqual:@"/unload-hist-c"] &&
+                                              web.backForwardList.forwardList.count == 1; }, 5, 144, @"back to the third entry", ^{
                         unloadHistory = unloadList(web);
                         next();
                     });
+                });
                 });
             });
         },
@@ -463,11 +486,11 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
     NSArray *names = @[@"read", @"hist-a", @"unplayed", @"webaudio", @"typed", @"focus", @"playing", @"played", @"download",
                        @"beforeunload", @"unload", @"removed", @"opener", @"edited", @"keys", @"canvas", @"body-attr",
                        @"frame-click", @"frame-typed", @"frame-back", @"frame-edited", @"frame-attr", @"shadow-frame", @"closed-shadow", @"detached", @"declarative", @"declarative-video",
-                       @"consent", @"link-hash", @"arrows", @"session", @"pdf", @"paused"];
+                       @"consent", @"link-hash", @"arrows", @"session", @"pdf", @"paused", @"js-link", @"pushstate", @"frame-scroll"];
     NSArray *kept = @[@"typed", @"focus", @"playing", @"played", @"download", @"beforeunload", @"unload", @"removed", @"opener",
                       @"edited", @"keys", @"canvas", @"body-attr", @"frame-click", @"frame-typed", @"frame-back", @"frame-edited",
                       @"frame-attr", @"shadow-frame", @"closed-shadow", @"detached", @"declarative", @"declarative-video",
-                      @"consent", @"link-hash", @"arrows", @"session", @"pdf", @"paused"];
+                      @"consent", @"link-hash", @"arrows", @"session", @"pdf", @"paused", @"js-link", @"pushstate", @"frame-scroll"];
     NSDictionary<NSString *, NSNumber *> *bits = @{
         @"read": @0, @"unplayed": @0, @"typed": @(UnloadInput), @"focus": @(UnloadFocus), @"playing": @(UnloadMedia),
         @"played": @(UnloadMedia), @"download": @(UnloadTransfer), @"beforeunload": @(UnloadBeforeUnload),
@@ -479,6 +502,7 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
         // link-hash changed its address, so the probe gives no answer at all.
         @"consent": @(UnloadClick), @"arrows": @(UnloadKeys),
         @"session": @(UnloadUnrestorable), @"pdf": @(UnloadUnrestorable), @"paused": @(UnloadMedia),
+        @"js-link": @(UnloadClick), @"pushstate": @(UnloadClick), @"frame-scroll": @(UnloadUnrestorable),
     };
     unloadOpen(shell, names, steps, opened, ^{
         command([@"new\t" stringByAppendingString:shell.wid]);
@@ -565,6 +589,26 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
                     unloadWait(^BOOL { return [unloadList(h) isEqual:unloadHistory]; }, 3, 181,
                                [@"Retry changed the back and forward list: " stringByAppendingString:unloadList(h)], ^{
+                    // Back from the error page fails too. Retry there goes to
+                    // that entry and keeps the rest of the list.
+                    page_control(restored.load, -1);
+                    unloadWait(^BOOL { return [restored.errorPage.failedURL.path isEqual:@"/unload-hist-b"]; }, 5, 186,
+                               @"no error page after Back", ^{
+                    WKBackForwardListItem *failed = h.backForwardList.currentItem;
+                    page_control(restored.load, 0);
+                    // The saved list is reapplied, so its items are new.
+                    if (h.backForwardList.currentItem == failed) { unloadFail(186, @"Retry after Back did not reapply the saved history"); return; }
+                    NSString *back = @"current https://reader.invalid/unload-hist-b https://reader.invalid/unload-hist-c https://reader.invalid/unload-hist-d";
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                    unloadWait(^BOOL { return [unloadList(h) isEqual:back]; }, 3, 186,
+                               [@"Retry after Back changed the list: " stringByAppendingString:unloadList(h)], ^{
+                    // Clearing history also forgets the list Retry would reapply.
+                    NSMutableDictionary *flags = [NSMutableDictionary dictionary];
+                    for (BrowserPage *p in pages.allValues) flags[@(p.load)] = @[@(p.historyCleared), @(p.approved)];
+                    web_invalidate_history();
+                    BOOL kept = restored.restoredHistory != nil;
+                    for (BrowserPage *p in pages.allValues) { p.historyCleared = [flags[@(p.load)][0] boolValue]; p.approved = [flags[@(p.load)][1] boolValue]; }
+                    if (kept) { unloadFail(187, @"cleared history kept for Retry"); return; }
                         TransferCenter *center = TransferCenter.shared;
                         for (TransferRecord *r in center.records.copy)
                             if (r.state == DownloadActive) [center cancel:r];
@@ -586,9 +630,13 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                              "speaker only for playing media, also in shadow roots, frames and detached elements; Web Audio noted; the probe reports each veto itself; "
                              "typed, focused, edited, key, cancelled arrow, click, canvas, frame click, frame typing (also after Back), frame edit, frame body handler, "
                              "playing, recently played, shadow-root and declarative shadow media, downloading, beforeunload, unload, body handler, removed-handler, "
-                             "opener, sessionStorage, paused media and PDF pages kept; a followed link is not a click; page script cannot clear a veto");
+                             "opener, sessionStorage, paused media, scrolled frame, javascript: link, pushState and PDF pages kept; a followed link is not a click; "
+                             "Retry also after Back keeps the saved list, and clearing history forgets it; page script cannot clear a veto");
                         done();
                         });
+                    });
+                    });
+                    });
             });
             });
             });

@@ -41,14 +41,17 @@ static NSString *const UnloadLedgerSource =
      "  else setTimeout(() => { if (e.defaultPrevented) mark('keys'); });"
      "}, true);"
     // A click can start a timer or change a counter that only memory holds. It
-    // does not count when the browser followed a link or the page's address
-    // changed within a second, as single-page routers do.
+    // does not count when the browser followed a web link, to another document
+    // or to a fragment of this one. A javascript: link runs page code instead,
+    // and a new address set by the page itself (pushState) may hide new state.
+     "const whole = u => u.split('#')[0];"
      "addEventListener('click', e => {"
      "  if (!e.isTrusted) return;"
      "  const from = location.href;"
      "  const link = (e.composedPath()[0] ?? e.target)?.closest?.('a[href],area[href]');"
      "  setTimeout(() => {"
-     "    if (location.href === from && !(link && !e.defaultPrevented)) mark('click');"
+     "    const followed = link && !e.defaultPrevented && /^https?:$/.test(link.protocol);"
+     "    if (whole(location.href) !== whole(from) || !followed) mark('click');"
      "  }, 1000);"
      "}, true);"
      "let acted = false;"
@@ -143,10 +146,21 @@ static NSString *const UnloadLedgerSource =
      "    }"
      "  return false;"
      "};"
+    // A frame's own scroll position is not part of the saved reading point.
+     "const scrolled = () => {"
+     "  if (scrollX || scrollY) return true;"
+     "  const roots = [document];"
+     "  for (let i = 0; i < roots.length; i++)"
+     "    for (const e of roots[i].querySelectorAll('*')) {"
+     "      if (e.shadowRoot) roots.push(e.shadowRoot);"
+     "      if (e.scrollTop || e.scrollLeft) return true;"
+     "    }"
+     "  return false;"
+     "};"
     // The probe asks each subframe for what only its document shows.
      "if (top !== self) {"
      "  globalThis.unloadFrameReport = () => (fields() ? 64 : 0) | (handlers() ? 1024 : 0) | (holding() ? 128 : 0) |"
-     "    (stored() ? 16384 : 0);"
+     "    (stored() || scrolled() ? 16384 : 0);"
      "  return;"
      "}"
      "const editable = e => !!e && e !== document.body && e !== document.documentElement && (e.isContentEditable ||"

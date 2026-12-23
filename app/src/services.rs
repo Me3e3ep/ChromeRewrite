@@ -72,7 +72,12 @@ pub struct Services {
     keys: Keys,
     // The session key was not available without Keychain UI for a release
     // nobody asked for. No background release tries again in this run.
-    background_blocked: bool,
+    background_blocked: std::cell::Cell<bool>,
+    // The session key from the person's own last Keychain fetch, kept until
+    // live.enc opens with it, so a background release never has to ask.
+    unlocked: std::cell::RefCell<Option<Zeroizing<[u8; 32]>>>,
+    // Navigation checkpoints to drop once live.enc opens.
+    drop_pending: bool,
     /// The launch prompt for `last-session.enc` has not been answered yet.
     holding_last: std::cell::Cell<bool>,
     db: Option<Library>,
@@ -248,7 +253,9 @@ impl Services {
             dir,
             smoke,
             keys: if smoke { Keys::Smoke } else { Keys::Keychain },
-            background_blocked: false,
+            background_blocked: std::cell::Cell::new(false),
+            unlocked: std::cell::RefCell::new(None),
+            drop_pending: false,
             holding_last: Default::default(),
             db,
             policy: MemoryPolicy::new(),
@@ -404,6 +411,11 @@ impl Services {
                 }
             }
         }
+        // The person's own fetch succeeded: background work may use the key.
+        if !quiet {
+            self.background_blocked.set(false);
+            *self.unlocked.borrow_mut() = Some(key.clone());
+        }
         Ok(RecoveryStore::new(path, SessionKey(key)))
     }
     pub fn save(&self, mut windows: Vec<WindowSnapshot>) -> Result<(), &'static str> {
@@ -508,19 +520,41 @@ impl Services {
     }
     fn live(&mut self, create: bool) -> Result<&mut RecoveryStore<SessionKey>, &'static str> {
         if self.live.is_none() {
-            self.live = Some(self.store("live.enc", create)?);
+            let store = match self.unlocked_live() {
+                Some(store) => store,
+                None => self.store("live.enc", create)?,
+            };
+            self.open_live(store);
         }
         self.live.as_mut().ok_or("Recovery unavailable.")
+    }
+    // live.enc with the key the person's own fetch returned, without asking again.
+    fn unlocked_live(&self) -> Option<RecoveryStore<SessionKey>> {
+        let path = self.dir.as_ref()?.join("live.enc");
+        let key = self.unlocked.borrow_mut().take()?;
+        Some(RecoveryStore::new(path, SessionKey(key)))
+    }
+    fn open_live(&mut self, store: RecoveryStore<SessionKey>) {
+        *self.unlocked.borrow_mut() = None;
+        let store = self.live.insert(store);
+        // Before this run saves any checkpoint of its own.
+        if std::mem::take(&mut self.drop_pending) {
+            let _ = store.clear_navigation();
+        }
     }
     // live.enc for work nobody asked for, such as an idle release. It never
     // shows Keychain UI. If the key needs it, the answer is remembered for the
     // run, so later tabs and back-offs do not ask again, and pages stay loaded.
     // A store opened meanwhile for the person's own action is used as is.
     fn live_background(&mut self) -> Option<&mut RecoveryStore<SessionKey>> {
-        if self.live.is_none() && !self.background_blocked {
-            match self.store_with("live.enc", true, true) {
-                Ok(store) => self.live = Some(store),
-                Err(_) => self.background_blocked = true,
+        if self.live.is_none() {
+            if let Some(store) = self.unlocked_live() {
+                self.open_live(store);
+            } else if !self.background_blocked.get() {
+                match self.store_with("live.enc", true, true) {
+                    Ok(store) => self.open_live(store),
+                    Err(_) => self.background_blocked.set(true),
+                }
             }
         }
         self.live.as_mut()
@@ -532,15 +566,18 @@ impl Services {
     /// Remove every WebKit navigation checkpoint, at launch and on a normal
     /// quit. No later run reads them, and they would otherwise pile up in
     /// live.enc. PDF positions, drafts and window snapshots stay. Never shows
-    /// Keychain UI; if the key is not available, nothing changes.
+    /// Keychain UI; if the key is not available, they go once live.enc opens.
     pub fn drop_navigation(&mut self) {
         let exists = self
             .dir
             .as_ref()
             .is_some_and(|d| d.join("live.enc").try_exists().unwrap_or(false));
         if exists {
-            if let Some(store) = self.live_background() {
-                let _ = store.clear_navigation();
+            match self.live_background() {
+                Some(store) => {
+                    let _ = store.clear_navigation();
+                }
+                None => self.drop_pending = true,
             }
         }
     }
@@ -1034,6 +1071,62 @@ mod tests {
         assert!(s.background_ready());
         assert!(s.save_web(&key, rev, &web_state()));
         assert_eq!((quiet.get(), asked.get()), (1, 1));
+    }
+
+    #[test]
+    fn a_granted_key_ends_the_block_and_drops_old_checkpoints() {
+        use std::{cell::Cell, rc::Rc};
+        let mut s = Services::new(true);
+        // An earlier run left a checkpoint.
+        s.keys = Keys::Fake(Rc::new(|_, _, key: &mut [u8; 32]| {
+            key.fill(7);
+            true
+        }));
+        let (key, rev) = (web_key(1), contracts::Revision(0));
+        assert!(s.save_web(&key, rev, &web_state()));
+        s.draft(chat(), Some("kept draft")).unwrap();
+        s.live = None;
+        // This run starts with a key that needs Keychain UI.
+        let (quiet, asked) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let (q, a) = (quiet.clone(), asked.clone());
+        s.keys = Keys::Fake(Rc::new(move |_, silent, key: &mut [u8; 32]| {
+            if silent {
+                q.set(q.get() + 1);
+                return false;
+            }
+            a.set(a.get() + 1);
+            key.fill(7);
+            true
+        }));
+        s.drop_navigation();
+        assert!(!s.background_ready());
+        assert_eq!((quiet.get(), asked.get()), (1, 0));
+        // The person allows access for another store, as the restore prompt does.
+        s.store(LAST_SESSION, true).unwrap();
+        assert_eq!(asked.get(), 1);
+        // Background work now opens live.enc with that key, asks nothing,
+        // and first drops the old checkpoint.
+        assert!(s.background_ready());
+        assert_eq!((quiet.get(), asked.get()), (1, 1));
+        assert!(s
+            .live(false)
+            .unwrap()
+            .restore_navigation(&key, rev)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            s.draft(chat(), None).unwrap().as_deref(),
+            Some("kept draft")
+        );
+        // Checkpoints of this run stay.
+        assert!(s.save_web(&key, rev, &web_state()));
+        s.live = None;
+        assert!(s
+            .live(false)
+            .unwrap()
+            .restore_navigation(&key, rev)
+            .unwrap()
+            .is_some());
     }
 
     #[test]

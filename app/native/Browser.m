@@ -249,12 +249,20 @@ static BOOL ignoredFailure(NSError *error) {
     if (!overlay || ![self.view isKindOfClass:WKWebView.class]) return;
     WKWebView *web = (WKWebView *)self.view;
     // A reopened unloaded tab that failed to load keeps its Back and Forward
-    // entries: a plain load would replace the forward list.
+    // entries: a plain load would replace the forward list. After Back or
+    // Forward failed too, go to that entry of the saved list, wherever
+    // WebKit left its current item.
     if (@available(macOS 12.0, *)) {
         NSArray *saved = self.restoredHistory;
-        if (overlay.beforeCommit && [saved.firstObject isEqual:overlay.failedURL.absoluteString]) {
+        NSString *failed = overlay.failedURL.absoluteString;
+        if (overlay.beforeCommit && saved && failed) {
             web.interactionState = saved.lastObject;
-            return;
+            if ([saved.firstObject isEqual:failed]) return;
+            for (WKBackForwardListItem *item in web.backForwardList.backList.reverseObjectEnumerator)
+                if ([item.URL.absoluteString isEqual:failed]) { [web goToBackForwardListItem:item]; return; }
+            for (WKBackForwardListItem *item in web.backForwardList.forwardList)
+                if ([item.URL.absoluteString isEqual:failed]) { [web goToBackForwardListItem:item]; return; }
+            // A new address typed after the failure: load it after the saved current entry.
         }
     }
     if (overlay.beforeCommit && overlay.failedURL) [web loadRequest:[NSURLRequest requestWithURL:overlay.failedURL]];
@@ -330,6 +338,8 @@ void web_invalidate_history(void) {
     for (BrowserPage *page in pages.allValues) {
         page.historyCleared = YES;
         page.approved = NO;
+        // Retry must not bring the cleared list back.
+        page.restoredHistory = nil;
     }
 }
 void web_stage_history(uint64_t tab, const char *url, const uint8_t *bytes, size_t length) {
