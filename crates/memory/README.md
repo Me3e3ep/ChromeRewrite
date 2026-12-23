@@ -26,5 +26,16 @@ then one every 5 seconds while pressure lasts, as Chrome does on macOS.
 Busy and visible pages never qualify, each page is offered once per episode,
 and Normal ends the episode. The same save and release checks apply.
 
+Web pages come in two release classes. `Signals` decodes the native
+probe's bit set: `ANSWERED` must be set, and any other bit except `PASSIVE`
+keeps the page, as does an unknown bit. Passive pages follow the rules
+above. Untouched script pages (`ReleaseClass::Untouched`) are released only
+through the urgent slot under pressure, after `untouched_urgent_due`
+confirms they have been hidden longer than both the pressure wait and
+`UNTOUCHED_URGENT_MIN` (10 minutes), or without pressure after
+`UNTOUCHED_IDLE_THRESHOLD`, which is None (off). They also stay loaded for
+`AUDIO_GRACE` (60 s) after the last observation that reported playback.
+Recheck `untouched_due` when the asynchronous probe returns.
+
 Run `cargo test -p memory` and
 `cargo clippy -p memory --all-targets -- -D warnings`.

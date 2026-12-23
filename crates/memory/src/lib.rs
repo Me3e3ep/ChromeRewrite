@@ -10,6 +10,83 @@ pub const IDLE_THRESHOLD: Duration = Duration::from_secs(300);
 /// While memory pressure lasts, release at most one more page this often.
 /// Chrome's urgent discarding on macOS uses the same 5 s cadence.
 pub const URGENT_INTERVAL: Duration = Duration::from_secs(5);
+/// Untouched script pages are released under memory pressure only after
+/// they have been hidden this long, as Chrome protects recently hidden tabs
+/// from urgent discards (`kNonVisiblePagesUrgentProtectionTime`).
+pub const UNTOUCHED_URGENT_MIN: Duration = Duration::from_secs(600);
+/// Proactive release of untouched script pages without memory pressure.
+/// Off by default. Chrome Memory Saver waits 2 to 6 hours.
+pub const UNTOUCHED_IDLE_THRESHOLD: Option<Duration> = None;
+/// An untouched page stays loaded this long after it was last seen playing,
+/// like Chrome's `kTabAudioProtectionTime`.
+pub const AUDIO_GRACE: Duration = Duration::from_secs(60);
+
+/// Bits reported by the native web probe. Each bit other than `ANSWERED`
+/// and `PASSIVE` is a reason to keep the page, after Chromium's
+/// `CannotDiscardReason`.
+pub mod signal {
+    /// The probe completed. Without it nothing is known and the page stays.
+    pub const ANSWERED: u32 = 1 << 0;
+    /// The passive-page check passed: no script, form, media or frame ever.
+    pub const PASSIVE: u32 = 1 << 1;
+    /// A trusted edit in any frame: beforeinput, input, change, paste, drop,
+    /// cut, submit or composition.
+    pub const INPUT: u32 = 1 << 2;
+    /// A trusted key press other than scrolling, navigation or a shortcut.
+    pub const KEYS: u32 = 1 << 3;
+    /// A trusted click inside a subframe, whose state cannot be inspected.
+    pub const FRAME_CLICK: u32 = 1 << 4;
+    /// An editable element or a frame has focus.
+    pub const FOCUS: u32 = 1 << 5;
+    /// A form field differs from its default value, or files were chosen.
+    pub const EDITED: u32 = 1 << 6;
+    /// Media or Web Audio is playing or played within `AUDIO_GRACE`.
+    pub const MEDIA: u32 = 1 << 7;
+    /// Camera or microphone capture.
+    pub const CAPTURE: u32 = 1 << 8;
+    /// A download or upload this page started is unfinished.
+    pub const TRANSFER: u32 = 1 << 9;
+    /// A beforeunload handler asks to keep the page.
+    pub const BEFOREUNLOAD: u32 = 1 << 10;
+    pub const FULLSCREEN: u32 = 1 << 11;
+    pub const PICTURE_IN_PICTURE: u32 = 1 << 12;
+    /// A window.open child or opener that still references the other page.
+    pub const RELATED: u32 = 1 << 13;
+    /// The reading position cannot be restored: a selection, design mode, a
+    /// scrolled inner element, an unfinished load or a changed address.
+    pub const UNRESTORABLE: u32 = 1 << 14;
+    /// Every bit this version understands. Any other bit keeps the page.
+    pub const KNOWN: u32 = (1 << 15) - 1;
+}
+
+/// Which rules made a web page releasable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseClass {
+    /// No script, form, media or frame ever. Released after `IDLE_THRESHOLD`.
+    Passive,
+    /// Scripts allowed, but no signal that could hold work or playback.
+    /// Released only under memory pressure or after `UNTOUCHED_IDLE_THRESHOLD`.
+    Untouched,
+}
+
+/// One probe's answer. A missing answer or an unknown bit keeps the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Signals(pub u32);
+
+impl Signals {
+    pub fn class(self) -> Option<ReleaseClass> {
+        let Self(bits) = self;
+        let keep = signal::KNOWN & !(signal::ANSWERED | signal::PASSIVE);
+        if bits & signal::ANSWERED == 0 || bits & !signal::KNOWN != 0 || bits & keep != 0 {
+            return None;
+        }
+        Some(if bits & signal::PASSIVE != 0 {
+            ReleaseClass::Passive
+        } else {
+            ReleaseClass::Untouched
+        })
+    }
+}
 
 /// The system memory-pressure level, as reported by a dispatch source.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -46,21 +123,81 @@ struct Entry {
     page: PageKey,
     away_since: Option<Duration>,
     busy: bool,
+    // Last observation that reported playback, for `AUDIO_GRACE`.
+    audible_at: Option<Duration>,
 }
 
 /// One entry per tab. B must forget the old page on navigation or close and
 /// discard stale engine events before forwarding observations.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct MemoryPolicy {
     pages: HashMap<TabId, Entry>,
     pressure: Pressure,
     urgent_due: Option<Duration>,
     tried: HashSet<PageKey>,
+    untouched_idle: Option<Duration>,
+}
+
+impl Default for MemoryPolicy {
+    fn default() -> Self {
+        Self {
+            pages: HashMap::new(),
+            pressure: Pressure::Normal,
+            urgent_due: None,
+            tried: HashSet::new(),
+            untouched_idle: UNTOUCHED_IDLE_THRESHOLD,
+        }
+    }
 }
 
 impl MemoryPolicy {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Override `UNTOUCHED_IDLE_THRESHOLD`, for tests and experiments.
+    pub fn set_untouched_idle(&mut self, threshold: Option<Duration>) {
+        self.untouched_idle = threshold;
+    }
+
+    // How long this exact page has been hidden and idle, outside the audio
+    // grace period. None for visible, busy, unknown or replaced pages.
+    fn untouched_hidden(&self, page: &PageKey, now: Duration) -> Option<Duration> {
+        let entry = self.pages.get(&page.tab)?;
+        if entry.page != *page
+            || entry.busy
+            || entry
+                .audible_at
+                .is_some_and(|at| now.saturating_sub(at) <= AUDIO_GRACE)
+        {
+            return None;
+        }
+        now.checked_sub(entry.away_since?)
+    }
+
+    /// Whether the urgent release now being offered may treat this page as
+    /// an untouched script page: pressure lasts and the page has been hidden
+    /// longer than both the pressure wait and `UNTOUCHED_URGENT_MIN`.
+    pub fn untouched_urgent_due(&self, page: &PageKey, now: Duration) -> bool {
+        self.pressure != Pressure::Normal
+            && self
+                .untouched_hidden(page, now)
+                .is_some_and(|hidden| hidden > self.pressure.threshold().max(UNTOUCHED_URGENT_MIN))
+    }
+
+    /// Whether a normal idle release may treat this page as untouched.
+    /// Never while `UNTOUCHED_IDLE_THRESHOLD` is None.
+    pub fn untouched_idle_due(&self, page: &PageKey, now: Duration) -> bool {
+        self.untouched_idle.is_some_and(|threshold| {
+            self.untouched_hidden(page, now)
+                .is_some_and(|hidden| hidden > threshold)
+        })
+    }
+
+    /// Whether an untouched page may still be released when its probe
+    /// returns. Pressure may have ended in the meantime.
+    pub fn untouched_due(&self, page: &PageKey, now: Duration) -> bool {
+        self.untouched_urgent_due(page, now) || self.untouched_idle_due(page, now)
     }
 
     /// Idle, hidden pages away for strictly longer than `threshold`, longest
@@ -124,17 +261,18 @@ impl MemoryPolicy {
 
 impl IdlePolicy for MemoryPolicy {
     fn observe(&mut self, now: Duration, page: &PageKey, visible: bool, activity: &Activity) {
-        let entry = self.pages.entry(page.tab).or_insert_with(|| Entry {
+        let fresh = || Entry {
             page: page.clone(),
             away_since: None,
             busy: false,
-        });
+            audible_at: None,
+        };
+        let entry = self.pages.entry(page.tab).or_insert_with(fresh);
         if entry.page != *page {
-            *entry = Entry {
-                page: page.clone(),
-                away_since: None,
-                busy: false,
-            };
+            *entry = fresh();
+        }
+        if activity.playing {
+            entry.audible_at = Some(now);
         }
         if visible {
             entry.away_since = None;
