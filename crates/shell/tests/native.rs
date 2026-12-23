@@ -46,6 +46,62 @@ fn native_library_windows() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+// Typed address classification and search encoding (Foundation only).
+#[cfg(target_os = "macos")]
+#[test]
+fn native_typed_input() {
+    let dir = std::env::temp_dir().join(format!("shell-typed-input-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("typed-input");
+    assert!(std::process::Command::new("xcrun")
+        .args([
+            "clang",
+            "-fobjc-arc",
+            "-fblocks",
+            "-Werror",
+            "-framework",
+            "Foundation"
+        ])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native/typed_input.m"
+        ))
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new(exe).status().unwrap().success());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+// Find bar count, icons and per-tab state, and the "Not secure" chip.
+#[cfg(target_os = "macos")]
+#[test]
+fn native_find_bar_and_security_chip() {
+    let _appkit_guard = APPKIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("shell-find-bar-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("find-bar");
+    assert!(std::process::Command::new("xcrun")
+        .args(["clang", "-fobjc-arc", "-fblocks", "-framework", "AppKit"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native/find_bar.m"
+        ))
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .unwrap()
+        .success());
+    let mut run = std::process::Command::new(exe);
+    if let Some(previews) = std::env::var_os("SHELL_PREVIEW_DIR") {
+        run.env("SHELL_PREVIEW_DIR", previews);
+    }
+    assert!(run.status().unwrap().success());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn native_tab_search() {
