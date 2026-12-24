@@ -12,6 +12,7 @@
 #import "MainMenu.h"
 #import "QuitGuard.h"
 #import "TypedInput.h"
+#import "UserAgent.h"
 
 // Mirror recovery::ReadingPosition.
 typedef struct {
@@ -129,6 +130,7 @@ static BOOL ignoredFailure(NSError *error);
 #import "Transfers.h"
 #import "PageCommands.h"
 #import "Links.h"
+#import "SignInPolicy.h"
 
 @implementation BrowserPage
 - (void)popoverDidClose:(NSNotification *)note {
@@ -163,6 +165,7 @@ static BOOL ignoredFailure(NSError *error);
         return;
     }
     if ([keyPath isEqual:@"URL"]) {
+        SignInNoticeUpdate(web);
         [self.sitePopup close];
         self.generation++;
         [self stopBackup];
@@ -349,6 +352,7 @@ static BOOL ignoredFailure(NSError *error) {
         self.finished) self.unsafeNavigation = YES;
     if (TransferDecideAction(self, action, decide)) return;
     if (LinkDecideAction(self, action, decide)) return;
+    if (SignInAllowsAction(action)) { decide(WKNavigationActionPolicyAllow); return; }
     NSString *scheme = action.request.URL.scheme.lowercaseString;
     BOOL ok = [@[@"http", @"https", @"about"] containsObject:scheme];
     if (ok && !action.targetFrame) {
@@ -475,6 +479,7 @@ void page_open(uint64_t tab, uint64_t load, const char *raw) {
     WKWebViewConfiguration *config = linkPending;
     if (!config) {
         config = [WKWebViewConfiguration new];
+        config.applicationNameForUserAgent = BrowserUserAgentName();
         if (smoke) config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
         [config.userContentController addUserScript:passiveScript];
         installTabMove(config.userContentController);
