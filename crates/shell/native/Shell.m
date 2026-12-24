@@ -219,6 +219,8 @@ static void throbberArc(NSTimeInterval elapsed, CGFloat *start, CGFloat *end) {
 // and restarts when a window with a throbber becomes visible again.
 @interface TabThrobber : NSView
 @property(nonatomic) NSTimeInterval startedAt;
+// Seconds of spinning so far, which alone decide the arc that is drawn.
+@property(nonatomic,readonly) NSTimeInterval elapsed;
 @end
 static NSHashTable<TabThrobber *> *liveThrobbers;
 static NSTimer *throbberTimer;
@@ -226,6 +228,7 @@ static BOOL reduceMotion(void) { return NSWorkspace.sharedWorkspace.accessibilit
 @implementation TabThrobber
 -(BOOL)isFlipped { return YES; }
 -(NSView *)hitTest:(NSPoint)point { return nil; }
+-(NSTimeInterval)elapsed { return NSProcessInfo.processInfo.systemUptime-self.startedAt; }
 -(BOOL)onScreen {
     return self.window && (self.window.occlusionState & NSWindowOcclusionStateVisible) && !self.hiddenOrHasHiddenAncestor;
 }
@@ -259,7 +262,7 @@ static BOOL reduceMotion(void) { return NSWorkspace.sharedWorkspace.accessibilit
 }
 -(void)drawRect:(NSRect)dirty {
     CGFloat start=270, end=540;
-    if (!reduceMotion()) throbberArc(NSProcessInfo.processInfo.systemUptime-self.startedAt,&start,&end);
+    if (!reduceMotion()) throbberArc(self.elapsed,&start,&end);
     NSRect r=NSInsetRect(self.bounds,1,1);
     NSBezierPath *arc=[NSBezierPath bezierPath];
     // A flipped view turns increasing angles clockwise, matching Skia.

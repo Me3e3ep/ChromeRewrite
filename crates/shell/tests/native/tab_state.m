@@ -15,6 +15,16 @@ static BOOL reduced;
 @implementation NSWorkspace (TabStateMotion)
 -(BOOL)tabStateReducedMotion { return reduced; }
 @end
+// The arc is a few pixels long for part of every cycle, so checking it at
+// whatever moment the test gets there passes or fails with the machine's
+// load. Pixel checks draw it at a chosen time instead.
+static NSTimeInterval spun;
+@interface TabThrobber (TabStateClock)
+-(NSTimeInterval)tabStateElapsed;
+@end
+@implementation TabThrobber (TabStateClock)
+-(NSTimeInterval)tabStateElapsed { return spun; }
+@end
 static void spin(double seconds) { [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:seconds]]; }
 static NSString *tab(int id, NSString *title, NSString *state) {
     NSString *line=[NSString stringWithFormat:@"%d|%@|%@||||0",id,encode(title),encode([NSString stringWithFormat:@"https://site%d.example.test/",id])];
@@ -191,14 +201,36 @@ int main(void) {
     spin(0.3);
     // The timer runs exactly while the window is on screen.
     assert(!!throbberTimer==!!(window.occlusionState & NSWindowOcclusionStateVisible));
-    rep=render(reading);
-    NSRect icon=reading.iconRect;
-    BOOL (^blue)(NSColor *)=^BOOL(NSColor *c) { return c.blueComponent>0.75 && c.redComponent<0.7; };
-    assert(pixels(rep,reading,icon,blue)>10);
-    // The arc moves between frames.
     TabThrobber *throbber=reading.throbber;
-    NSBitmapImageRep *a=render(throbber); spin(0.25); NSBitmapImageRep *b=render(throbber);
-    assert(![[a representationUsingType:NSBitmapImageFileTypePNG properties:@{}] isEqual:[b representationUsingType:NSBitmapImageFileTypePNG properties:@{}]]);
+    NSRect icon=reading.iconRect;
+    // Real time moves the arc on.
+    NSTimeInterval early=throbber.elapsed;
+    assert(early>0);
+    spin(0.05);
+    assert(throbber.elapsed>=early+0.04);
+    Method clock=class_getInstanceMethod(TabThrobber.class,@selector(elapsed));
+    Method fixed=class_getInstanceMethod(TabThrobber.class,@selector(tabStateElapsed));
+    method_exchangeImplementations(clock,fixed);
+    NSBitmapImageRep *(^frame)(NSTimeInterval)=^NSBitmapImageRep *(NSTimeInterval t) {
+        spun=t; [throbber setNeedsDisplay:YES]; return render(reading);
+    };
+    // Any pixel the arc touches, including its soft edges. On a display at 1x
+    // almost all of a 2-point stroke is soft edge.
+    BOOL (^inked)(NSColor *)=^BOOL(NSColor *c) { return c.alphaComponent>0.3 && c.blueComponent>c.redComponent+0.15; };
+    // The arc is fully drawn out at the end of the first phase and at its
+    // shortest a phase later.
+    const NSTimeInterval phase=2.0/3.0;
+    NSUInteger full=pixels(frame(phase),reading,icon,inked), least=pixels(frame(2*phase-0.001),reading,icon,inked);
+    assert(full>150 && least>0 && least<full/2);
+    // It is somewhere else, or another length, in each frame of a cycle.
+    NSMutableSet *drawn=[NSMutableSet set];
+    for (int i=0;i<8;i++) {
+        rep=frame(i*phase/4);
+        assert(pixels(rep,reading,icon,inked)>0);
+        [drawn addObject:[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}]];
+    }
+    assert(drawn.count==8);
+    frame(phase);
     // The discard ring draws outside the shrunken favicon.
     rep=render(notes);
     BOOL (^gray)(NSColor *)=^BOOL(NSColor *c) { return c.brightnessComponent>0.45 && fabs(c.redComponent-c.blueComponent)<0.1; };
@@ -207,6 +239,7 @@ int main(void) {
     rep=render(problems);
     assert(pixels(rep,problems,audio,^BOOL(NSColor *c) { return c.brightnessComponent>0.7; })>6);
     save(shell,@"tab-states.png");
+    method_exchangeImplementations(clock,fixed);
 
     [shell apply:@[@"S",@"1",@"3",tab(3,@"Lecture",@"r"),tab(1,@"Reading",@"r"),tab(2,@"Timer 2",@"r"),tab(4,@"Problems",@"r")]];
     assert(!reading.loading && !reading.throbber && !throbber.superview);
@@ -218,7 +251,7 @@ int main(void) {
     reduced=YES;
     [shell apply:@[@"S",@"1",@"3",tab(3,@"Lecture",@"r"),tab(1,@"Reading",@"l"),tab(2,@"Timer 2",@"r"),tab(4,@"Problems",@"r")]];
     assert(reading.throbber && !throbberTimer);
-    assert(pixels(render(reading),reading,reading.iconRect,blue)>10);
+    assert(pixels(render(reading),reading,reading.iconRect,inked)>150);
     reduced=NO;
 
     // Closing a tab keeps the remaining buttons.
