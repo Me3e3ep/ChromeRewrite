@@ -124,6 +124,15 @@ static void startNavigation(ShellView *shell) {
     navigate(shell, [fixtureBase stringByAppendingString:@"/a"]);
 }
 
+// This tab came from another origin, so the idle check must not even ask it.
+// Step 13 is about restoring the list, so the rule is then lifted for the page.
+static BOOL idleKeepsMixedOrigins(BrowserPage *page) {
+    command(@"simulate-idle");
+    BOOL kept = page.visitedOthers && page.probe != page.generation;
+    page.visitedOthers = NO;
+    return kept;
+}
+
 static BOOL startNavigationOnce(void) {
     static BOOL started;
     ShellView *shell = (ShellView *)windows.allValues.firstObject.contentView;
@@ -258,6 +267,7 @@ static void checkNavigation(BrowserPage *page) {
             NSString *select = control(@"select");
             navLoad = page.load; navTest = 20;
             command([@"new\t" stringByAppendingString:shell.wid]);
+            REQUIRE(idleKeepsMixedOrigins(page), 48);
             command(@"simulate-idle");
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
                 REQUIRE(!pages[@(navLoad)], 48);
@@ -268,6 +278,7 @@ static void checkNavigation(BrowserPage *page) {
         unloadedSelection = control(@"select");
         navLoad = page.load; navTest = 19;
         command([@"new\t" stringByAppendingString:shell.wid]);
+        REQUIRE(idleKeepsMixedOrigins(page), 48);
         command(@"simulate-idle");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
             REQUIRE(!pages[@(navLoad)], 48);

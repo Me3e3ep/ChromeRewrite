@@ -92,7 +92,12 @@ void user_notice(const char *message) {
 @property BOOL parkedAutoScales;
 @property(nonatomic, strong) NSNumber *passiveDocument;
 @property(nonatomic, copy) NSString *backupChat, *backupAccount, *lastBackup;
-@property BOOL saving, finished, unsafeNavigation, pendingUnsafe, committed, approved;
+@property BOOL saving, finished, unsafeNavigation, pendingUnsafe, actionUnsafe, committed, approved;
+// Closing the view drops its session storage for every origin it showed, and a
+// page can read only its own. visitedOthers is set for good once there is more
+// than the first origin.
+@property(nonatomic, copy) NSString *storageOrigin;
+@property BOOL visitedOthers;
 @property(nonatomic, strong) ErrorPage *errorPage;
 @property uint64_t probe, approvedGeneration;
 - (void)stopBackup;
@@ -219,6 +224,19 @@ static BOOL ignoredFailure(NSError *error);
 - (void)webView:(WKWebView *)web didReceiveServerRedirectForProvisionalNavigation:(WKNavigation *)navigation {
     if (navigation == self.fallbackNavigation) [self dropFallback];
 }
+- (void)sawOrigin:(NSURL *)url {
+    NSString *scheme = url.scheme.lowercaseString;
+    NSNumber *port = url.port ?: [scheme isEqual:@"https"] ? @443 : [scheme isEqual:@"http"] ? @80 : @0;
+    NSString *origin = [NSString stringWithFormat:@"%@://%@:%@", scheme, url.host.lowercaseString, port];
+    if (!self.storageOrigin) self.storageOrigin = origin;
+    else if (![origin isEqual:self.storageOrigin]) self.visitedOthers = YES;
+}
+// Called once per navigation, after its first action was allowed. Redirects
+// bring further actions, such as the GET after a POST, and do not count: a
+// navigation that starts as a GET stays one.
+- (void)webView:(WKWebView *)web didStartProvisionalNavigation:(WKNavigation *)navigation {
+    self.pendingUnsafe = self.actionUnsafe;
+}
 - (void)webView:(WKWebView *)web didCommitNavigation:(WKNavigation *)navigation {
     [self dropFallback];
     [self forgetDowngrade];
@@ -234,6 +252,7 @@ static BOOL ignoredFailure(NSError *error);
     self.unsafeNavigation = self.pendingUnsafe;
     self.pendingUnsafe = NO;
     self.committed = YES;
+    [self sawOrigin:web.URL];
     [self hideError];
     [self stopBackup];
     self.playing = self.streaming = NO;
@@ -349,8 +368,10 @@ static BOOL ignoredFailure(NSError *error) {
 - (void)webView:(WKWebView *)web decidePolicyForNavigationAction:(WKNavigationAction *)action
   decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
     // The document this navigation commits starts with its own safety. See didCommit.
-    if (action.targetFrame.mainFrame) self.pendingUnsafe = ![action.request.HTTPMethod isEqual:@"GET"] ||
+    if (action.targetFrame.mainFrame) self.actionUnsafe = ![action.request.HTTPMethod isEqual:@"GET"] ||
         action.request.HTTPBody || action.request.HTTPBodyStream || action.shouldPerformDownload;
+    // A frame has storage of its own. about: frames share their parent's.
+    else if (action.targetFrame && LinkWebURL(action.request.URL)) [self sawOrigin:action.request.URL];
 
     self.generation++;
     if (!action.targetFrame.mainFrame || ![action.request.HTTPMethod isEqual:@"GET"] ||
@@ -517,6 +538,11 @@ void page_open(uint64_t tab, uint64_t load, const char *raw) {
     page.observingLoading = YES;
     loadingObservers++;
     FullscreenAttach(page, web);
+    // A window.open child starts with a copy of its opener's session storage.
+    if (linkPending) {
+        page.storageOrigin = linkPendingOpener.storageOrigin;
+        page.visitedOthers = linkPendingOpener.visitedOthers;
+    }
     // WebKit loads the window.open request into the view it receives.
     if (LinkAdopt(page, web)) return;
     if (restoreHistory(page, web, text)) return;
@@ -658,7 +684,7 @@ static NSData *sessionHistory(WKWebView *web) API_AVAILABLE(macos(12.0)) {
 static BOOL canProbe(BrowserPage *page, uint64_t generation) {
     if (!page || page.historyCleared || pages[@(page.load)] != page || page.generation != generation ||
         ![page.view isKindOfClass:WKWebView.class] || page.view.superview || page.errorPage ||
-        page.unsafeNavigation || !page.finished || page.saving || page.backupChat ||
+        page.unsafeNavigation || page.visitedOthers || !page.finished || page.saving || page.backupChat ||
         page_activity(page.load) || LinkRelated(page) || FullscreenProtects(page)) return NO;
     // Reloading would lose the pinch and the sideways position.
     if (PagePinched(page)) return NO;
