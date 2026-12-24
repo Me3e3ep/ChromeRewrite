@@ -2292,8 +2292,9 @@ static void checkPDF(ShellView *shell, NSView *original) {
     // Offers to restore the windows saved at the last quit, or opens a window.
     command(smoke ? @"window" : @"launch");
     if (smoke) {
-        // A cap on the whole run, which the tab data stage made longer.
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 75*NSEC_PER_SEC),dispatch_get_main_queue(), ^{
+        // A cap on the whole run: about 50 s with the unload and tab data
+        // stages, which need about 35 s of it.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60*NSEC_PER_SEC),dispatch_get_main_queue(), ^{
             fprintf(stderr,"Timed out waiting for WebKit\n"); finishSmoke(1);
         });
         WKWebViewConfiguration *config = [WKWebViewConfiguration new];

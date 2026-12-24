@@ -213,9 +213,20 @@ static NSString *unloadReleased(NSArray<NSString *> *kept, NSDictionary *opened)
 // Open each named page in its own tab, run its interaction while it is shown,
 // and record its tab ID and page.
 typedef void (^UnloadStep)(BrowserPage *page, WKWebView *web, dispatch_block_t next);
+// Pages with no interaction and no media load side by side, waited for at
+// the end; the rest one at a time.
+static NSMutableArray<BrowserPage *> *unloadLoading;
 static void unloadOpen(ShellView *shell, NSArray<NSString *> *names, NSDictionary<NSString *, UnloadStep> *steps,
                        NSMutableDictionary *opened, dispatch_block_t then) {
-    if (!names.count) { then(); return; }
+    if (!names.count) {
+        NSArray<BrowserPage *> *loading = unloadLoading ?: @[];
+        unloadLoading = nil;
+        unloadWait(^BOOL {
+            for (BrowserPage *page in loading) if (!page.finished || ((WKWebView *)page.view).loading) return NO;
+            return YES;
+        }, 10, 141, @"background pages did not load", then);
+        return;
+    }
     NSString *name = names.firstObject;
     NSArray *rest = [names subarrayWithRange:NSMakeRange(1, names.count - 1)];
     command([@"new\t" stringByAppendingString:shell.wid]);
@@ -227,6 +238,14 @@ static void unloadOpen(ShellView *shell, NSArray<NSString *> *names, NSDictionar
     BrowserPage *page = unloadShown(shell);
     WKWebView *web = (WKWebView *)page.view;
     if (![web isKindOfClass:WKWebView.class]) { unloadFail(140, name); return; }
+    BOOL media = [name containsString:@"media"] || [name containsString:@"video"] || [name containsString:@"audio"] ||
+                 [name containsString:@"play"] || [name isEqual:@"paused"] || [name isEqual:@"download"];
+    if (!steps[name] && !media) {
+        opened[name] = @[tab, page];
+        [unloadLoading ?: (unloadLoading = [NSMutableArray array]) addObject:page];
+        unloadOpen(shell, rest, steps, opened, then);
+        return;
+    }
     unloadWait(^BOOL { return page.finished && !web.loading; }, 5, 141, [name stringByAppendingString:@" did not load"], ^{
         opened[name] = @[tab, page];
         dispatch_block_t next = ^{ unloadOpen(shell, rest, steps, opened, then); };
@@ -507,7 +526,7 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                 webkitPlaying = state == WKMediaPlaybackStatePlaying;
                 sampleMedia(page, nil);
             }];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
                 if (!webkitPlaying) { unloadFail(159, @"WebKit no longer reports unplayed media as playing; revisit F01"); return; }
                 if (page.playing || (page_activity(page.load) & 1)) { unloadFail(160, @"speaker for media that never played"); return; }
                 next();
@@ -634,14 +653,14 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
         BrowserPage *read = opened[@"read"][1];
         // The normal five-minute rule still releases only passive pages.
         command(@"simulate-idle");
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
             if (pages[@(read.load)] != read) { unloadFail(149, @"scripted page released by the five-minute rule"); return; }
             unloadProbeBits(bits.allKeys, bits, opened, ^{ unloadRaces(@[@"race-frame", @"race-nav", @"race-edit", @"race-media", @"race-shadow", @"race-nested", @"race-pinch"], opened, ^{
             BrowserPage *hist = opened[@"hist-a"][1], *unplayed = opened[@"unplayed"][1];
             // Memory Saver, at normal pressure. Nine minutes hidden: too early.
             command(@"smoke-clock\t540");
             command(@"idle");
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
             if (pages[@(read.load)] != read || pages[@(hist.load)] != hist || pages[@(unplayed.load)] != unplayed) {
                 unloadFail(175, @"untouched page released before ten minutes"); return;
             }
@@ -656,7 +675,7 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
             smokeOffline = YES;
             command(@"smoke-clock\t800");
             unloadIdle(20, ^{
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
             smokeOffline = NO;
             if (pages[@(read.load)] != read || pages[@(hist.load)] != hist || pages[@(unplayed.load)] != unplayed) {
                 unloadFail(177, @"untouched page released while offline"); return;
@@ -675,7 +694,7 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                 if (pages[@(p.load)] == p) { unloadFail(193, [name stringByAppendingString:@" with tab data kept"]); return; }
                 if (!tabData[@(p.tab)].items.count) { unloadFail(193, [name stringByAppendingString:@" released without its tab data"]); return; }
             }
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
             if (pages[@(hist.load)] != hist) { unloadFail(176, @"page shown and hidden during its probe was released"); return; }
             NSString *lost = unloadReleased(kept, opened);
             if (lost) { unloadFail(151, [lost stringByAppendingString:@" was released"]); return; }
@@ -684,7 +703,7 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
             command(@"smoke-clock\t1500");
             unloadIdle(25, ^{
             unloadWait(^BOOL { return !pages[@(hist.load)]; }, 5, 150, @"untouched history page kept at normal pressure", ^{
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
                 command(@"smoke-clock\t0");
                 NSString *lost = unloadReleased(kept, opened);
                 if (lost) { unloadFail(151, [lost stringByAppendingString:@" was released"]); return; }
@@ -760,7 +779,7 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                     WKBackForwardListItem *before = h.backForwardList.currentItem;
                     page_control(restored.load, 0);
                     if (h.backForwardList.currentItem == before) { unloadFail(181, @"Retry did not reapply the saved history"); return; }
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
                     unloadWait(^BOOL { return [unloadList(h) isEqual:unloadHistory]; }, 3, 181,
                                [@"Retry changed the back and forward list: " stringByAppendingString:unloadList(h)], ^{
                     // Back from the error page fails too. Retry there goes to
@@ -773,7 +792,7 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                     // The saved list is reapplied, so its items are new.
                     if (h.backForwardList.currentItem == failed) { unloadFail(186, @"Retry after Back did not reapply the saved history"); return; }
                     NSString *back = @"current https://reader.invalid/unload-hist-b https://reader.invalid/unload-hist-c https://reader.invalid/unload-hist-d";
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{
                     unloadWait(^BOOL { return [unloadList(h) isEqual:back]; }, 3, 186,
                                [@"Retry after Back changed the list: " stringByAppendingString:unloadList(h)], ^{
                     // Clearing history also forgets the list Retry would reapply.
