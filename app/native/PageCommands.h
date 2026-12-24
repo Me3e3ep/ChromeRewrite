@@ -6,6 +6,10 @@
 // Zoom follows Chrome (checked 2026-12-22): Blink's preset factors
 // (third_party/blink/common/page/page_zoom.cc) from 25 % to 500 %, remembered
 // per host and applied to every tab on that host (Chrome Help 96810).
+// Pinch and smart zoom are WebKit's own magnification, separate from that
+// level. Like Chrome on macOS (blink web_preferences.h, checked 2026-12-23)
+// they stay within 100–300 %, and Actual Size resets both (components/zoom/
+// page_zoom.cc). A new page starts at 100 %; Back returns to the old pinch.
 #import <objc/runtime.h>
 
 #pragma mark Zoom levels
@@ -154,6 +158,14 @@ static PDFView *PagePDF(BrowserPage *page) {
 static WKWebView *PageWebView(BrowserPage *page) {
     return [page.view isKindOfClass:WKWebView.class] ? (WKWebView *)page.view : nil;
 }
+static BOOL PagePinched(BrowserPage *page) {
+    WKWebView *web = PageWebView(page);
+    return web && fabs(web.magnification - 1.0) > PageZoomEpsilon;
+}
+// A PDF shown by WebKit has one scale, which it reports as both pageZoom and
+// magnification. It opens fitted to the window, so it is never a site's level.
+static char PageWebPDFKey;
+static BOOL PageIsWebPDF(BrowserPage *page) { return page && objc_getAssociatedObject(page, &PageWebPDFKey) == (id)kCFBooleanTrue; }
 static void PageZoomRefresh(BrowserPage *page);
 // A PDF that fits its width changes scale when the window resizes.
 static void PageZoomObserve(void) {
@@ -198,7 +210,7 @@ static double PageZoomCurrent(BrowserPage *page) {
 }
 static BOOL PageZoomCan(BrowserPage *page, int direction) {
     if (!PageWeb(page) && !PagePDF(page)) return NO;
-    if (!direction) return PagePDF(page) ? !PagePDF(page).autoScales : fabs(PageWeb(page).pageZoom - 1.0) > PageZoomEpsilon;
+    if (!direction) return PagePDF(page) ? !PagePDF(page).autoScales : PagePinched(page) || fabs(PageWeb(page).pageZoom - 1.0) > PageZoomEpsilon;
     double current = PageZoomCurrent(page);
     return fabs(PageZoomStep(current, direction) - current) > PageZoomEpsilon;
 }
@@ -214,13 +226,14 @@ static void PageZoomBy(BrowserPage *page, int direction) {
     }
     WKWebView *web = PageWeb(page);
     double next = direction ? PageZoomStep(web.pageZoom, direction) : 1.0;
-    NSString *host = PageZoomHost(web.URL);
+    if (!direction && PagePinched(page)) web.magnification = 1.0;
+    NSString *host = PageIsWebPDF(page) ? nil : PageZoomHost(web.URL);
     if (!host) { web.pageZoom = next; PageZoomRefresh(page); return; }
     PageZoomRemember(host, next);
     // Tabs showing an error page keep the level for when they load again.
     for (BrowserPage *other in pages.allValues) {
         WKWebView *view = PageWebView(other);
-        if (view && [PageZoomHost(view.URL) isEqual:host]) { view.pageZoom = next; PageZoomRefresh(other); }
+        if (view && !PageIsWebPDF(other) && [PageZoomHost(view.URL) isEqual:host]) { view.pageZoom = next; PageZoomRefresh(other); }
     }
 }
 
@@ -386,10 +399,21 @@ static WKContentWorld *PageSourceWorld(void) {
 // loaded it, in that world. Back and Forward can restore a live document
 // whose address pushState changed; it keeps its first record, not the
 // address it is restored at.
-static void PageSourceMarkDocument(WKWebView *web, NSURL *committed) {
+// The answer also tells a PDF from a page, for zoom.
+static void PageSourceMarkDocument(BrowserPage *page, WKWebView *web, NSURL *committed) {
+    // Holds this commit's token until the answer; a later commit replaces it.
+    NSObject *token = [NSObject new];
+    objc_setAssociatedObject(page, &PageWebPDFKey, token, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    __weak BrowserPage *weak = page;
     [web callAsyncJavaScript:@"if (!window.chromeRewriteDocument) window.chromeRewriteDocument = {address, get};"
+         "return document.contentType === 'application/pdf';"
         arguments:@{@"address":PageWithoutFragment(committed).absoluteString ?: @"", @"get":@(committed != nil)}
-        inFrame:nil inContentWorld:PageSourceWorld() completionHandler:nil];
+        inFrame:nil inContentWorld:PageSourceWorld() completionHandler:^(id pdf, NSError *error) {
+            BrowserPage *current = weak;
+            if (!current || objc_getAssociatedObject(current, &PageWebPDFKey) != token) return;
+            id answer = !error && [pdf boolValue] ? (__bridge id)kCFBooleanTrue : nil;
+            objc_setAssociatedObject(current, &PageWebPDFKey, answer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }];
 }
 // The server's bytes can be read again only for a GET document still at the
 // address it loaded from: not after a POST, and not after pushState.
@@ -519,7 +543,7 @@ static void PageInspectableCommit(BrowserPage *page, WKWebView *web) {
 static void PageCommandsDidCommit(BrowserPage *page, WKWebView *web) {
     NSURL *committed = page.unsafeNavigation ? nil : web.URL;
     objc_setAssociatedObject(page, &PageCommittedKey, committed, OBJC_ASSOCIATION_COPY_NONATOMIC);
-    PageSourceMarkDocument(web, committed);
+    PageSourceMarkDocument(page, web, committed);
     PageInspectableCommit(page, web);
     PageZoomApply(page, web);
 }
@@ -548,6 +572,10 @@ static BOOL PageCommandEnabled(SEL action, BrowserPage *page) {
 static BOOL PageCommandValidate(NSMenuItem *item, BrowserPage *page) {
     if (item.action == @selector(developerTools:))
         item.state = PageInspectable(PageWeb(page)) ? NSControlStateValueOn : NSControlStateValueOff;
+    // WebKit does not report when it fits or pinches a PDF, so the ⋮ menu
+    // reads the level again as it checks its zoom buttons.
+    if (item.action == @selector(zoomIn:) && PageIsWebPDF(page) && PageShellOf(page.view).zoomPercent != PageZoomPercent(page))
+        PageZoomRefresh(page);
     return PageCommandEnabled(item.action, page);
 }
 static void PageCommandRun(SEL action, BrowserPage *page) {
