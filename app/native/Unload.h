@@ -505,6 +505,10 @@ static uint32_t UnloadHostBits(BrowserPage *page, WKWebView *web, UnloadState *s
     if (UnloadNow() - state.mediaAt <= UnloadAudioGrace) bits |= UnloadMedia;
     if (@available(macOS 13.0, *))
         if (web.fullscreenState != WKFullscreenStateNotInFullscreen) bits |= UnloadFullscreen;
+    // Entering, in or leaving page full screen, as canProbe also checks.
+    if (FullscreenProtects(page)) bits |= UnloadFullscreen;
+    // A pinched page would reload at 100 %, losing its sideways position.
+    if (PagePinched(page)) bits |= UnloadUnrestorable;
     if (web.cameraCaptureState != WKMediaCaptureStateNone ||
         web.microphoneCaptureState != WKMediaCaptureStateNone) bits |= UnloadCapture;
     if (TransferActivity(page.load)) bits |= UnloadTransfer;

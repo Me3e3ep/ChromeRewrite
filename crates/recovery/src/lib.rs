@@ -222,6 +222,9 @@ struct TabRecord {
     url: String,
     title: String,
     group: Option<u64>,
+    /// Absent in files written before tabs could be pinned.
+    #[serde(default)]
+    pinned: bool,
     state: u8,
     failure: Option<String>,
     revision: u64,
@@ -259,6 +262,7 @@ impl From<&WindowSnapshot> for WindowRecord {
                         url: t.url.clone(),
                         title: t.title.clone(),
                         group: t.group.map(|g| g.0),
+                        pinned: t.pinned,
                         state,
                         failure,
                         revision: t.revision.0,
@@ -289,6 +293,7 @@ impl TryFrom<WindowRecord> for WindowSnapshot {
                     url: t.url,
                     title: t.title,
                     group: t.group.map(GroupId),
+                    pinned: t.pinned,
                     state,
                     revision: Revision(t.revision),
                 })

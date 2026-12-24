@@ -33,6 +33,10 @@ static const NSTimeInterval StripSlideDuration=0.16, StripScrollInterval=0.05;
 @implementation StripDragUnit
 @end
 
+// Pinned tabs live in a strip of their own. A drag stays in the strip it began
+// in, so a tab stops at the pinned border just where Command::DropTab and
+// MoveGroup clamp it (Chromium TabStripModel::ConstrainMoveIndex).
+
 @interface StripDrag : NSObject
 // The dragged tab, or a group chip followed by its visible members.
 @property(nonatomic,copy) NSArray<NSView *> *block;
@@ -48,6 +52,7 @@ static const NSTimeInterval StripSlideDuration=0.16, StripScrollInterval=0.05;
 
 @interface StripDrag ()
 @property(nonatomic,weak) ShellView *shell;
+@property(nonatomic,weak) NSView *container;
 @property(nonatomic,copy) NSString *tid, *gid;
 @property(nonatomic,copy) NSString *originalGroup;
 @property(nonatomic,copy) NSArray<NSNumber *> *offsets;
@@ -75,8 +80,11 @@ static NSUInteger modelMembers(ShellView *shell, NSString *gid) {
 // that slide around it. Returns NO when the dragged tab or group is gone.
 -(BOOL)capture {
     ShellView *shell=self.shell;
+    NSView *container=shell.strip;
+    if (self.tid) for (NSView *v in shell.pinnedStrip.subviews) if (isLiveTab(v) && [((TabButton *)v).tid isEqual:self.tid]) container=shell.pinnedStrip;
+    self.container=container;
     NSMutableArray<NSView *> *items=[NSMutableArray array];
-    for (NSView *v in shell.strip.subviews) if (isLiveTab(v) || [v isKindOfClass:GroupButton.class]) [items addObject:v];
+    for (NSView *v in container.subviews) if (isLiveTab(v) || [v isKindOfClass:GroupButton.class]) [items addObject:v];
     [items sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(NSView *a, NSView *b) {
         return NSMinX(a.frame)<NSMinX(b.frame) ? NSOrderedAscending : NSMinX(a.frame)>NSMinX(b.frame) ? NSOrderedDescending : NSOrderedSame;
     }];
@@ -120,7 +128,7 @@ static NSUInteger modelMembers(ShellView *shell, NSString *gid) {
         for (NSArray *t in shell.tabs) if ([t[0] isEqual:self.tid]) self.originalGroup=t[5];
     }
     // Lift the block above the tabs it passes.
-    for (NSView *v in block) [shell.strip addSubview:v positioned:NSWindowAbove relativeTo:nil];
+    for (NSView *v in block) [container addSubview:v positioned:NSWindowAbove relativeTo:nil];
     if (self.tid) { ((TabButton *)block.firstObject).lifted=YES; [block.firstObject setNeedsDisplay:YES]; }
     return YES;
 }
@@ -168,6 +176,13 @@ static NSUInteger modelMembers(ShellView *shell, NSString *gid) {
     for (StripDragUnit *u in self.units) total+=u.width;
     NSUInteger slot=self.originalSlot;
     CGFloat left=MIN(MAX(0,self.pointer-self.grab),MAX(0,total-self.blockWidth));
+    // At the pinned border the block stops in sight instead of sliding under
+    // the other strip, also when this one is scrolled.
+    if (self.shell.pinnedViewport.length>0) {
+        NSRect visible=self.container.superview.bounds;
+        if (self.container==self.shell.strip) left=MAX(left,MIN(NSMinX(visible),MAX(0,total-self.blockWidth)));
+        else left=MIN(left,MAX(NSMinX(visible),NSMaxX(visible)-self.blockWidth));
+    }
     if (self.attached) {
         slot=0;
         CGFloat a=0;
@@ -199,7 +214,7 @@ static NSUInteger modelMembers(ShellView *shell, NSString *gid) {
 }
 -(void)moveTo:(NSPoint)windowPoint {
     ShellView *shell=self.shell;
-    NSPoint q=[shell.strip convertPoint:windowPoint fromView:nil];
+    NSPoint q=[self.container convertPoint:windowPoint fromView:nil];
     NSPoint s=[shell convertPoint:windowPoint fromView:nil];
     self.attached=q.y>=-StripDragMagnetism && q.y<=NSHeight(shell.strip.bounds)+StripDragMagnetism &&
         s.x>=0 && s.x<=NSWidth(shell.bounds);
@@ -210,6 +225,7 @@ static NSUInteger modelMembers(ShellView *shell, NSString *gid) {
 // Model tabs before the gap, the index Command::DropTab and MoveGroup expect.
 -(NSUInteger)dropIndex {
     NSUInteger index=0;
+    if (self.container==self.shell.strip) for (NSArray *t in self.shell.tabs) if (tabIsPinned(t)) index++;
     for (NSUInteger i=0;i<self.slot && i<self.units.count;i++) index+=self.units[i].count;
     return index;
 }
@@ -218,7 +234,7 @@ static NSUInteger modelMembers(ShellView *shell, NSString *gid) {
     // Slides in flight keep going toward unchanged targets; anything else
     // takes its live place at once.
     for (NSView *v in [[self.slides keyEnumerator] allObjects])
-        if (v.superview!=self.shell.strip) [self.slides removeObjectForKey:v];
+        if (!v.superview) [self.slides removeObjectForKey:v];
     if (![self capture]) { [self.slides removeAllObjects]; self.cancelled=YES; return; }
     [self layoutAnimated:NO];
     [self tick];
@@ -229,8 +245,7 @@ static NSUInteger modelMembers(ShellView *shell, NSString *gid) {
     ShellView *shell=self.shell;
     if (!shell) return;
     [self tick];
-    NSMapTable<NSView *, NSValue *> *before=[NSMapTable strongToStrongObjectsMapTable];
-    for (NSView *v in shell.strip.subviews) if (isLiveTab(v) || [v isKindOfClass:GroupButton.class]) [before setObject:[NSValue valueWithRect:v.frame] forKey:v];
+    NSMapTable<NSView *, NSValue *> *before=shell.stripFrames;
     [self.slides removeAllObjects];
     shell.stripDrag=nil;
     if (self.tid) { ((TabButton *)self.block.firstObject).lifted=NO; [self.block.firstObject setNeedsDisplay:YES]; }
@@ -255,22 +270,12 @@ static NSUInteger modelMembers(ShellView *shell, NSString *gid) {
     // The render scrolls to the selected tab; keep what was dropped in view.
     if (committed && self.attached) {
         NSRect dropped=NSZeroRect;
-        for (NSView *v in self.block) if (v.superview==shell.strip)
+        for (NSView *v in self.block) if (v.superview==self.container)
             dropped=NSIsEmptyRect(dropped) ? v.frame : NSUnionRect(dropped,v.frame);
-        if (NSWidth(dropped)>NSWidth(shell.strip.visibleRect)) dropped=self.block.firstObject.frame;
-        if (!NSIsEmptyRect(dropped)) [shell.strip scrollRectToVisible:dropped];
+        if (NSWidth(dropped)>NSWidth(self.container.visibleRect)) dropped=self.block.firstObject.frame;
+        if (!NSIsEmptyRect(dropped)) [(StripViewport *)self.container.superview reveal:dropped];
     }
-    if (reduceMotion()) return;
-    for (NSView *v in shell.strip.subviews) {
-        NSValue *was=[before objectForKey:v];
-        if (!was || NSEqualRects(was.rectValue,v.frame) || (isLiveTab(v) && ((TabButton *)v).animationGhost)) continue;
-        NSRect target=v.frame;
-        v.frame=was.rectValue;
-        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
-            context.duration=StripSlideDuration;
-            v.animator.frame=target;
-        } completionHandler:nil];
-    }
+    [shell slideFrom:before];
 }
 -(NSArray *)dropCommandAt:(NSPoint)windowPoint {
     ShellView *shell=self.shell;
@@ -288,7 +293,8 @@ static NSUInteger modelMembers(ShellView *shell, NSString *gid) {
         ShellView *dest=(ShellView *)w.contentView;
         if (dest==shell) return nil;
         NSPoint q=[dest.strip convertPoint:[w convertPointFromScreen:screen] fromView:nil];
-        if (!NSPointInRect(q,dest.strip.visibleRect)) return nil;
+        if (!NSPointInRect(q,dest.strip.visibleRect) &&
+            !NSPointInRect([dest.pinnedStrip convertPoint:[w convertPointFromScreen:screen] fromView:nil],dest.pinnedStrip.visibleRect)) return nil;
         return @[@"moveto",shell.wid,self.tid,dest.wid,@(dropIndex(dest,q.x,nil,nil)).stringValue];
     }
     return nil;
@@ -302,6 +308,8 @@ static void StripDragTrack(NSView *source, NSEvent *down) {
     ShellView *shell=chip ? ((GroupButton *)source).shell : ((TabButton *)source).shell;
     NSWindow *window=source.window;
     if (!shell || !window) return;
+    // Control-click is the Mac's other right click.
+    if (down.modifierFlags & NSEventModifierFlagControl) { [source rightMouseDown:down]; return; }
     if (shell.stripSettling) {
         // Supersede an outstanding completion before capturing a new drag.
         shell.stripSettling=nil;
@@ -315,7 +323,7 @@ static void StripDragTrack(NSView *source, NSEvent *down) {
     void (^begin)(void)=^{
         drag=[[StripDrag alloc] initWithShell:shell tab:chip ? nil : ((TabButton *)source).tid group:chip ? ((GroupButton *)source).gid : nil];
         if (![drag capture]) { drag=nil; return; }
-        drag.grab=MAX(0,[shell.strip convertPoint:start fromView:nil].x-NSMinX(drag.block.firstObject.frame));
+        drag.grab=MAX(0,[drag.container convertPoint:start fromView:nil].x-NSMinX(drag.block.firstObject.frame));
         shell.stripDrag=drag;
         // Chrome's Tab::OnMousePressed selects the tab it drags.
         NSString *tid=chip ? nil : ((TabButton *)source).tid;
@@ -337,9 +345,10 @@ static void StripDragTrack(NSView *source, NSEvent *down) {
                 if (!drag) continue;
                 NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
                 if (now-scrolled>=StripScrollInterval) {
-                    NSRect visible=shell.strip.visibleRect;
-                    scrollDuringDrag(shell.strip,[shell.strip convertPoint:last fromView:nil]);
-                    if (!NSEqualRects(visible,shell.strip.visibleRect)) { scrolled=now; [drag moveTo:last]; }
+                    NSView *strip=drag.container;
+                    NSRect visible=strip.visibleRect;
+                    scrollDuringDrag(strip,[strip convertPoint:last fromView:nil]);
+                    if (!NSEqualRects(visible,strip.visibleRect)) { scrolled=now; [drag moveTo:last]; }
                 }
                 [drag tick];
                 continue;
@@ -354,9 +363,10 @@ static void StripDragTrack(NSView *source, NSEvent *down) {
             }
             if (n.type==NSEventTypeLeftMouseDragged) {
                 if (!drag) continue;
-                NSRect visible=shell.strip.visibleRect;
-                scrollDuringDrag(shell.strip,[shell.strip convertPoint:last fromView:nil]);
-                if (!NSEqualRects(visible,shell.strip.visibleRect)) scrolled=NSProcessInfo.processInfo.systemUptime;
+                NSView *strip=drag.container;
+                NSRect visible=strip.visibleRect;
+                scrollDuringDrag(strip,[strip convertPoint:last fromView:nil]);
+                if (!NSEqualRects(visible,strip.visibleRect)) scrolled=NSProcessInfo.processInfo.systemUptime;
                 [drag moveTo:last];
                 continue;
             }
@@ -368,7 +378,7 @@ static void StripDragTrack(NSView *source, NSEvent *down) {
                 [(GroupButton *)source toggle:nil];
             } else if (onClose) {
                 if ([(TabButton *)source closeContains:[source convertPoint:last fromView:nil]])
-                    emit(@[@"close",shell.wid,((TabButton *)source).tid]);
+                    [shell closeTabWithMouse:((TabButton *)source).tid];
             } else {
                 // Like Chrome, a clicked tab gives keyboard focus to its page.
                 [shell selectTabID:((TabButton *)source).tid];

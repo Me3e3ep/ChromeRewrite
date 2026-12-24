@@ -373,7 +373,8 @@ static void linkSmokeTail(ShellView *shell, WKWebView *web, NSString *opener) {
           linkWait(^BOOL { return [linkStrip(shell) containsString:@" / */pop "]; }, 3, 94, @"window.open after a dropped menu choice", ^{
             BrowserPage *child = linkPage(linkTab(shell, @"/pop"));
             if (linkMenuWeb || [linkOpeners objectForKey:child] != page) { linkFail(95, @"popup lost its opener after a menu choice"); return; }
-            if (!((WKWebView *)child.view).allowsBackForwardNavigationGestures) { linkFail(101, @"window.open child without history swipes"); return; }
+            if (!((WKWebView *)child.view).allowsBackForwardNavigationGestures || !((WKWebView *)child.view).allowsMagnification) { linkFail(101, @"window.open child without history swipes or pinch"); return; }
+            if (!FullscreenEverywhere()) { linkFail(102, @"window.open child without page full screen"); return; }
             command([NSString stringWithFormat:@"close\t%@\t%@", shell.wid, linkTab(shell, @"/pop")]);
             command([NSString stringWithFormat:@"select\t%@\t%@", shell.wid, opener]);
             // A noopener window.open opens a tab that pins neither page.

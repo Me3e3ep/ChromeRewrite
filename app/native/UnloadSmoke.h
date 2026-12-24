@@ -75,7 +75,7 @@ static NSString *UnloadSmokeHTML(NSString *address) {
         @"frame-cross": [read stringByAppendingString:@"<iframe src='https://other.invalid/frame'></iframe>"],
         @"frame-shadow": [read stringByAppendingString:@"<div id=host></div><script>document.getElementById('host').attachShadow({mode: 'closed'}).innerHTML = '<iframe srcdoc=\"<p>Inner</p>\"></iframe>'</script>"],
         // Pages that change just before the probe's second look.
-        @"race-frame": read, @"race-nav": read,
+        @"race-frame": read, @"race-nav": read, @"race-pinch": read,
         // Closed shadow roots, one with an open root nested inside, which
         // the ledger cannot look into.
         @"race-shadow": [read stringByAppendingString:@"<div id=h></div><script>window.sr = document.getElementById('h').attachShadow({mode: 'closed'});</script>"],
@@ -275,10 +275,12 @@ static void unloadRaces(NSArray<NSString *> *names, NSDictionary *opened, dispat
         @"race-nested": @"{ const d = document.createElement('div'); d.innerHTML = '<p><iframe></iframe></p>'; ir.append(d); } 0",
     }[name];
     __block BOOL changed = NO, released = NO;
+    BOOL pinch = [name isEqual:@"race-pinch"];
     smokeProbeRecheck = ^(BrowserPage *p, WKWebView *w) {
         if (p != page) return;
         changed = YES;
-        [w evaluateJavaScript:change completionHandler:nil];
+        if (pinch) w.magnification = 2;
+        else [w evaluateJavaScript:change completionHandler:nil];
     };
     UnloadState *state = UnloadStateFor(page);
     state.mediaAt = -INFINITY;
@@ -288,6 +290,7 @@ static void unloadRaces(NSArray<NSString *> *names, NSDictionary *opened, dispat
     });
     unloadWait(^BOOL { return changed && !state.probing; }, 3, 200, [name stringByAppendingString:@" was never looked at twice"], ^{
         state.probedAt = -INFINITY;
+        if (pinch) ((WKWebView *)page.view).magnification = 1;
         if (released) { unloadFail(200, [name stringByAppendingString:@" changed during its probe and could still be released"]); return; }
         unloadRaces(rest, opened, then);
     });
@@ -597,7 +600,7 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
         },
     };
     NSArray *names = @[@"read", @"subframe", @"frame-sandbox", @"frame-cross", @"frame-shadow",
-                       @"race-frame", @"race-nav", @"race-edit", @"race-media", @"race-shadow", @"race-nested", @"hist-a", @"unplayed", @"webaudio", @"typed", @"focus", @"playing", @"played", @"download",
+                       @"race-frame", @"race-nav", @"race-edit", @"race-media", @"race-shadow", @"race-nested", @"race-pinch", @"hist-a", @"unplayed", @"webaudio", @"typed", @"focus", @"playing", @"played", @"download",
                        @"beforeunload", @"unload", @"removed", @"opener", @"edited", @"keys", @"canvas", @"body-attr",
                        @"frame-click", @"frame-typed", @"frame-back", @"frame-edited", @"frame-attr", @"shadow-frame", @"closed-shadow", @"detached", @"declarative", @"declarative-video",
                        @"consent", @"link-hash", @"arrows", @"session", @"pdf", @"paused", @"js-link", @"pushstate", @"frame-scroll",
@@ -612,7 +615,7 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
     NSDictionary<NSString *, NSNumber *> *bits = @{
         @"read": @0, @"subframe": @(UnloadUnrestorable), @"unplayed": @0,
         @"frame-sandbox": @(UnloadUnrestorable), @"frame-cross": @(UnloadUnrestorable), @"frame-shadow": @(UnloadUnrestorable),
-        @"race-frame": @0, @"race-nav": @0, @"race-edit": @0, @"race-media": @0, @"race-shadow": @0, @"race-nested": @0, @"typed": @(UnloadInput), @"focus": @(UnloadFocus), @"playing": @(UnloadMedia),
+        @"race-frame": @0, @"race-nav": @0, @"race-edit": @0, @"race-media": @0, @"race-shadow": @0, @"race-nested": @0, @"race-pinch": @0, @"typed": @(UnloadInput), @"focus": @(UnloadFocus), @"playing": @(UnloadMedia),
         @"played": @(UnloadMedia), @"download": @(UnloadTransfer), @"beforeunload": @(UnloadBeforeUnload),
         @"unload": @(UnloadBeforeUnload), @"removed": @(UnloadBeforeUnload), @"opener": @(UnloadRelated),
         @"edited": @(UnloadEdited), @"keys": @(UnloadKeys), @"canvas": @(UnloadInput), @"body-attr": @(UnloadBeforeUnload),
@@ -634,7 +637,7 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
         command(@"simulate-idle");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
             if (pages[@(read.load)] != read) { unloadFail(149, @"scripted page released by the five-minute rule"); return; }
-            unloadProbeBits(bits.allKeys, bits, opened, ^{ unloadRaces(@[@"race-frame", @"race-nav", @"race-edit", @"race-media", @"race-shadow", @"race-nested"], opened, ^{
+            unloadProbeBits(bits.allKeys, bits, opened, ^{ unloadRaces(@[@"race-frame", @"race-nav", @"race-edit", @"race-media", @"race-shadow", @"race-nested", @"race-pinch"], opened, ^{
             BrowserPage *hist = opened[@"hist-a"][1], *unplayed = opened[@"unplayed"][1];
             // Memory Saver, at normal pressure. Nine minutes hidden: too early.
             command(@"smoke-clock\t540");
@@ -813,7 +816,7 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                              "playing, recently played, shadow-root and declarative shadow media, downloading, beforeunload, unload, body handler, removed-handler, "
                              "opener, sessionStorage, paused media, scrolled frame, javascript: link, pushState and PDF pages kept; a followed link is not a click; "
                              "Retry also after Back keeps the saved list, and clearing history forgets it; page script cannot clear a veto; "
-                             "every kind of frame keeps a page; a frame, address, edit or media change between the probe's two looks gives no answer");
+                             "every kind of frame keeps a page; a frame (also in closed shadow roots), address, edit, media or pinch change between the probe's two looks gives no answer");
                         done();
                         });
                     }

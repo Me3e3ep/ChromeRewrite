@@ -9,6 +9,21 @@ enum Closed {
     Batch(Vec<Closed>),
 }
 
+/// Chromium keeps pinned tabs in front and clamps every insertion and move to
+/// the tab's own side (TabStripModel::ConstrainInsertionIndex and
+/// ConstrainMoveIndex). Partitioning after a change gives the same positions.
+/// A pinned tab dropped on a group stays pinned and does not join it.
+fn keep_pinned_first(win: &mut WindowSnapshot) {
+    for t in &mut win.tabs {
+        if t.pinned {
+            t.group = None;
+        }
+    }
+    if !win.tabs.is_sorted_by_key(|t| !t.pinned) {
+        win.tabs.sort_by_key(|t| !t.pinned);
+    }
+}
+
 #[derive(Default)]
 pub struct Tabs {
     windows: BTreeMap<WindowId, WindowSnapshot>,
@@ -100,6 +115,7 @@ impl Tabs {
                 url: "about:blank".into(),
                 title: "New Tab".into(),
                 group: None,
+                pinned: false,
                 state: PageState::Loading,
                 revision: Revision(0),
             },
@@ -138,6 +154,7 @@ impl Tabs {
                 url: url.clone(),
                 title: url.clone(),
                 group,
+                pinned: false,
                 state: PageState::Loading,
                 revision: Revision(0),
             },
@@ -172,6 +189,8 @@ impl Tabs {
                             family.insert(t.id);
                             last = Some(j);
                         }
+                        // New tabs land after the pinned ones, so look past those.
+                        _ if t.pinned => {}
                         _ => break,
                     }
                 }
@@ -466,6 +485,8 @@ impl Tabs {
                         });
                         for t in &mut win.tabs {
                             if ids.contains(&t.id) {
+                                // Grouping a pinned tab unpins it, as in Chrome.
+                                t.pinned = false;
                                 t.group = Some(id);
                             }
                         }
@@ -493,6 +514,7 @@ impl Tabs {
                         if let Some(i) = win.tabs.iter().position(|x| x.id == t) {
                             let mut tab = win.tabs.remove(i);
                             tab.group = group;
+                            tab.pinned &= group.is_none();
                             let pos = group
                                 .and_then(|g| win.tabs.iter().rposition(|x| x.group == Some(g)))
                                 .map_or(i.min(win.tabs.len()), |n| n + 1);
@@ -500,6 +522,20 @@ impl Tabs {
                             win.groups
                                 .retain(|g| win.tabs.iter().any(|x| x.group == Some(g.id)));
                         }
+                    }
+                }
+            }
+            Command::SetPinned(w, t, pinned) => {
+                if let Some(win) = self.windows.get_mut(&w) {
+                    if let Some(tab) = win.tabs.iter_mut().find(|x| x.id == t) {
+                        // keep_pinned_first moves it to the border between the
+                        // pinned tabs and the others.
+                        tab.pinned = pinned;
+                        if pinned {
+                            tab.group = None;
+                        }
+                        win.groups
+                            .retain(|g| win.tabs.iter().any(|x| x.group == Some(g.id)));
                     }
                 }
             }
@@ -588,6 +624,7 @@ impl Tabs {
                                     url: "about:blank".into(),
                                     title: "New Tab".into(),
                                     group: Some(g),
+                                    pinned: false,
                                     state: PageState::Loading,
                                     revision: Revision(0),
                                 },
@@ -619,6 +656,7 @@ impl Tabs {
         }
         // Keep each group contiguous in the strip, preserving member order.
         for win in self.windows.values_mut() {
+            keep_pinned_first(win);
             if win.groups.is_empty() {
                 continue;
             }
@@ -762,6 +800,7 @@ impl Tabs {
             if window.tabs.is_empty() {
                 continue;
             }
+            keep_pinned_first(&mut window);
             let selected = window
                 .tabs
                 .iter()

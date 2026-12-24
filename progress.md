@@ -1,6 +1,6 @@
 # ChromeRewrite progress
 
-Updated 2026-12-23 · macOS prototype · [v0.1.3 for Apple silicon](https://github.com/Me3e3ep/ChromeRewrite/releases/tag/v0.1.3) · [Tested source 5c2e82a](https://github.com/Me3e3ep/ChromeRewrite/commit/5c2e82a97704b1deb73c96f17db5f3f661e33026)
+Updated 2026-12-23 · macOS prototype · [v0.1.4 for Apple silicon](https://github.com/Me3e3ep/ChromeRewrite/releases/tag/v0.1.4) · [Tested source 8203bad](https://github.com/Me3e3ep/ChromeRewrite/commit/8203bad7d1de45bf6c8e99312d3660ecffaea641)
 
 Our goal is to use less memory than Chrome during study sessions while keeping familiar tab controls and protecting work in progress.
 
@@ -33,6 +33,11 @@ Our goal is to use less memory than Chrome during study sessions while keeping f
 | Google apps and account menu chat | [Account research](research/google-account-profile.md) and navigation tests complete | Live chooser verification requires an authorized test environment. No separate browser sign-in is planned. |
 | ChromeRewrite independent reviews | Reviewed the combined transfers, address history and library UI changes and regression fixes. | See the integration checks below. |
 | Main chat | Coordinates workers and integration | Track review findings, resolve blockers and handle approved merges and pushes to main. |
+| Secondary main chat · Claude orchestrator | The user gave this session permission to merge to main after review. It merges in its own worktree and leaves the main checkout alone. | Run `git fetch` and check this table before merging. The two main chats cannot message each other. |
+| Claude Chrome matching | Merged the history and bookmark windows (`c069fdd`), address bar and new tab page (`19d94a2`) and engine stage one (`76c3da4`). | 136 workspace tests, formatting, Clippy and browser smoke passed on the combined tree. Physical input, input methods and VoiceOver remain unverified. |
+| Claude tab strip | Merged `claude/chrome-tab-strip` (`d3a11b0`): Chrome tab widths, pinned tabs, tab menu, group editor and a fix for the flaky `native_tab_state` test. | Reload for unselected tabs, Move Tab to New Window and a full Duplicate need `app/` or contract changes. Real mouse and VoiceOver checks remain. |
+| Claude reported issues | Merged [Google sign-in](https://github.com/Me3e3ep/ChromeRewrite/issues/1) (`8806ea4`), [page full screen](https://github.com/Me3e3ep/ChromeRewrite/issues/2) (`9fdec04`), [pinch zoom](https://github.com/Me3e3ep/ChromeRewrite/issues/3) (`570f1c5`) and [Google appearance](https://github.com/Me3e3ep/ChromeRewrite/issues/4) (`9183cbe`). 143 workspace tests, formatting, Clippy and browser smoke passed with the tab strip included. | Issues stay open until the user confirms a real Google sign-in, Netflix full screen and trackpad zoom. New tab page zoom, page dialogs and a full screen Escape hint are not built. |
+| Claude engine stage two · `claude/chrome-engine-be6f70` | Site icons, the Back/Forward list and PDF titles are merged but not connected to the app. The user approved `app/` changes for these. | Waits for `claude/web-unload` to finish with `Browser.m`, `macos.rs` and `services.rs`. Tab mute is left out because WebKit has no public call for it. |
 
 Keep the generic avatar. The research found no supported way to reliably identify the active Google website account from WebKit. A separately authorized browser profile could show a different account. Keep personal data out of previews and logs.
 

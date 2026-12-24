@@ -121,7 +121,9 @@ static NSMutableDictionary *frames(void) {
     return f;
 }
 static CGFloat minX(NSDictionary *f, NSString *key) { return NSMinX([f[key] rectValue]); }
-static BOOL near(CGFloat a, CGFloat b) { return fabs(a-b)<=0.5; }
+// Leftover points widen the first tabs, so tabs can differ by one point and
+// a new order can settle by one.
+static BOOL near(CGFloat a, CGFloat b) { return fabs(a-b)<=1; }
 static void sameFrames(NSDictionary *a, NSDictionary *b) {
     for (NSString *key in a) {
         if (!b[key]) continue;
@@ -507,7 +509,7 @@ static void checkBand(void) {
 // A dragged chip stays visible even where a resting chip would hide at the edge.
 static void checkChipVisibility(void) {
     NSMutableArray *many=[NSMutableArray array];
-    for (int i=1;i<=30;i++) [many addObject:@[[NSString stringWithFormat:@"%d",i],i==11 || i==12 ? @"20" : @""]];
+    for (int i=1;i<=120;i++) [many addObject:@[[NSString stringWithFormat:@"%d",i],i==61 || i==62 ? @"20" : @""]];
     reset(many);
     GroupButton *g=chip(@"20");
     [host.strip scrollPoint:NSMakePoint(NSMinX(g.frame)-200,0)];
@@ -533,7 +535,7 @@ static void enqueueDrop(const char *raw) {
 }
 static void checkDropStaysInView(BOOL queued) {
     NSMutableArray *many=[NSMutableArray array];
-    for (int i=1;i<=30;i++) [many addObject:@[[NSString stringWithFormat:@"%d",i],@""]];
+    for (int i=1;i<=120;i++) [many addObject:@[[NSString stringWithFormat:@"%d",i],@""]];
     reset(many);
     selectedTab=@"3"; [host apply:snapshot()];
     [host.strip scrollPoint:NSZeroPoint];
