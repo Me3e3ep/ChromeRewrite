@@ -36,6 +36,8 @@ Clicking a tab, switching tabs or pressing Return in the address field gives the
 
 **Quitting.** ChromeRewrite → Warn Before Quitting (⌘Q) is on by default. Hold ⌘Q for about a second, or press it again while the reminder shows. Choosing Quit from the menu or the Dock quits at once. On quit, the browser saves its windows, tabs and groups to a separate encrypted `last-session.enc`. At the next launch it offers to restore them once, and each tab loads when you select it. Unsupported addresses are skipped. If the previous session is unreadable, you can keep it for a later launch or explicitly delete it. A crash is not covered yet.
 
+**Tab strip.** Tabs narrow together as you open more, down to Chrome's smallest widths. The selected tab always keeps its close button. When tabs no longer fit, scroll the strip or click the arrow at the side that hides some. After you close a tab with the mouse, the others keep their widths until the pointer leaves the strip, so the next close button is under the pointer. A middle click closes a tab. Right-click a tab for its menu: new tab to the right, groups, Reload (selected tab only for now), Duplicate, Pin, Close, Close Other Tabs and Close Tabs to the Right. Duplicate opens the address again without its Back history. Pinned tabs are icons at the left that stay in place while the rest scrolls, and Close Other Tabs keeps them. Right-click a group's name to rename it, change its color, add a tab, ungroup it or close it.
+
 The AppKit shell sends commands to the Rust tab coordinator. Switching tabs keeps existing views alive. Closing a tab releases its view. Reopening loads the URL again.
 
 ### Live services on macOS
@@ -131,6 +133,10 @@ cargo test -p browser --test fullscreen -- --ignored
 ```
 
 Protected video, such as Netflix, needs a manual check.
+
+## Check the tab strip
+
+`cargo test --workspace` runs `crates/shell/tests/native/tab_strip.m`. It covers tab widths, the arrows at the ends, widths kept while closing, pinned tabs, middle click, the tab menu, the group bubble and drags at the pinned border, in Light and Dark at 440, 640 and 1100 points with 1, 18 and 100 tabs. Set `SHELL_PREVIEW_DIR` to an existing folder to write previews. Events are synthetic, so a real mouse, trackpad scrolling and VoiceOver need a manual check. `native_strip_bench` times updates at 10, 40 and 100 tabs; run its program with `--memory 100` for the memory a second window with 100 tabs adds.
 
 ## Check site icons, the Back/Forward list and pinned tabs
 
