@@ -2,6 +2,7 @@
 // Chrome's tile is 112 points square with a 48-point icon 16 points down. A view
 // that draws keeps a bitmap of its whole bounds, 196 KB for a tile this size on a
 // Retina display, so only the icon and the name draw. The layer fills the hover.
+#import "NewTabLook.h"
 static const CGFloat ShortcutTileSize=112;
 // The search box widens in steps with the page, as Chrome's does.
 static CGFloat ShellSearchBoxWidth(CGFloat page) {
@@ -32,7 +33,7 @@ static CGFloat ShellSearchBoxWidth(CGFloat page) {
         NSMutableParagraphStyle *style=[NSMutableParagraphStyle new];
         style.alignment=NSTextAlignmentCenter; style.lineBreakMode=NSLineBreakByTruncatingTail;
         [name drawWithRect:self.bounds options:NSStringDrawingUsesLineFragmentOrigin|NSStringDrawingTruncatesLastVisibleLine
-            attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:13],NSForegroundColorAttributeName:ThemeColor(ThemeTitleActive),NSParagraphStyleAttributeName:style}];
+            attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:13],NSForegroundColorAttributeName:ThemeColor(ThemeNewTabLabel),NSParagraphStyleAttributeName:style}];
         return;
     }
     if (tile.icon) {
@@ -42,10 +43,15 @@ static CGFloat ShellSearchBoxWidth(CGFloat page) {
     }
     [ThemeColor(ThemeTile) setFill];
     [[NSBezierPath bezierPathWithOvalInRect:self.bounds] fill];
-    NSString *mark=tile.addTile ? @"+" : (name.length ? [[name substringWithRange:[name rangeOfComposedCharacterSequenceAtIndex:0]] uppercaseString] : @"•");
-    NSDictionary *style=@{NSFontAttributeName:[NSFont systemFontOfSize:tile.addTile ? 25 : 20 weight:NSFontWeightMedium],NSForegroundColorAttributeName:ThemeColor(ThemeTitleActive)};
+    if (tile.addTile) {
+        [ThemeColor(ThemeNewTabAdd) setFill];
+        NSRectFill(NSMakeRect(w/2-7,23,14,2)); NSRectFill(NSMakeRect(w/2-1,17,2,14));
+        return;
+    }
+    NSString *mark=name.length ? [[name substringWithRange:[name rangeOfComposedCharacterSequenceAtIndex:0]] uppercaseString] : @"•";
+    NSDictionary *style=@{NSFontAttributeName:[NSFont systemFontOfSize:20 weight:NSFontWeightMedium],NSForegroundColorAttributeName:ThemeColor(ThemeNewTabLabel)};
     NSSize size=[mark sizeWithAttributes:style];
-    [mark drawAtPoint:NSMakePoint((w-size.width)/2,(tile.addTile ? 21 : 24)-size.height/2) withAttributes:style];
+    [mark drawAtPoint:NSMakePoint((w-size.width)/2,24-size.height/2) withAttributes:style];
 }
 @end
 @implementation ShortcutTile {
@@ -53,7 +59,7 @@ static CGFloat ShellSearchBoxWidth(CGFloat page) {
 }
 -(instancetype)initWithFrame:(NSRect)frame {
     if ((self=[super initWithFrame:frame])) {
-        self.bordered=NO; self.title=@""; self.wantsLayer=YES; self.layer.cornerRadius=10;
+        self.bordered=NO; self.title=@""; self.wantsLayer=YES; self.layer.cornerRadius=4;
         _iconPart=[ShortcutTilePart new]; _iconPart.tile=self; [self addSubview:_iconPart];
         _namePart=[ShortcutTilePart new]; _namePart.tile=self; _namePart.label=YES; [self addSubview:_namePart];
     }
@@ -62,14 +68,19 @@ static CGFloat ShellSearchBoxWidth(CGFloat page) {
 -(BOOL)isFlipped { return YES; }
 -(BOOL)wantsUpdateLayer { return YES; }
 -(void)updateLayer {
-    BOOL lit=self.hovered || self.highlighted || self.window.firstResponder==self;
-    self.layer.backgroundColor=lit ? ThemeCGColor(ThemeTileHover,self) : NULL;
+    BOOL focused=self.window.firstResponder==self;
+    self.layer.backgroundColor=self.hovered || self.highlighted ? ThemeCGColor(ThemeTileHover,self) : NULL;
+    self.layer.borderWidth=focused ? 2 : 0;
+    self.layer.borderColor=focused ? ThemeCGColor(ThemeFocusRing,self) : NULL;
 }
+-(NSFocusRingType)focusRingType { return NSFocusRingTypeNone; }
+-(BOOL)becomeFirstResponder { self.needsDisplay=YES; return [super becomeFirstResponder]; }
+-(BOOL)resignFirstResponder { self.needsDisplay=YES; return [super resignFirstResponder]; }
 -(void)layout {
     [super layout];
     CGFloat w=NSWidth(self.bounds);
     _iconPart.frame=NSMakeRect(round(w/2)-24,16,48,48);
-    _namePart.frame=NSMakeRect(8,72,MAX(1,w-16),20);
+    _namePart.frame=NSMakeRect(8,80,MAX(1,w-16),17);
 }
 -(void)updateTrackingAreas {
     [super updateTrackingAreas];
@@ -78,7 +89,18 @@ static CGFloat ShellSearchBoxWidth(CGFloat page) {
         options:NSTrackingMouseEnteredAndExited|NSTrackingActiveInKeyWindow|NSTrackingInVisibleRect owner:self userInfo:nil]];
 }
 -(void)mouseEntered:(NSEvent *)event { self.hovered=YES; [self setNeedsDisplay:YES]; self.menuButton.alphaValue=1; }
--(void)mouseExited:(NSEvent *)event { self.hovered=NO; [self setNeedsDisplay:YES]; self.menuButton.alphaValue=self.menuButton ? 0.55 : 0; }
+-(void)mouseExited:(NSEvent *)event { self.hovered=NO; [self setNeedsDisplay:YES]; self.menuButton.alphaValue=self.window.firstResponder==self.menuButton ? 1 : 0; }
+@end
+// A tile's menu button shows with the pointer over the tile or keyboard focus on
+// the button. It stays in the accessibility tree while transparent.
+@interface ShortcutMenuButton : NewTabButton
+@end
+@implementation ShortcutMenuButton
+-(BOOL)becomeFirstResponder { self.alphaValue=1; return [super becomeFirstResponder]; }
+-(BOOL)resignFirstResponder {
+    self.alphaValue=((ShortcutTile *)self.superview).hovered ? 1 : 0;
+    return [super resignFirstResponder];
+}
 @end
 @interface ShortcutDocument : NSView
 @end

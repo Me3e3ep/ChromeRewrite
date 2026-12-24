@@ -59,6 +59,12 @@ typedef NS_ENUM(NSInteger, ThemeColorName) {
     ThemeTile,              // New-tab shortcut and service circles
     ThemeTileHover,         // Hovered new-tab shortcut tile
     ThemeNewTabSearch,      // New-tab search box
+    ThemeNewTabText,        // Text typed in the new-tab search box
+    ThemeNewTabHint,        // Placeholder, magnifier and clear button in that box
+    ThemeNewTabLink,        // Gmail and Images links
+    ThemeNewTabIcon,        // Nine-dot and tile menu buttons
+    ThemeNewTabLabel,       // Shortcut names
+    ThemeNewTabAdd,         // Plus sign on Add shortcut
     ThemeBookmarkText,      // Bookmark bar titles and folder icons
     ThemeColorCount
 };
@@ -146,12 +152,18 @@ static const ThemePair ThemeTable[ThemeColorCount] = {
     [ThemeMenuIcon]         = {0x474747FF, 0xC1C7C8FF},
     [ThemeMenuSeparator]    = {0xE3E3E3FF, 0x405559FF},
     [ThemeAnchorHover]      = {0x1F1F1F1E, 0x4F4F4FFF},
-    // kColorSysBaseContainer for shortcut circles. Unverified for the NTP.
-    [ThemeTile]             = {0xEFEDEDFF, 0x2B2B2BFF},
-    [ThemeTileHover]        = {0x1F1F1F0F, 0x434343FF},
-    // The new-tab search box token was not read. Grayscale omnibox container.
-    // Unverified.
-    [ThemeNewTabSearch]     = {0xEFEDEDFF, 0x282828FF},
+    // The new tab page, measured 2026-12-23 in Chrome 159.0.8154.113 for macOS
+    // with a fresh profile set to Light, then Dark.
+    [ThemeTile]             = {0xEDF2FAFF, 0x282828FF},
+    [ThemeTileHover]        = {0x1F1F1F14, 0xE3E3E314},
+    // The box stays white in Dark, so its text and icons do not change.
+    [ThemeNewTabSearch]     = {0xFFFFFFFF, 0xFFFFFFFF},
+    [ThemeNewTabText]       = {0x000000FF, 0x000000FF},
+    [ThemeNewTabHint]       = {0x5F6368FF, 0x5F6368FF},
+    [ThemeNewTabLink]       = {0x1F1F1FFF, 0xFFFFFFFF},
+    [ThemeNewTabIcon]       = {0x444746FF, 0xFFFFFFFF},
+    [ThemeNewTabLabel]      = {0x000000FF, 0xE8EAEDFF},
+    [ThemeNewTabAdd]        = {0x041E49FF, 0xFFFFFFFF},
     // kColorBookmarkBarForeground, as cited by the 2026-12-22 visual audit:
     // #474747 / Neutral80. Not re-read for this change.
     [ThemeBookmarkText]     = {0x474747FF, 0xC7C7C7FF},

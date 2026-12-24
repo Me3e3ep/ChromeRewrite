@@ -18,6 +18,8 @@ The toolbar Downloads button calls the handler installed with `ShellSetDownloads
 
 `Omnibox.h` holds the rules for shortening and completing addresses, and `AddressField.h` the field and its editor. Read a committed address from the snapshot or `fullURL`, not from `stringValue`, which holds the short form while the field is unfocused. Time typing and memory with `cargo test -p shell --test native native_address_bench -- --ignored --nocapture`.
 
+`NewTabLook.h` draws the new tab page's wordmark, search box and round buttons, and `newTabRows` places its rows. In a short window the rows move up, then the logo hides. Run the timing and memory benchmark with `cargo test -p shell --test native native_new_tab_bench -- --ignored --nocapture`.
+
 Address suggestions use the current window's in-memory search submissions and
 the app's local recent visits and bookmarks. Search submissions are bounded to
 20 entries and disappear with the window. The app currently has no history
