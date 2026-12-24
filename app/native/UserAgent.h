@@ -10,7 +10,7 @@
 
 // For builds without an Info.plist, such as cargo run. app/tests/sign_in.rs
 // checks that it matches app/Info.plist.
-#define BROWSER_VERSION @"0.1.3"
+#define BROWSER_VERSION @"0.1.4"
 
 // macOS 26 and Safari 26 share version numbers. Before that, macOS N came with
 // Safari N+3, whose last feature release was .6. An older macOS can be one minor
