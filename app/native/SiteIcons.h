@@ -29,6 +29,7 @@
 #import <ImageIO/ImageIO.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <objc/runtime.h>
+#import "UserAgent.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -607,9 +608,9 @@ static NSURLSession *SiteIconSession(void) {
     config.waitsForConnectivity = NO;
     config.networkServiceType = NSURLNetworkServiceTypeBackground;
     config.HTTPMaximumConnectionsPerHost = 2;
-    // Some servers refuse unknown clients. This is WebKit's own public string.
+    // Some servers refuse unknown clients. Pages send the same string.
     config.HTTPAdditionalHeaders = @{@"Accept":@"image/png,image/*;q=0.8,*/*;q=0.5",
-        @"User-Agent":@"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)"};
+        @"User-Agent":BrowserUserAgent()};
 #ifdef SITE_ICONS_TESTING
     if (siteIconTestProtocol) config.protocolClasses = @[siteIconTestProtocol];
 #endif

@@ -124,6 +124,12 @@ The list of known top-level domains in `crates/shell/native/KnownTLDs.h` comes f
 
 `SiteIcons.h` and `HistoryList.h` are not connected to the app yet.
 
+## Check website sign-in
+
+Every web view, including `window.open` children and restored tabs, sends WebKit's user agent followed by `Version/17.6 Safari/605.1.15 ChromeRewrite/0.1.3`. The first number is the Safari release that matches the WebKit macOS gives this app, which can be older than the installed Safari. The last is the version in `app/Info.plist`. When you change it there, change `BROWSER_VERSION` in `app/native/UserAgent.h` too; a test compares them.
+
+`cargo test --workspace` builds `app/native/SignInTest.m`. It checks the user agent, redirects and cookies across two loopback sites, pop-ups that report to their opener, forms that post to a new window, `blob:` and `data:` frames, a passkey request, the message for a sign-in Google refuses, and a session kept across a restart in a data store of its own. That last part needs macOS 14. Set `SIGN_IN_PREVIEW_DIR` to save previews of the message. The tests use synthetic data and never contact Google, so a real sign-in needs a manual check. WebKit reports no passkey support to pages here. Browsers need an entitlement from Apple for passkeys on any site, and this app does not have it.
+
 ## Check tab movement in WebKit
 
 From a logged-in Mac desktop, run the isolated keyboard fixture from the project root. It checks ⇧⌘← and ⇧⌘→ in the page and an embedded frame, text selection in editors, and rejection of script-generated keyboard events.
