@@ -210,7 +210,7 @@ static void checkPageUse(BrowserPage *page, BrowserPage *other) {
 static void checkUnload(BrowserPage *page, BrowserPage *other) {
     WKWebView *web = (WKWebView *)page.view;
     show(other);
-    page.unsafeNavigation = NO;
+    page.unsafeNavigation = page.visitedOthers = NO;  // Both would keep it too.
     page.address = web.URL.absoluteString;
     assert(web.magnification > 1 && !canProbe(page, page.generation));
     web.magnification = 1;
