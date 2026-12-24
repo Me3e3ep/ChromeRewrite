@@ -28,5 +28,7 @@ NSWindow *LibraryShowHistory(void);
 void LibraryImport(void);
 NSWindow *LibraryShowImportPreview(NSString *path);
 NSWindow *LibraryShowClearData(void);
+// Redraw the icons of the visible rows (ShellSiteIcon).
+void LibrarySiteIconsChanged(void);
 // Reload open library windows after any change, from any window.
 void LibraryRefresh(void);

@@ -74,11 +74,19 @@ static void scrollDuringDrag(NSView *strip, NSPoint q) {
     else if (q.x>NSMaxX(visible)-12) [strip scrollPoint:NSMakePoint(NSMinX(visible)+24,0)];
 }
 // The one place that draws a tab's icon in the strip, 16 points at `slot`.
-// Connect real site icons here: look one up by `address` and fall back to the
-// bundled icon, then to the globe.
+// The site's own icon comes first, then the bundled one, then the globe.
+static ShellSiteIconSource siteIconSource;
+void ShellSetSiteIconSource(ShellSiteIconSource source) { siteIconSource=source; }
+// GitHub's own icon is nearly black, so the bundled mark on a white disc stays.
+static NSImage *githubMark;
+static NSImage *bestIcon(NSString *address, NSImage *bundled) {
+    if (bundled && bundled==githubMark) return bundled;
+    return (siteIconSource && address.length ? siteIconSource(address) : nil) ?: bundled;
+}
 static void drawTabIcon(NSString *address, NSImage *bundled, NSRect slot) {
-    if (bundled) {
-        [bundled drawInRect:slot fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+    NSImage *icon=bestIcon(address,bundled);
+    if (icon) {
+        [icon drawInRect:slot fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
         return;
     }
     CGFloat x=NSMinX(slot), y=NSMinY(slot);
@@ -90,7 +98,7 @@ static void drawTabIcon(NSString *address, NSImage *bundled, NSRect slot) {
     [ThemeColor(ThemeFavicon) setFill]; NSRectFill(NSMakeRect(x+1,y+7.5,14,1));
 }
 // Bundled icons avoid network requests and retain a generic fallback for other hosts.
-static NSImage *siteIcon(NSURL *url) {
+static NSImage *bundledIcon(NSURL *url) {
     if (![url.scheme.lowercaseString isEqual:@"https"]) return nil;
     NSString *host=url.host.lowercaseString;
     if (!host.length) return nil;
@@ -104,6 +112,7 @@ static NSImage *siteIcon(NSURL *url) {
             NSData *data=[[NSData alloc] initWithBase64EncodedString:encoded[key] options:0];
             NSImage *image=[[NSImage alloc] initWithData:data];
             if (!image) continue;
+            image.size=NSMakeSize(16,16);
             if ([key isEqual:@"github.com"]) {
                 // The bundled monochrome mark is nearly black on inactive tabs.
                 NSImage *mark=image;
@@ -113,6 +122,7 @@ static NSImage *siteIcon(NSURL *url) {
                     [mark drawInRect:NSInsetRect(rect,1,1)];
                     return YES;
                 }];
+                githubMark=image;
             }
             loaded[key]=image;
         }
@@ -121,6 +131,11 @@ static NSImage *siteIcon(NSURL *url) {
     return icons[host];
 }
 #import "BookmarkCell.h"
+static NSImage *siteIcon(NSURL *url) { return bestIcon(url.absoluteString,bundledIcon(url)); }
+NSImage *ShellSiteIcon(NSString *address) {
+    NSURL *url=[address isKindOfClass:NSString.class] ? [NSURL URLWithString:address] : nil;
+    return siteIcon(url) ?: [NSImage imageWithSystemSymbolName:@"globe" accessibilityDescription:nil];
+}
 @interface BookmarkButton : NSButton
 @property(nonatomic,strong) id payload;
 @end
@@ -409,7 +424,7 @@ static const CGFloat TabCloseSize=16, TabClosePadding=12;
         self.url=t[2];
         NSURL *url=[NSURL URLWithString:t[2]];
         NSString *scheme=url.scheme.lowercaseString;
-        self.siteImage=siteIcon(url);
+        self.siteImage=bundledIcon(url);
         self.localName=url.isFileURL ? (url.lastPathComponent.length ? url.lastPathComponent : @"Local document") : nil;
         self.siteLabel=([scheme isEqual:@"https"] || [scheme isEqual:@"http"]) && url.host.length ? url.host :
             [scheme isEqual:@"file"] ? @"Local document" : @"New tab";
@@ -1079,6 +1094,7 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
 #import "TabDrag.h"
 #import "GroupEditor.h"
 #import "TabMenu.h"
+#import "HistoryMenu.h"
 @implementation ShellView
 -(void)fullscreenChanged:(NSNotification *)notification {
     [self positionWindowButtons];
@@ -1215,7 +1231,8 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
         [self addSubview:self.address];
         NSArray *titles=@[@"arrow.left",@"arrow.right",@"arrow.clockwise"];
         for (NSUInteger i=0;i<titles.count;i++) {
-            NSButton *button=[NSButton buttonWithTitle:@"" target:self action:@selector(pageControl:)];
+            // Back and Forward also have a menu of pages.
+            NSButton *button=[i<2 ? HistoryButton.class : NSButton.class buttonWithTitle:@"" target:self action:@selector(pageControl:)];
             button.image=[NSImage imageWithSystemSymbolName:titles[i] accessibilityDescription:nil];
             button.image=[button.image imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:17 weight:NSFontWeightMedium]];
             button.imagePosition=NSImageOnly;
@@ -1934,7 +1951,7 @@ static NSArray *groupMenuFields(NSArray *tabs) {
     NSMutableArray<NSNumber *> *widths=[NSMutableArray array];
     CGFloat end=x;
     for (NSDictionary *node in nodes) {
-        CGFloat width=bookmarkWidth(node[@"title"],[node[@"children"] isKindOfClass:NSArray.class],font);
+        CGFloat width=bookmarkWidth(node[@"title"],font);
         [widths addObject:@(width)];
         end+=MIN(BookmarkMaxWidth,width);
         if (end>limit) break;
@@ -1955,10 +1972,8 @@ static NSArray *groupMenuFields(NSArray *tabs) {
         button.bordered=NO; button.contentTintColor=ThemeColor(ThemeBookmarkText);
         button.font=font; button.alignment=NSTextAlignmentLeft;
         if (full>width) button.toolTip=node[@"title"];
-        if ([node[@"children"] isKindOfClass:NSArray.class]) {
-            button.image=bookmarkFolderIcon();
-            button.imagePosition=NSImageLeft;
-        }
+        button.image=[node[@"children"] isKindOfClass:NSArray.class] ? bookmarkFolderIcon() : ShellSiteIcon(node[@"url"]);
+        button.imagePosition=NSImageLeft;
         button.frame=NSMakeRect(x,y,width,24);
         [self addSubview:button positioned:NSWindowBelow relativeTo:self.dropdown ?: [self viewWithTag:10]];
         x+=width+BookmarkGap;
@@ -2057,6 +2072,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
         if ([node[@"children"] isKindOfClass:NSArray.class]) item.submenu=[self bookmarkMenu:node[@"children"]];
         else if ([node[@"url"] isKindOfClass:NSString.class]) {
             item.target=self; item.action=@selector(openBookmark:); item.representedObject=node[@"url"];
+            item.image=ShellSiteIcon(node[@"url"]);
         } else continue;
         [menu addItem:item];
     }
@@ -2685,6 +2701,29 @@ static NSString *findCountText(NSInteger ordinal, NSInteger total, BOOL limited)
 @end
 #import "ShellKeyboard.h"
 #import "Swipe.h"
+// Icons arrive after the page is shown. Only what is on screen is redrawn, in
+// place: nothing moves, and a menu that is open keeps the icons it has.
+void ShellSiteIconsChanged(NSString *host) {
+    BOOL (^affected)(NSString *)=^BOOL(NSString *address) {
+        NSString *other=[address isKindOfClass:NSString.class] ? [NSURL URLWithString:address].host.lowercaseString : nil;
+        // "www." shares its site's icon.
+        return !host || [other isEqual:host] || [other isEqual:[@"www." stringByAppendingString:host]] ||
+            [host isEqual:[@"www." stringByAppendingString:other ?: @""]];
+    };
+    for (NSWindow *window in NSApp.windows) {
+        ShellView *shell=(ShellView *)window.contentView;
+        if (![shell isKindOfClass:ShellView.class]) continue;
+        for (NSView *view in shell.stripViews)
+            if ([view isKindOfClass:TabButton.class] && affected(((TabButton *)view).url)) view.needsDisplay=YES;
+        for (BookmarkButton *button in shell.subviews) {
+            if (![button isKindOfClass:BookmarkButton.class] || ![button.payload isKindOfClass:NSDictionary.class]) continue;
+            NSDictionary *node=button.payload;
+            if (!node[@"children"] && affected(node[@"url"])) button.image=ShellSiteIcon(node[@"url"]);
+        }
+        if (shell.suggestionPanel.superview) [shell drawSuggestions];
+        [shell.tabSearchController refreshIcons];
+    }
+}
 #import "ShellMenus.h"
 #import "DownloadList.m"
 #import "Library.m"

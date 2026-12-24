@@ -71,6 +71,10 @@ static NSButton *libraryButton(NSString *title, id target, SEL action, NSRect fr
     return button;
 }
 
+static NSImage *nodeIcon(NSDictionary *node) {
+    if (node[@"url"]) return ShellSiteIcon(node[@"url"]);
+    return [NSImage imageWithSystemSymbolName:@"folder" accessibilityDescription:nil];
+}
 static NSString *nodeTitle(NSDictionary *node) {
     NSString *title=node[@"title"];
     if ([title isKindOfClass:NSString.class] && title.length) return title;
@@ -456,8 +460,7 @@ static LibraryManager *manager;
 -(NSView *)outlineView:(NSOutlineView *)view viewForTableColumn:(NSTableColumn *)column item:(NSDictionary *)item {
     if ([column.identifier isEqual:@"url"])
         return libraryCell(view,@"url",[item[@"url"] isKindOfClass:NSString.class] ? item[@"url"] : @"",nil,YES);
-    NSImage *icon=[NSImage imageWithSystemSymbolName:item[@"url"] ? @"globe" : @"folder" accessibilityDescription:nil];
-    return libraryCell(view,@"name",nodeTitle(item),icon,NO);
+    return libraryCell(view,@"name",nodeTitle(item),nodeIcon(item),NO);
 }
 -(void)outlineViewSelectionDidChange:(NSNotification *)notification { [self updateButtons]; }
 
@@ -838,7 +841,7 @@ static void historyForget(NSArray<NSString *> *sites) {
     }
     if ([column.identifier isEqual:@"host"]) return libraryCell(view,@"host",e[@"host"],nil,YES);
     NSString *title=[e[@"title"] length] ? e[@"title"] : e[@"url"];
-    NSTableCellView *cell=libraryCell(view,@"title",title,[NSImage imageWithSystemSymbolName:@"globe" accessibilityDescription:nil],NO);
+    NSTableCellView *cell=libraryCell(view,@"title",title,ShellSiteIcon(e[@"url"]),NO);
     cell.toolTip=e[@"url"];
     return cell;
 }
@@ -877,7 +880,7 @@ static void historyForget(NSArray<NSString *> *sites) {
     [self deleteEntries:entries];
 }
 -(void)deleteEntries:(NSArray *)entries {
-    NSDictionary *reply=LibraryRequest(@{@"op":@"history-delete",@"ids":[entries valueForKey:@"id"]});
+    NSDictionary *reply=LibraryRequest(@{@"op":@"history-delete",@"ids":[entries valueForKey:@"id"],@"urls":[entries valueForKey:@"url"]});
     if (libraryFailed(reply)) return;
     [self reload];
     [self forgetSitesOf:entries];
@@ -1085,7 +1088,7 @@ static LibraryImporter *importer;
 -(BOOL)outlineView:(NSOutlineView *)view isItemExpandable:(id)item { return isFolder(item); }
 -(NSView *)outlineView:(NSOutlineView *)view viewForTableColumn:(NSTableColumn *)column item:(NSDictionary *)item {
     if ([column.identifier isEqual:@"url"]) return libraryCell(view,@"url",item[@"url"] ?: @"",nil,YES);
-    return libraryCell(view,@"name",nodeTitle(item),[NSImage imageWithSystemSymbolName:isFolder(item) ? @"folder" : @"globe" accessibilityDescription:nil],NO);
+    return libraryCell(view,@"name",nodeTitle(item),nodeIcon(item),NO);
 }
 @end
 
@@ -1196,6 +1199,15 @@ NSWindow *LibraryShowClearData(void) {
     return clearData.window;
 }
 
+void LibrarySiteIconsChanged(void) {
+    for (NSTableView *table in @[manager.outline ?: NSNull.null,history.table ?: NSNull.null]) {
+        if (![table isKindOfClass:NSTableView.class]) continue;
+        NSInteger column=[table columnWithIdentifier:table==history.table ? @"title" : @"name"];
+        NSRange rows=[table rowsInRect:table.visibleRect];
+        if (column>=0 && table.window.visible) [table reloadDataForRowIndexes:[NSIndexSet indexSetWithIndexesInRange:rows]
+            columnIndexes:[NSIndexSet indexSetWithIndex:column]];
+    }
+}
 void LibraryRefresh(void) {
     // Called from the host while it may still be handling a request.
     dispatch_async(dispatch_get_main_queue(), ^{

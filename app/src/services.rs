@@ -190,6 +190,19 @@ fn history_entry(raw: &str) -> bool {
     })
 }
 
+/// Small local starter set. No downloads or third-party list licensing.
+pub fn starter_rules() -> RuleSet {
+    RuleSet::new(
+        "starter-1",
+        &[
+            "doubleclick.net",
+            "google-analytics.com",
+            "googlesyndication.com",
+        ],
+    )
+    .expect("static domains")
+}
+
 impl Services {
     pub fn new(smoke: bool) -> Self {
         // Tests must never open the user's profile or Keychain.
@@ -233,16 +246,7 @@ impl Services {
         }
     }
     pub fn rules(&mut self) -> String {
-        // Small local starter set. No downloads or third-party list licensing.
-        let rules = RuleSet::new(
-            "starter-1",
-            &[
-                "doubleclick.net",
-                "google-analytics.com",
-                "googlesyndication.com",
-            ],
-        )
-        .expect("static domains");
+        let rules = starter_rules();
         self.filter_bytes = rules.heap_payload_bytes() as u64;
         self.metrics.record(
             self.start.elapsed(),

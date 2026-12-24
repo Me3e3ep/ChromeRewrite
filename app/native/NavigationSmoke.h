@@ -27,8 +27,16 @@ static uint16_t fixturePort(int fd) {
     return getsockname(fd, (struct sockaddr *)&addr, &length) ? 0 : ntohs(addr.sin_port);
 }
 
-// One request per connection. /old redirects to /new, every other path is a page.
+static NSData *fixtureIcon(void) {
+    NSBitmapImageRep *image = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:16 pixelsHigh:16
+        bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    memset(image.bitmapData, 0xff, image.bytesPerRow * 16);
+    return [image representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+}
+// One request per connection. /old redirects to /new, /icon.png is every
+// page's icon and every other path is a page.
 static void fixtureServe(int fd) {
+    NSData *icon = fixtureIcon();
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         for (;;) {
             int client = accept(fd, NULL, NULL);
@@ -40,9 +48,12 @@ static void fixtureServe(int fd) {
             NSString *reply;
             if (!strcmp(path, "/old")) {
                 reply = @"HTTP/1.1 302 Found\r\nLocation: /new\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            } else if (!strcmp(path, "/icon.png")) {
+                reply = [NSString stringWithFormat:@"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n"
+                    "Content-Length: %lu\r\nConnection: close\r\n\r\n", (unsigned long)icon.length];
             } else {
                 NSString *name = [@(path) stringByReplacingOccurrencesOfString:@"<" withString:@""];
-                NSString *body = [NSString stringWithFormat:@"<!doctype html><title>%@</title>"
+                NSString *body = [NSString stringWithFormat:@"<!doctype html><title>%@</title><link rel=icon href=/icon.png>"
                     "<a id=next href=\"/b\">Next</a><p style=\"height:3000px\">%@</p>", name, name];
                 reply = [NSString stringWithFormat:@"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
                     "Content-Length: %lu\r\nConnection: close\r\n\r\n%@",
@@ -50,6 +61,7 @@ static void fixtureServe(int fd) {
             }
             const char *bytes = reply.UTF8String;
             write(client, bytes, strlen(bytes));
+            if (!strcmp(path, "/icon.png")) write(client, icon.bytes, icon.length);
             close(client);
         }
     });
@@ -352,9 +364,31 @@ static void checkNavigation(BrowserPage *page) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 REQUIRE([shell.address.stringValue isEqual:[fixtureBase stringByAppendingString:@"/a"]], 115);
                 puts("Back availability passed: disabled after a failed first load, enabled when only the error page leads back");
-                navTest = 0; finishSmoke(0);
+                navTest = 25;
+                navigate(shell, [fixtureBase stringByAppendingString:@"/b"]);
             });
         });
+        break;
+    }
+    case 25: { // The Back menu names the earlier page and opens it.
+        if (![path isEqual:@"/b"]) return;
+        NSMenuItem *item = [shell historyMenuForward:NO].itemArray.firstObject;
+        REQUIRE(listIs(web, @"/a", @"/b", @"") && [item.title isEqual:@"/a"] && item.image, 116);
+        navTest = 26;
+        [NSApp sendAction:item.action to:item.target from:item];
+        break;
+    }
+    case 26: { // Deleting the site removes it from the menus and forgets its icon.
+        if (![path isEqual:@"/a"]) return;
+        NSString *address = web.URL.absoluteString;
+        REQUIRE(listIs(web, @"", @"/a", @"/b") && [shell historyMenuForward:YES].numberOfItems == 3, 117);
+        REQUIRE(SiteIconForAddress(address) && ShellSiteIcon(address) == SiteIconForAddress(address), 118);
+        REQUIRE(LibraryRequest(@{@"op":@"history-delete-site", @"host":@"127.0.0.1"})[@"deleted"], 119);
+        REQUIRE(web.canGoForward && [shell historyMenuForward:YES].numberOfItems == 1, 120);
+        forgetSite(@"127.0.0.1");
+        REQUIRE(!SiteIconForAddress(address) && ShellSiteIcon(address), 121);
+        puts("Site icon and Back menu checks passed, also after deleting the site");
+        navTest = 0; finishSmoke(0);
         break;
     }
     case 14:

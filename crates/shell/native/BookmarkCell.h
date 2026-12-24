@@ -1,6 +1,6 @@
 // Bookmarks bar buttons sized as Chrome's: at most 150 points wide with six
-// points at each end. Only a folder has an icon, so only a folder makes room
-// for one, and a title that does not fit ends in an ellipsis.
+// points at each end. Each has a site icon, a globe or a folder before its
+// title, and a title that does not fit ends in an ellipsis.
 static const CGFloat BookmarkMaxWidth=150, BookmarkInset=6, BookmarkIconRoom=22, BookmarkGap=4;
 @interface BookmarkCell : NSButtonCell
 @end
@@ -19,6 +19,6 @@ static const CGFloat BookmarkMaxWidth=150, BookmarkInset=6, BookmarkIconRoom=22,
 }
 @end
 // The width a title needs, before the cap.
-static CGFloat bookmarkWidth(NSString *title, BOOL folder, NSFont *font) {
-    return ceil([title sizeWithAttributes:@{NSFontAttributeName:font}].width)+1+2*BookmarkInset+(folder ? BookmarkIconRoom : 0);
+static CGFloat bookmarkWidth(NSString *title, NSFont *font) {
+    return ceil([title sizeWithAttributes:@{NSFontAttributeName:font}].width)+1+2*BookmarkInset+BookmarkIconRoom;
 }

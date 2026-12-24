@@ -11,7 +11,9 @@
 //     typed, searches embolden what was not.
 //   components/omnibox/browser/autocomplete_match.cc GetVectorIcon: a magnifier
 //     for a search, a clock for a past search, a star for a bookmark and a
-//     globe for any other page. Bundled site icons stand in for favicons.
+//     globe for any other page.
+//   components/omnibox/browser/omnibox_edit_model.cc GetMatchIcon: a page's
+//     own icon comes before all of these, also for a bookmark.
 static const CGFloat SuggestionRowHeight=40, SuggestionMinSecondary=40;
 
 @interface SuggestionRow : NSButton
@@ -81,7 +83,7 @@ static const CGFloat SuggestionRowHeight=40, SuggestionMinSecondary=40;
     }
     _addressMatters=item[@"address"]!=nil;
     _separator=text(@" - ",ThemePopupSecondary);
-    NSImage *site=search || [item[@"kind"] isEqual:@"bookmark"] ? nil : siteIcon([NSURL URLWithString:url]);
+    NSImage *site=search ? nil : [item[@"kind"] isEqual:@"bookmark"] ? bestIcon(url,nil) : siteIcon([NSURL URLWithString:url]);
     self.image=site;
     _symbol=site ? nil : search ? (item[@"past"] ? @"clock" : @"magnifyingglass") : [item[@"kind"] isEqual:@"bookmark"] ? @"star" : @"globe";
     self.accessibilityLabel=_secondary ? [NSString stringWithFormat:@"%@, %@",_primary.string,_secondary.string] : _primary.string;
