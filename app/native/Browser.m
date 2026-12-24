@@ -504,6 +504,8 @@ void page_open(uint64_t tab, uint64_t load, const char *raw) {
     // page cannot scroll further sideways, and navigates through the same
     // back/forward list and delegate callbacks as goBack and goForward.
     web.allowsBackForwardNavigationGestures = YES;
+    // Pinch and two-finger double-tap zoom (PageCommands.h).
+    web.allowsMagnification = YES;
     web.navigationDelegate = page;
     TransferAttach(page, web);
     page.view = web;
@@ -658,6 +660,8 @@ static BOOL canProbe(BrowserPage *page, uint64_t generation) {
         ![page.view isKindOfClass:WKWebView.class] || page.view.superview || page.errorPage ||
         page.unsafeNavigation || !page.finished || page.saving || page.backupChat ||
         page_activity(page.load) || LinkRelated(page) || FullscreenProtects(page)) return NO;
+    // Reloading would lose the pinch and the sideways position.
+    if (PagePinched(page)) return NO;
     WKWebView *web = (WKWebView *)page.view;
     return [web.URL.absoluteString isEqual:page.address] && [web.URL.scheme isEqual:@"https"];
 }
@@ -1371,10 +1375,10 @@ static void checkMediaHints(BrowserPage *page, void (^next)(void)) {
 }
 
 // Every live web view has exactly one loading observer and nothing else does.
-// Every live WebKit page accepts history swipes and page full screen.
+// Every live WebKit page accepts history swipes, pinches and page full screen.
 static BOOL everyWebViewSwipes(void) {
     for (BrowserPage *page in pages.allValues)
-        if ([page.view isKindOfClass:WKWebView.class] && !((WKWebView *)page.view).allowsBackForwardNavigationGestures) return NO;
+        if (PageWebView(page) && !(PageWebView(page).allowsBackForwardNavigationGestures && PageWebView(page).allowsMagnification)) return NO;
     return FullscreenEverywhere();
 }
 static BOOL checkLoadingObservers(void) {
