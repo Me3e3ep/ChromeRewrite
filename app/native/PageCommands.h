@@ -132,7 +132,7 @@ static ShellView *PageShellOf(NSView *view) {
 static BrowserPage *PageSelectedIn(ShellView *shell) {
     NSView *view = shell.content.subviews.firstObject;
     if (!view) return nil;
-    for (BrowserPage *page in pages.allValues) if (page.view == view) return page;
+    for (BrowserPage *page in pages.allValues) if (FullscreenStandIn(page) == view) return page;
     return nil;
 }
 static BrowserPage *PageForWebView(WKWebView *web) {
@@ -141,7 +141,7 @@ static BrowserPage *PageForWebView(WKWebView *web) {
 }
 // Commands from the menu bar and the ⋮ menu act on the key browser window.
 static ShellView *PageCommandShell(void) {
-    NSView *root = NSApp.keyWindow.contentView;
+    NSView *root = FullscreenShell(NSApp.keyWindow) ?: NSApp.keyWindow.contentView;
     return [root isKindOfClass:ShellView.class] ? (ShellView *)root : nil;
 }
 static WKWebView *PageWeb(BrowserPage *page) {
@@ -241,6 +241,7 @@ static NSPrintOperation *PagePrintOperation(BrowserPage *page, NSPrintInfo *info
     return operation;
 }
 static void PagePrint(BrowserPage *page) {
+    FullscreenLeave(page);
     NSPrintOperation *operation = PagePrintOperation(page, [NSPrintInfo.sharedPrintInfo copy]);
     NSWindow *window = page.view.window;
     if (!operation || !window) return;
