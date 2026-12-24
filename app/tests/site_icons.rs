@@ -9,7 +9,8 @@ fn webkit_site_icons() {
     std::fs::create_dir(&dir).unwrap();
     let exe = dir.join("test");
     let built = std::process::Command::new("xcrun")
-        .args(["clang", "-fobjc-arc", "-fblocks", "-Wall"])
+        .args(["clang", "-fobjc-arc", "-fblocks", "-Wall", "-I"])
+        .arg(format!("{native}/../../crates/shell/native"))
         .args(["-Wno-unused-function", "-Wno-unused-const-variable"])
         .args(["-framework", "AppKit", "-framework", "WebKit"])
         .arg(format!("{native}/SiteIconsTest.m"))

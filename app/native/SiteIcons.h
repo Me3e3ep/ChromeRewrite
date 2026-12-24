@@ -168,10 +168,13 @@ static SiteIconReach SiteIconReachable(NSURL *icon, NSURL *page) {
 
 #pragma mark Decoding
 
+#import "IconBacking.h"
+
 @interface SiteIcon : NSObject {
     @public
     size_t width, height;   // At most SiteIconEdge.
     int32_t day;            // Days since 1970 when it was fetched.
+    IconBacking backing;    // From the pixels, once, and not stored on disk.
 }
 @property(strong) NSData *source;  // Digest of the icon's address.
 @property(strong) NSData *pixels;  // Premultiplied BGRA, 4 × width bytes per row.
@@ -185,7 +188,8 @@ static SiteIconReach SiteIconReachable(NSURL *icon, NSURL *page) {
     CGImageRef image = CGImageCreate(width, height, 8, 32, width * 4, space,
         (CGBitmapInfo)kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little, provider, NULL, YES, kCGRenderingIntentDefault);
     double scale = 16.0 / MAX(width, height);
-    if (image) _image = [[NSImage alloc] initWithCGImage:image size:NSMakeSize(width * scale, height * scale)];
+    if (image) _image = IconWithBacking([[NSImage alloc] initWithCGImage:image
+        size:NSMakeSize(width * scale, height * scale)], backing);
     CGImageRelease(image);
     CGDataProviderRelease(provider);
     CGColorSpaceRelease(space);
@@ -262,6 +266,7 @@ static SiteIcon *SiteIconDecode(NSData *data) {
             icon->width = w;
             icon->height = h;
             icon.pixels = pixels;
+            icon->backing = IconBackingFor(pixels.bytes, w, h);
             CGContextRelease(context);
         }
         CGColorSpaceRelease(space);
@@ -342,6 +347,7 @@ static void SiteIconsLoad(void) {
                 icon->day = [entry[3] intValue];
                 icon.source = entry[0];
                 icon.pixels = entry[4];
+                icon->backing = IconBackingFor(icon.pixels.bytes, w, h);
                 slot = icon;
             }
         }

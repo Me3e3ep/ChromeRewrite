@@ -170,6 +170,27 @@ static void decoding(void) {
         }
 }
 
+// A ring of one gray on a clear or solid background.
+static NSData *ring(CGFloat gray, CGFloat background) {
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef c = CGBitmapContextCreate(NULL, 64, 64, 8, 0, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    if (background >= 0) { CGContextSetRGBFillColor(c, background, background, background, 1); CGContextFillRect(c, CGRectMake(0, 0, 64, 64)); }
+    CGContextSetRGBStrokeColor(c, gray, gray, gray, 1);
+    CGContextSetLineWidth(c, 8);
+    CGContextStrokeEllipseInRect(c, CGRectMake(8, 8, 48, 48));
+    CGImageRef cg = CGBitmapContextCreateImage(c);
+    NSData *data = [[[NSBitmapImageRep alloc] initWithCGImage:cg] representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    CGImageRelease(cg); CGContextRelease(c); CGColorSpaceRelease(space);
+    return data;
+}
+// The rule itself is tested in crates/shell/tests/native/site_icons.m.
+static void backing(void) {
+    SiteIcon *dark = SiteIconDecode(ring(0, -1)), *white = SiteIconDecode(ring(1, -1));
+    assert(dark->backing == IconBackingInDark && white->backing == IconBackingInLight);
+    assert(SiteIconDecode(ring(0, 0.1))->backing == IconBackingNone && SiteIconDecode(png(32))->backing == IconBackingNone);
+    assert(NSEqualSizes(dark.image.size, NSMakeSize(16, 16)) && dark.image == dark.image);
+}
+
 static void choosing(void) {
     NSURL *page = U(@"https://a.example:8443/x?y#z");
     NSArray *(^pick)(NSArray *) = ^(NSArray *links) { return SiteIconCandidates(page, links); };
@@ -372,6 +393,8 @@ static void clearing(void) {
     reset();
     route(@"https://keep.example/favicon.ico", @{@"body":png(32)});
     route(@"https://sub.gone.example/favicon.ico", @{@"body":png(32)});
+    route(@"https://dark.example/favicon.ico", @{@"body":ring(0, -1)});
+    SiteIconsRequest(U(@"https://dark.example/"), @[]);
     SiteIconsRequest(U(@"https://keep.example/secret-path?q=1"), @[]);
     SiteIconsRequest(U(@"https://sub.gone.example/"), @[]);
     settle();
@@ -384,13 +407,13 @@ static void clearing(void) {
     forgetRequests();
     assert(SiteIconForAddress(@"https://keep.example/secret-path?q=1") && SiteIconForHost(@"keep.example"));
     settle();
-    assert(!asked().count);
+    assert(!asked().count && siteIconHosts[@"dark.example"]->backing == IconBackingInDark);
 
     // Delete Site takes its subdomains and leaves the rest.
     __block NSUInteger notices = 0;
     id token = [NSNotificationCenter.defaultCenter addObserverForName:SiteIconsDidChange object:nil queue:nil usingBlock:^(NSNotification *n) { notices++; }];
     assert(SiteIconsForget(@"Gone.example"));
-    assert(notices == 1 && !SiteIconForHost(@"sub.gone.example") && SiteIconForHost(@"keep.example"));
+    assert(SiteIconForHost(@"dark.example") && notices == 1 && !SiteIconForHost(@"sub.gone.example") && SiteIconForHost(@"keep.example"));
     assert(!onDisk(@"gone.example") && onDisk(@"keep.example"));
     [NSNotificationCenter.defaultCenter removeObserver:token];
     assert(SiteIconsForget(nil));
@@ -660,6 +683,7 @@ int main(void) {
         SiteIconsConfigure(directory, NULL, nil);
         addresses();
         decoding();
+        backing();
         choosing();
         fetching();
         refusals();

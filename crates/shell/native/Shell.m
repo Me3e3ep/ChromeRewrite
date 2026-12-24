@@ -73,6 +73,7 @@ static void scrollDuringDrag(NSView *strip, NSPoint q) {
     if (q.x<NSMinX(visible)+12) [strip scrollPoint:NSMakePoint(NSMinX(visible)-24,0)];
     else if (q.x>NSMaxX(visible)-12) [strip scrollPoint:NSMakePoint(NSMinX(visible)+24,0)];
 }
+#import "IconBacking.h"
 // The one place that draws a tab's icon in the strip, 16 points at `slot`.
 // The site's own icon comes first, then the bundled one, then the globe.
 static ShellSiteIconSource siteIconSource;
@@ -123,7 +124,7 @@ static NSImage *bundledIcon(NSURL *url) {
                     return YES;
                 }];
                 githubMark=image;
-            }
+            } else image=IconWithBacking(image,IconBackingForImage(image));
             loaded[key]=image;
         }
         icons=[loaded copy];
