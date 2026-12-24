@@ -66,6 +66,7 @@ static NSString *const UnloadLedgerSource =
      "  }, {capture: true, passive: true});"
     // Set by the page-world hook below. A page can only add these.
      "addEventListener('chromerewrite-unload-veto', () => mark('beforeunload'), true);"
+     "addEventListener('chromerewrite-unload-frame', () => mark('frame'), true);"
      "addEventListener('chromerewrite-unload-rawmedia', () => mark('raw-media'), true);"
     // Whether this frame really plays media now. WebKit also reports elements
     // that never played or are paused as playing. Media events reach the window
@@ -177,7 +178,7 @@ static NSString *const UnloadLedgerSource =
      "globalThis.untouchedReport = (expected, webkitPlaying) => {"
      "  let bits = 0;"
      "  for (const k of sticky)"
-     "    bits |= {input: 4, canvas: 4, keys: 8, 'frame-click': 16, edited: 64, beforeunload: 1024, click: 32768}[k] ?? 0;"
+     "    bits |= {input: 4, canvas: 4, keys: 8, 'frame-click': 16, edited: 64, beforeunload: 1024, frame: 16384, click: 32768}[k] ?? 0;"
      "  if (performance.now() - media <= 60000) bits |= 128;"
      "  if (location.href !== expected || location.protocol !== 'https:' || document.readyState !== 'complete' ||"
      "      !document.body || document.designMode !== 'off' || !getSelection()?.isCollapsed) bits |= 16384;"
@@ -199,11 +200,13 @@ static NSString *const UnloadLedgerSource =
      "  if (document.fullscreenElement || document.webkitFullscreenElement) bits |= 2048;"
      "  if (document.pictureInPictureElement) bits |= 4096;"
      "  if (window.opener) bits |= 8192;"
+     "  const frameTags = 'iframe,frame,frameset,object,embed';"
      "  let sourced = false;"
      "  const roots = [document];"
      "  for (let i = 0; i < roots.length && !bits; i++) {"
      "    for (const e of roots[i].querySelectorAll('*')) {"
      "      if (e.shadowRoot) roots.push(e.shadowRoot);"
+     "      if (e.matches(frameTags)) bits |= 16384;"
      "      if (e.matches('input,textarea,select') && edited(e)) bits |= 64;"
      "      if (e instanceof HTMLMediaElement) {"
      "        if (e.currentSrc || e.src || e.querySelector('source')) sourced = true;"
@@ -221,9 +224,18 @@ static NSString *const UnloadLedgerSource =
      "  if (webkitPlaying && (window.length || !sourced || session)) bits |= 128;"
      "  for (const e of known) if (started(e)) bits |= 128;"
      "  if (handlers()) bits |= 1024;"
+    // Any subframe keeps the page: its document, storage and activity cannot
+    // all be checked, also when it is cross-origin, sandboxed or still empty.
+    // The walk above finds frames in shadow roots.
+     "  if (window.length || document.querySelector(frameTags)) bits |= 16384;"
+    // A state object on the current entry comes back only with WebKit's saved
+    // history, which the host then keeps even for a single entry. A state that
+    // cannot be read counts as one.
+     "  let stateful = true;"
+     "  try { stateful = history.state !== null; } catch (e) {}"
     // Only a page nothing else keeps sends its storage, as pairs of strings,
     // with the origin the host puts it back into.
-     "  return [location.href, scrollX, scrollY, bits, bits & ~1024 ? null : saved, location.origin];"
+     "  return [location.href, scrollX, scrollY, bits, bits & ~1024 ? null : saved, location.origin, stateful];"
      "};"
      "})();";
 
@@ -243,7 +255,7 @@ static NSString *const UnloadRegistrationSource =
      "const define = Object.defineProperty, describe = Object.getOwnPropertyDescriptor, protoOf = Object.getPrototypeOf;"
      "const signal = name => () => { try { apply(fire, target, [new Ev(name)]); } catch (e) {} };"
      "const veto = signal('chromerewrite-unload-veto'), raw = signal('chromerewrite-unload-rawmedia');"
-     "const shadowMedia = signal('chromerewrite-unload-shadowmedia');"
+     "const shadowMedia = signal('chromerewrite-unload-shadowmedia'), framed = signal('chromerewrite-unload-frame');"
      "const natives = new WeakMap();"
      "const wrap = (f, trap) => { const p = new Proxy(f, {apply: trap}); natives.set(p, f); return p; };"
      "const own = Function.prototype, text = own.toString;"
@@ -299,11 +311,29 @@ static NSString *const UnloadRegistrationSource =
     // Media events stop at a shadow root. Forward them, and trust WebKit for a
     // closed root, which the ledger cannot look inside.
      "const element = Element.prototype;"
+     "const matches = element.matches, find = element.querySelector, isShadow = r => r instanceof ShadowRoot;"
+     "const rootOf = Node.prototype.getRootNode, Observer = window.MutationObserver;"
+     "const observe = Observer && Observer.prototype.observe;"
+     "const frameTags = 'iframe,frame,frameset,object,embed';"
+    // The ledger cannot look inside a closed root, nor into a root nested in
+    // one: a frame added there marks the page as one with frames.
+     "const holdsFrame = n => { try { return n.nodeType === 1 && (apply(matches, n, [frameTags]) || apply(find, n, [frameTags]) !== null); } catch (e) { return true; } };"
+     "const watch = root => {"
+     "  try {"
+     "    apply(observe, construct(Observer, [records => {"
+     "      for (const r of records) for (const n of r.addedNodes) if (holdsFrame(n)) { framed(); return; }"
+     "    }]), [root, {childList: true, subtree: true}]);"
+     "  } catch (e) { framed(); }"
+     "};"
      "if (element.attachShadow) element.attachShadow = wrap(element.attachShadow, (attach, self, args) => {"
      "  const root = apply(attach, self, args);"
      "  for (const type of ['play','playing','pause','ended','emptied','volumechange','seeking'])"
      "    apply(listen, root, [type, e => { if (e.isTrusted) shadowMedia(); }, true]);"
-     "  if (args[0] && args[0].mode === 'closed') raw();"
+     "  const closed = args[0] && args[0].mode === 'closed';"
+     "  if (closed) raw();"
+     "  let nested = false;"
+     "  try { nested = isShadow(apply(rootOf, self, [])); } catch (e) { nested = true; }"
+     "  if (closed || nested) watch(root);"
      "  return root;"
      "});"
      "})();";
@@ -315,6 +345,8 @@ static NSString *const UnloadRegistrationSource =
 @property uint32_t marks;
 @property NSTimeInterval mediaAt, probedAt;
 @property BOOL probing, rawMedia;
+// The last probe found a state object on the current history entry.
+@property BOOL stateful;
 // Frames whose ledger reports media really playing.
 @property(nonatomic, strong) NSMutableSet<NSString *> *playingFrames;
 // Live subframes by ledger ID, for the probe.
@@ -360,7 +392,7 @@ static void sampleMedia(BrowserPage *page, dispatch_group_t checks);
         if ([message.body isEqual:@"raw-media"]) { state.rawMedia = YES; sampleMedia(page, nil); return; }
         NSDictionary *bits = @{@"input": @(UnloadInput), @"canvas": @(UnloadInput), @"keys": @(UnloadKeys),
                                @"frame-click": @(UnloadFrameClick), @"edited": @(UnloadEdited), @"click": @(UnloadClick),
-                               @"beforeunload": @(UnloadBeforeUnload), @"media": @0};
+                               @"beforeunload": @(UnloadBeforeUnload), @"frame": @(UnloadUnrestorable), @"media": @0};
         NSNumber *bit = [message.body isKindOfClass:NSString.class] ? bits[message.body] : nil;
         // Media marks only refresh the grace period. Anything unexpected keeps the page.
         state.marks |= bit ? bit.unsignedIntValue : UnloadUnrestorable;
@@ -387,6 +419,7 @@ static void UnloadReset(BrowserPage *page) {
     UnloadState *state = [unloadStates objectForKey:page];
     state.marks = 0;
     state.rawMedia = NO;
+    state.stateful = NO;
     [state.playingFrames removeAllObjects];
     [state.frames removeAllObjects];
 }
@@ -439,44 +472,83 @@ static BOOL UnloadMayProbe(BrowserPage *page) {
 // nil, sent only by a page no other veto keeps; `origin` its location.origin.
 // WebKit's raw playback answer goes to the report, which keeps the page
 // unless the top frame explains it and has no subframes.
+// Smoke hook: runs just before the second look, as a page might change.
+static void (^smokeProbeRecheck)(BrowserPage *page, WKWebView *web);
+// One answer from the top frame's ledger, in its expected shape, or nil.
+API_AVAILABLE(macos(12.0))
+static void UnloadReport(BrowserPage *page, WKWebView *web, BOOL (^valid)(void), void (^got)(NSArray *value)) {
+    [web requestMediaPlaybackStateWithCompletionHandler:^(WKMediaPlaybackState playback) {
+        if (!valid()) { got(nil); return; }
+        [web callAsyncJavaScript:@"return globalThis.untouchedReport?.(expected, playing) ?? null"
+            arguments:@{@"expected": page.address ?: @"", @"playing": @(playback == WKMediaPlaybackStatePlaying)}
+            inFrame:nil inContentWorld:UnloadWorld()
+            completionHandler:^(id value, NSError *error) {
+                if (error || !valid() || ![value isKindOfClass:NSArray.class] || [value count] != 7 ||
+                    ![value[0] isEqual:page.address] || ![value[1] isKindOfClass:NSNumber.class] ||
+                    ![value[2] isKindOfClass:NSNumber.class] || ![value[3] isKindOfClass:NSNumber.class] ||
+                    ![value[6] isKindOfClass:NSNumber.class]) { got(nil); return; }
+                double reported = [value[3] doubleValue];
+                if (reported < 0 || reported > UINT32_MAX || reported != floor(reported)) { got(nil); return; }
+                NSArray *entries = [value[4] isKindOfClass:NSArray.class] ? value[4] : nil;
+                if ((!entries && value[4] != NSNull.null) || entries.count % 2) { got(nil); return; }
+                for (id item in entries) if (![item isKindOfClass:NSString.class]) { got(nil); return; }
+                NSString *origin = [value[5] isKindOfClass:NSString.class] ? value[5] : nil;
+                if (entries && (!origin.length || [origin isEqual:@"null"])) { got(nil); return; }
+                got(value);
+            }];
+    }];
+}
+
+// What only the host sees, at this moment.
+static uint32_t UnloadHostBits(BrowserPage *page, WKWebView *web, UnloadState *state) {
+    uint32_t bits = 0;
+    if (UnloadNow() - state.mediaAt <= UnloadAudioGrace) bits |= UnloadMedia;
+    if (@available(macOS 13.0, *))
+        if (web.fullscreenState != WKFullscreenStateNotInFullscreen) bits |= UnloadFullscreen;
+    if (web.cameraCaptureState != WKMediaCaptureStateNone ||
+        web.microphoneCaptureState != WKMediaCaptureStateNone) bits |= UnloadCapture;
+    if (TransferActivity(page.load)) bits |= UnloadTransfer;
+    if (LinkRelated(page)) bits |= UnloadRelated;
+    // A subframe ledger has spoken: the page has frames.
+    if (state.frames.count) bits |= UnloadUnrestorable;
+    return bits;
+}
+
+// An answer that would release the page is checked once more just before it
+// is given: the same document, the same report, no new mark, no frame and
+// nothing new on the host's side. Anything else gives no answer.
 API_AVAILABLE(macos(12.0))
 static void UnloadProbe(BrowserPage *page, WKWebView *web, BOOL (^valid)(void),
                         void (^done)(uint32_t bits, double x, double y, NSArray<NSString *> *entries, NSString *origin)) {
     UnloadState *state = UnloadStateFor(page);
     state.probing = YES;
     state.probedAt = UnloadNow();
-    [web requestMediaPlaybackStateWithCompletionHandler:^(WKMediaPlaybackState playback) {
-        if (!valid()) { state.probing = NO; return; }
-        [web callAsyncJavaScript:@"return globalThis.untouchedReport?.(expected, playing) ?? null"
-            arguments:@{@"expected": page.address ?: @"", @"playing": @(playback == WKMediaPlaybackStatePlaying)}
-            inFrame:nil inContentWorld:UnloadWorld()
-            completionHandler:^(id value, NSError *error) {
+    uint32_t marks = state.marks;
+    UnloadReport(page, web, valid, ^(NSArray *value) {
+        if (!value) { state.probing = NO; return; }
+        uint32_t top = [value[3] unsignedIntValue] | state.marks | UnloadAnswered;
+        UnloadAskFrames(web, state.frames.allValues, top, ^(BOOL answered, uint32_t bits) {
+            if (!answered || !valid()) { state.probing = NO; return; }
+            bits |= UnloadHostBits(page, web, state);
+            NSArray *entries = [value[4] isKindOfClass:NSArray.class] && [value[4] count] ? value[4] : nil;
+            NSString *origin = [value[5] isKindOfClass:NSString.class] ? value[5] : nil;
+            void (^answer)(uint32_t) = ^(uint32_t final) {
                 state.probing = NO;
-                if (error || !valid() || ![value isKindOfClass:NSArray.class] || [value count] != 6 ||
-                    ![value[0] isEqual:page.address] || ![value[1] isKindOfClass:NSNumber.class] ||
-                    ![value[2] isKindOfClass:NSNumber.class] || ![value[3] isKindOfClass:NSNumber.class]) return;
-                double reported = [value[3] doubleValue];
-                if (reported < 0 || reported > UINT32_MAX || reported != floor(reported)) return;
-                NSArray *entries = [value[4] isKindOfClass:NSArray.class] ? value[4] : nil;
-                if (!entries && value[4] != NSNull.null) return;
-                if (entries.count % 2) return;
-                for (id item in entries) if (![item isKindOfClass:NSString.class]) return;
-                NSString *origin = [value[5] isKindOfClass:NSString.class] ? value[5] : nil;
-                if (entries && (!origin.length || [origin isEqual:@"null"])) return;
-                uint32_t top = (uint32_t)reported | state.marks | UnloadAnswered;
-                UnloadAskFrames(web, state.frames.allValues, top, ^(BOOL answered, uint32_t bits) {
-                    if (!answered || !valid()) return;
-                    if (UnloadNow() - state.mediaAt <= UnloadAudioGrace) bits |= UnloadMedia;
-                    if (@available(macOS 13.0, *))
-                        if (web.fullscreenState != WKFullscreenStateNotInFullscreen) bits |= UnloadFullscreen;
-                    if (web.cameraCaptureState != WKMediaCaptureStateNone ||
-                        web.microphoneCaptureState != WKMediaCaptureStateNone) bits |= UnloadCapture;
-                    if (TransferActivity(page.load)) bits |= UnloadTransfer;
-                    if (LinkRelated(page)) bits |= UnloadRelated;
-                    done(bits, [value[1] doubleValue], [value[2] doubleValue], entries.count ? entries : nil, origin);
-                });
-            }];
-    }];
+                state.stateful = [value[6] boolValue];
+                done(final, [value[1] doubleValue], [value[2] doubleValue], entries, origin);
+            };
+            if (bits != UnloadAnswered) { answer(bits); return; }
+            if (smoke && smokeProbeRecheck) smokeProbeRecheck(page, web);
+            UnloadReport(page, web, valid, ^(NSArray *again) {
+                if (!again || ![again isEqual:value] || state.marks != marks || !valid() ||
+                    ([again[3] unsignedIntValue] | state.marks | UnloadAnswered | UnloadHostBits(page, web, state)) != UnloadAnswered) {
+                    state.probing = NO;
+                    return;
+                }
+                answer(UnloadAnswered);
+            });
+        });
+    });
 }
 
 // Return a reloaded untouched page to its reading point. Late layout gets two

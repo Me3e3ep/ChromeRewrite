@@ -64,6 +64,9 @@ static NSData *tdPage(NSString *path) {
         body = @"<!doctype html><title>Restored</title><script>const all = [];"
                 "for (let i = 0; i < sessionStorage.length; i++) { const k = sessionStorage.key(i); all.push([k, sessionStorage.getItem(k)]); }"
                 "window.first = all; if (!all.length) sessionStorage.setItem('fresh', '1');</script><p>Restored</p>";
+    else if ([path hasPrefix:@"/td/state"])
+        // The first script notes the state object its entry came back with.
+        body = @"<!doctype html><title>State</title><script>window.firstState = JSON.stringify(history.state)</script><p>State</p>";
     else if ([path hasPrefix:@"/td/bu-"]) {
         // beforeunload handlers that note any call, and leave a mark in
         // sessionStorage when a real navigation runs them.
@@ -171,6 +174,174 @@ static void tdStorage(BrowserPage *page, NSString *want, int code, dispatch_bloc
         }];
 }
 
+static NSString *tdURL6(NSString *path) { return [NSString stringWithFormat:@"http://[::1]:%d%@", tdOther, path]; }
+// One kind of deletion, as the browser does it.
+static void tdDelete(NSString *kind) {
+    if ([kind isEqual:@"site"])
+        [NSNotificationCenter.defaultCenter postNotificationName:SiteInfoDataRemoved object:nil userInfo:@{@"names": @[@"127.0.0.1"]}];
+    else if ([kind isEqual:@"cache"])
+        ClearSiteData(WKWebsiteDataStore.nonPersistentDataStore, [NSSet setWithObject:WKWebsiteDataTypeDiskCache], NSDate.distantPast, ^{});
+    else if ([kind isEqual:@"all"])
+        ClearSiteData(WKWebsiteDataStore.nonPersistentDataStore, siteDataTypes(YES, YES), NSDate.distantPast, ^{});
+    else {
+        // History only. Other tabs' flags are put back for the rest of the run.
+        NSMutableDictionary *flags = [NSMutableDictionary dictionary];
+        for (BrowserPage *p in pages.allValues) flags[@(p.load)] = @[@(p.historyCleared), @(p.approved)];
+        web_invalidate_history();
+        for (BrowserPage *p in pages.allValues) { p.historyCleared = [flags[@(p.load)][0] boolValue]; p.approved = [flags[@(p.load)][1] boolValue]; }
+    }
+}
+// Two released sites, one deletion, then both reopened: each sees its own
+// data only if the deletion left it.
+static void tdTwoSites(NSArray<NSString *> *kinds, NSArray *entries, dispatch_block_t next) {
+    if (!kinds.count) { next(); return; }
+    NSString *kind = kinds.firstObject;
+    NSArray *rest = [kinds subarrayWithRange:NSMakeRange(1, kinds.count - 1)];
+    uint64_t a = ++tdNext, b = ++tdNext, la = ++tdNext, lb = ++tdNext;
+    TabDataHold(a, TabDataFrom(tdURL(@"/td/page"), tdOrigin(), entries));
+    tabData[@(a)].history = tdSingle[@"/td/page"];
+    TabDataHold(b, TabDataFrom(tdURL6(@"/td/page"), [NSString stringWithFormat:@"http://[::1]:%d", tdOther], @[@"other", @"site"]));
+    tdDelete(kind);
+    if ([kind isEqual:@"history"] && tabData[@(a)].history) { unloadFail(222, @"history clear kept the entry saved with tab data"); return; }
+    BOOL keepA = [kind isEqual:@"cache"] || [kind isEqual:@"history"], keepB = ![kind isEqual:@"all"];
+    if (!!tabData[@(a)] != keepA || !!tabData[@(b)] != keepB) { unloadFail(222, [kind stringByAppendingString:@" deletion held the wrong tab data"]); return; }
+    page_open(a, la, tdURL(@"/td/page").UTF8String);
+    page_open(b, lb, tdURL6(@"/td/page").UTF8String);
+    BrowserPage *pa = pages[@(la)], *pb = pages[@(lb)];
+    unloadWait(^BOOL { return tdLoaded(pa) && tdLoaded(pb); }, 8, 222, [kind stringByAppendingString:@": reopened sites did not load"], ^{
+        tdSaw(pa, keepA ? entries : @[], 222, ^{
+            tdSaw(pb, keepB ? @[@"other", @"site"] : @[], 222, ^{
+                if (tabData[@(a)] || tabData[@(b)]) { unloadFail(222, [kind stringByAppendingString:@": tab data held after reopening"]); return; }
+                page_close(la);
+                page_close(lb);
+                tdTwoSites(rest, entries, next);
+            });
+        });
+    });
+}
+// A deletion while the restore's script is running: deleted values never
+// reach the page, and a deletion that does not cover them changes nothing.
+static void tdDeleteDuring(NSArray<NSString *> *kinds, NSArray *entries, dispatch_block_t next) {
+    if (!kinds.count) { smokeSeedFault = nil; next(); return; }
+    NSString *kind = kinds.firstObject;
+    NSArray *rest = [kinds subarrayWithRange:NSMakeRange(1, kinds.count - 1)];
+    BOOL deleted = [kind isEqual:@"site"] || [kind isEqual:@"all"];
+    [smokeSeedLog removeAllObjects];
+    smokeSeedFault = ^NSString *(WKWebView *web, NSUInteger attempt) { return attempt == 1 ? @"quick" : nil; };
+    uint64_t tab = ++tdNext;
+    BrowserPage *p = tdOpen(tab, @"/td/page", entries, nil);
+    unloadWait(^BOOL { return [[p.tabDataSeeder valueForKey:@"writing"] boolValue]; }, 5, 223, @"restore script not running", ^{
+        tdDelete(kind);
+        unloadWait(^BOOL { return tdLoaded(p); }, 8, 223, [kind stringByAppendingString:@": page did not load after a deletion during its restore"], ^{
+            NSArray *log = deleted ? @[@"dropped"] : @[@"ok"];
+            if (!tdLog(log) || tabData[@(tab)]) { unloadFail(223, [NSString stringWithFormat:@"%@ during a restore: %@", kind, smokeSeedLog]); return; }
+            tdSaw(p, deleted ? @[] : entries, 223, ^{
+                page_close(p.load);
+                tdDeleteDuring(rest, entries, next);
+            });
+        });
+    });
+}
+// The restore's answer and its timeout arrive after the user navigated
+// away or closed the tab, in either order: the new page stays as it is.
+// "quick" answers before the timeout, "busy" after it, "stall" never. The
+// cases run side by side, each with its own fault.
+static void tdLate(NSArray<NSString *> *cases, dispatch_block_t next) {
+    [smokeSeedLog removeAllObjects];
+    NSMapTable<WKWebView *, NSString *> *faults = [NSMapTable weakToStrongObjectsMapTable];
+    smokeSeedFault = ^NSString *(WKWebView *web, NSUInteger attempt) { return [faults objectForKey:web]; };
+    __block NSUInteger left = cases.count;
+    void (^finished)(void) = ^{
+        if (--left) return;
+        if (smokeSeedLog.count) { unloadFail(225, [NSString stringWithFormat:@"late restore events acted: %@", smokeSeedLog]); return; }
+        smokeSeedFault = nil;
+        next();
+    };
+    for (NSString *name in cases) {
+        NSArray *parts = [name componentsSeparatedByString:@"-"];
+        NSString *fault = parts[0];
+        BOOL closing = [parts[1] isEqual:@"close"];
+        uint64_t tab = ++tdNext, load = ++tdNext;
+        TabDataHold(tab, TabDataFrom(tdURL(@"/td/page"), tdOrigin(), @[@"k", @"v"]));
+        // The fault is looked up only once the seed document has loaded.
+        page_open(tab, load, tdURL(@"/td/page").UTF8String);
+        BrowserPage *p = pages[@(load)];
+        WKWebView *w = (WKWebView *)p.view;
+        [faults setObject:fault forKey:w];
+        BOOL (^started)(void) = ^BOOL {
+            return [fault isEqual:@"stall"] ? w.URL && !w.loading : [[p.tabDataSeeder valueForKey:@"writing"] boolValue];
+        };
+        unloadWait(started, 5, 225, [name stringByAppendingString:@": restore did not start"], ^{
+            uint64_t to = ++tdNext;
+            if (closing) {
+                page_close(p.load);
+                // Past the busy answer (1.2 s) and the timeout (1 s).
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1400 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                    if (p.tabDataSeeder) { unloadFail(225, [name stringByAppendingString:@": closed tab still restoring"]); return; }
+                    web_forget_tab_data(tab);
+                    finished();
+                });
+                return;
+            }
+            page_navigate(tab, p.load, to, tdURL(@"/td/c").UTF8String);
+            unloadWait(^BOOL { return tdLoaded(p) && [w.URL.path isEqual:@"/td/c"]; }, 5, 225, [name stringByAppendingString:@": did not navigate"], ^{
+                [w evaluateJavaScript:@"window.mark = 1; 0" completionHandler:^(id v, NSError *e) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1200 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                        [w evaluateJavaScript:@"window.mark === 1 && location.pathname" completionHandler:^(id same, NSError *e2) {
+                            if (![same isEqual:@"/td/c"] || tabData[@(tab)] || w.loading) {
+                                unloadFail(225, [NSString stringWithFormat:@"%@: late restore events changed the new page: %@", name, same]); return;
+                            }
+                            page_close(to);
+                            finished();
+                        }];
+                    });
+                }];
+            });
+        });
+    }
+}
+// A single entry's state object comes back with WebKit's saved history; a
+// page without one saves none; clearing history drops it.
+static void tdState(dispatch_block_t next) {
+    BrowserPage *p = tdOpen(++tdNext, @"/td/state", nil, nil), *q = tdOpen(++tdNext, @"/td/state-none", nil, nil);
+    WKWebView *w = (WKWebView *)p.view;
+    unloadWait(^BOOL { return tdLoaded(p) && tdLoaded(q); }, 5, 224, @"state pages", ^{
+        [w evaluateJavaScript:@"history.replaceState({deep: {list: [1, 'two']}, text: 'x'}, ''); JSON.stringify(history.state)" completionHandler:^(id want, NSError *e) {
+            UnloadProbe(p, w, ^BOOL { return YES; }, ^(uint32_t bits, double x, double y, NSArray *en, NSString *o) {
+                UnloadProbe(q, (WKWebView *)q.view, ^BOOL { return YES; }, ^(uint32_t bits2, double x2, double y2, NSArray *en2, NSString *o2) {
+                    uint32_t signals = 0, none = 0;
+                    NSData *saved = webReleaseHistory(p, w, &signals);
+                    NSData *empty = webReleaseHistory(q, (WKWebView *)q.view, &none);
+                    if (!UnloadStateFor(p).stateful || !saved.length || signals) { unloadFail(224, @"single entry with a state object saved no history"); return; }
+                    if (UnloadStateFor(q).stateful || empty.length || none) { unloadFail(224, @"single entry without state saved history"); return; }
+                    page_close(p.load);
+                    page_close(q.load);
+                    BrowserPage *r = tdOpen(++tdNext, @"/td/state", nil, saved);
+                    unloadWait(^BOOL { return tdLoaded(r); }, 5, 224, @"state page reopened", ^{
+                        [(WKWebView *)r.view evaluateJavaScript:@"[window.firstState, location.pathname]" completionHandler:^(id got, NSError *e2) {
+                            if (![got isEqual:@[want, @"/td/state"]]) { unloadFail(224, [NSString stringWithFormat:@"state after reopening: %@, expected %@", got, want]); return; }
+                            page_close(r.load);
+                            // Clearing history between release and reopening: the entry never returns.
+                            uint64_t tab = ++tdNext;
+                            web_stage_history(tab, tdURL(@"/td/state").UTF8String, saved.bytes, saved.length);
+                            tdDelete(@"history");
+                            uint64_t load = ++tdNext;
+                            page_open(tab, load, tdURL(@"/td/state").UTF8String);
+                            BrowserPage *c = pages[@(load)];
+                            unloadWait(^BOOL { return tdLoaded(c); }, 5, 224, @"state page after clearing history", ^{
+                                [(WKWebView *)c.view evaluateJavaScript:@"window.firstState" completionHandler:^(id cleared, NSError *e3) {
+                                    if (![cleared isEqual:@"null"]) { unloadFail(224, [NSString stringWithFormat:@"state returned after clearing history: %@", cleared]); return; }
+                                    page_close(load);
+                                    next();
+                                }];
+                            });
+                        }];
+                    });
+                });
+            });
+        }];
+    });
+}
 static void TabDataSmoke(ShellView *shell, dispatch_block_t done) {
     tdPort = transferServe(^NSData *(NSString *path, int fd) { return tdPage(path); });
     // [::1] is another site, for the redirect.
@@ -515,13 +686,19 @@ static void TabDataSmoke(ShellView *shell, dispatch_block_t done) {
             web_forget_tab_data(b);
             next();
         },
+        ^(dispatch_block_t next) { tdTwoSites(@[@"site", @"cache", @"history", @"all"], entries, next); },
+        ^(dispatch_block_t next) { tdDeleteDuring(@[@"site", @"all", @"cache", @"history"], entries, next); },
+        ^(dispatch_block_t next) { tdState(next); },
+        ^(dispatch_block_t next) { tdLate(@[@"quick-nav", @"busy-nav", @"stall-nav", @"busy-close"], next); },
     ];
     tdRun(steps, 0, ^{
         if (tabData.count || tabDataBytes) { unloadFail(216, @"tab data left after the stage"); return; }
         puts("Tab data checks passed: seen by the first script, confirmed before it is dropped, kept with a Back list, no beforeunload handler run or used up by the probe, no entry left by a redirect, "
              "navigation (Back then reaching the page), Reload, Stop, Back, Forward and close during a restore, a retry after a script error, stall, crash or crash before the script, a crash reported twice, a slow script waited for, "
              "an error page that keeps the data until Reload, the script's document, origin, empty-storage, retry and quota guards, an IPv6 origin, "
-             "and Site Info removal for one site");
+             "Site Info removal for one site; two sites through Site Info, cache-only, history-only and all-data deletion, each also during a restore; "
+             "a single entry's state object back after reopening and gone after clearing history; "
+             "a restore's late answer or timeout, in either order, after navigating away or closing changes nothing");
         done();
     });
 }

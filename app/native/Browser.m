@@ -85,6 +85,7 @@ void user_notice(const char *message) {
 
 // A released tab's sessionStorage on its way back into the reopened tab.
 @interface TabDataSeeder : NSObject <WKNavigationDelegate>
+- (void)dropped API_AVAILABLE(macos(12.0));
 @property BOOL failed;
 - (void)restart;
 - (void)cancel;
@@ -497,8 +498,15 @@ static void TabDataHold(uint64_t tab, TabData *data) {
     tabData[@(tab)] = data;
     tabDataBytes += data.bytes;
 }
+// Deleted data: a restore still using it stops and removes what it wrote.
+static void TabDataDelete(uint64_t tab) {
+    for (BrowserPage *page in pages.allValues)
+        if (page.tab == tab && page.tabDataSeeder)
+            if (@available(macOS 12.0, *)) [page.tabDataSeeder dropped];
+    web_forget_tab_data(tab);
+}
 void web_drop_tab_data(void) {
-    for (NSNumber *tab in tabData.allKeys) web_forget_tab_data(tab.unsignedLongLongValue);
+    for (NSNumber *tab in tabData.allKeys) TabDataDelete(tab.unsignedLongLongValue);
 }
 // Site Info removed every data type of these WebKit records, which may cover
 // subdomains: drop held data of any host they name. A host that cannot be
@@ -511,7 +519,7 @@ static void TabDataDropSites(NSArray<NSString *> *names) {
             NSString *name = [raw.lowercaseString stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"[]"]];
             if (!name.length || [host isEqual:name] || [host hasSuffix:[@"." stringByAppendingString:name]]) match = YES;
         }
-        if (match) web_forget_tab_data(tab.unsignedLongLongValue);
+        if (match) TabDataDelete(tab.unsignedLongLongValue);
     }
 }
 // The coordinator releases the page whose answer is being certified.
@@ -529,6 +537,8 @@ static NSMutableDictionary<NSNumber *, NSArray *> *stagedHistory;
 // them again after a history clear, even after a later navigation.
 void web_invalidate_history(void) {
     [stagedHistory removeAllObjects];
+    // Held data keeps its storage, but not its saved entry.
+    for (TabData *data in tabData.allValues) data.history = nil;
     // A loaded tab keeps its sessionStorage when history is cleared, so held
     // tab data stays too. Clearing site data drops it.
     for (BrowserPage *page in pages.allValues) {
@@ -693,13 +703,21 @@ static NSString *const TabDataSeedScript =
      "const undo = () => { for (const k of keys) sessionStorage.removeItem(k); };"
      "if (again) undo();"
      "if (sessionStorage.length) return 'occupied';"
+    // For TabDataSeedClear, should the data be deleted while this runs.
+     "globalThis.seededKeys = keys;"
      "try { for (let i = 0; i + 1 < items.length; i += 2) sessionStorage.setItem(items[i], items[i + 1]); }"
      "catch (e) { undo(); return 'quota'; }"
      "let same = sessionStorage.length === keys.length;"
      "for (let i = 0; i + 1 < items.length; i += 2) if (sessionStorage.getItem(items[i]) !== items[i + 1]) same = false;"
      "if (!same) { undo(); return 'mismatch'; }"
      "return 'ok';";
-// Smoke hooks: a fault for an attempt ("stall", "throw", "busy" or "crash"),
+// Data deleted during a restore: remove what the seed wrote in its own
+// document, never anything else.
+static NSString *const TabDataSeedClear =
+    @"if (document.querySelector('meta[name=\"chromerewrite-seed\"]')?.content !== nonce) return false;"
+     "for (const k of globalThis.seededKeys ?? []) sessionStorage.removeItem(k);"
+     "return true;";
+// Smoke hooks: a fault for an attempt ("stall", "throw", "busy", "quick" or "crash"),
 // and the outcome of every attempt.
 static NSString *(^smokeSeedFault)(WKWebView *web, NSUInteger attempt);
 static NSMutableArray<NSString *> *smokeSeedLog;
@@ -756,7 +774,8 @@ static BOOL applySavedHistory(BrowserPage *page, WKWebView *web, NSString *text,
     for (NSData *item in self.data.items)
         [items addObject:[[NSString alloc] initWithCharacters:item.bytes length:item.length / sizeof(unichar)]];
     NSString *script = [fault isEqual:@"throw"] ? @"throw new Error('seed')"
-                     : [fault isEqual:@"busy"] ? [@"const end = Date.now() + 2000; while (Date.now() < end);" stringByAppendingString:TabDataSeedScript]
+                     : [fault isEqual:@"busy"] ? [@"const end = Date.now() + 1200; while (Date.now() < end);" stringByAppendingString:TabDataSeedScript]
+                     : [fault isEqual:@"quick"] ? [@"const end = Date.now() + 300; while (Date.now() < end);" stringByAppendingString:TabDataSeedScript]
                      : TabDataSeedScript;
     self.writing = YES;
     NSUInteger token = self.token;
@@ -842,6 +861,29 @@ static BOOL applySavedHistory(BrowserPage *page, WKWebView *web, NSString *text,
         [self.page hideError];
         [self start];
     }
+}
+// The data was deleted (site data cleared): whatever this restore wrote is
+// removed, after any script still running, and the page loads without it.
+- (void)dropped API_AVAILABLE(macos(12.0)) {
+    if (self.over) return;
+    self.over = YES;
+    self.token++;
+    BrowserPage *page = self.page;
+    WKWebView *web = self.web;
+    if (page.tabDataSeeder == self) page.tabDataSeeder = nil;
+    if (!page || !web || page.view != web || pages[@(self.load)] != page) return;
+    if (web.navigationDelegate == self) web.navigationDelegate = page;
+    [page hideError];
+    NSString *text = self.text;
+    int action = self.pendingAction;
+    if (smoke) { if (!smokeSeedLog) smokeSeedLog = [NSMutableArray array]; [smokeSeedLog addObject:@"dropped"]; }
+    [web callAsyncJavaScript:TabDataSeedClear arguments:@{@"nonce": self.nonce ?: @""} inFrame:nil inContentWorld:UnloadWorld()
+        completionHandler:^(id value, NSError *error) {
+            if (page.view != web || page.tabDataSeeder || pages[@(page.load)] != page) return;
+            pageLoad(page, web, text);
+            if (action < 0 && web.canGoBack) [web goBack];
+            else if (action > 0 && web.canGoForward) [web goForward];
+        }];
 }
 // The data itself is the caller's to keep or drop.
 - (void)cancel {
@@ -1047,6 +1089,17 @@ bool web_certified(uint64_t load) {
     return page.approved && canProbe(page, page.approvedGeneration);
 }
 
+// The session history a release saves, or nil. A single entry with a state
+// object comes back only through WebKit's saved history, so that is kept
+// too; if WebKit gives none, the page stays.
+static NSData *webReleaseHistory(BrowserPage *page, WKWebView *web, uint32_t *signals) API_AVAILABLE(macos(12.0)) {
+    NSData *history = sessionHistory(web);
+    if (!history || history.length || !UnloadStateFor(page).stateful) return history;
+    id state = web.interactionState;
+    if ([state isKindOfClass:NSData.class] && [state length]) return state;
+    *signals |= UnloadUnrestorable;
+    return history;
+}
 // The passive check runs once per hidden document. An untouched check, which
 // Rust asks for with back-off after ten minutes hidden, runs at most once a minute.
 // Hand a complete answer to the coordinator. Certification exists only on
@@ -1054,7 +1107,7 @@ bool web_certified(uint64_t load) {
 static void webCertify(BrowserPage *page, uint64_t generation, bool simulate, WebReady ready,
                        uint32_t signals, double x, double y, NSArray<NSString *> *entries, NSString *origin) {
     WKWebView *web = (WKWebView *)page.view;
-    NSData *history = sessionHistory(web);
+    NSData *history = webReleaseHistory(page, web, &signals);
     if (!history) return;
     // The tab's data, held only if this answer releases the page.
     TabData *data = TabDataFrom(page.address, origin, entries);

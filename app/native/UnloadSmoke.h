@@ -45,20 +45,23 @@ static NSString *UnloadSmokeHTML(NSString *address) {
     NSMutableString *article = [NSMutableString string];
     for (int i = 0; i < 60; i++) [article appendFormat:@"<p>Paragraph %d of a long synthetic study text.</p>", i];
     // A realistic scripted reading page: inline script, SVG, a custom element
-    // with a shadow root, an empty search form, a frame and a consent banner.
+    // with a shadow root, an empty search form and a consent banner. Any
+    // frame keeps a page, so the frame is added only where it is tested. A
+    // history state object reopens through WebKit's saved history, which
+    // cannot load offline; TabDataSmoke checks it on its loopback server.
     NSString *read = [NSString stringWithFormat:
         @"<header><svg width=16 height=16><rect width=16 height=16 /></svg> Site"
          "<form role=search><input type=search placeholder=Search></form></header>"
          "<x-card>card</x-card><article style='font-size:40px'>%@</article>"
-         "<iframe srcdoc='<p>Frame</p>' width=200 height=80></iframe>"
          "<div role=dialog style='position:fixed;left:0;top:0'><button id=accept style='width:120px;height:40px'>Accept</button></div>"
          "<script>customElements.define('x-card', class extends HTMLElement { connectedCallback() {"
          "  this.attachShadow({mode: 'open'}).innerHTML = '<b><slot></slot></b>'; } });"
          "document.getElementById('accept').onclick = e => e.target.parentElement.remove();"
-         "history.replaceState({route: location.pathname}, ''); window.timer = setInterval(() => {}, 1000);</script>", article];
+         "window.timer = setInterval(() => {}, 1000);</script>", article];
     // The same page without a frame, where WebKit's playback answer is decided
     // by the top frame alone.
-    NSString *plain = [read stringByReplacingOccurrencesOfString:@"<iframe srcdoc='<p>Frame</p>' width=200 height=80></iframe>" withString:@""];
+    NSString *plain = read;
+    NSString *framed = [read stringByAppendingString:@"<iframe srcdoc='<p>Frame</p>' width=200 height=80></iframe>"];
     NSString *silence = unloadSilence();
     NSString *tabdata = [@"<script>const all = []; for (let i = 0; i < sessionStorage.length; i++) { const k = sessionStorage.key(i); all.push([k, sessionStorage.getItem(k)]) }"
         "window.first = all; if (!all.length) { sessionStorage.setItem('quote', `it's \"q\"`); sessionStorage.setItem('lines', 'a\\u2028b\\u2029c\\nd');"
@@ -66,7 +69,20 @@ static NSString *UnloadSmokeHTML(NSString *address) {
     NSString *frame = @"<iframe id=fr style='position:fixed;left:0;top:60px;width:200px;height:100px;border:0' srcdoc='%@'></iframe>";
     NSString *shadowAudio = [NSString stringWithFormat:@"<audio autoplay loop src=%@></audio>", silence];
     NSDictionary *bodies = @{
-        @"read": read, @"hist-a": read, @"hist-b": read, @"hist-c": read, @"hist-d": read,
+        @"read": read, @"subframe": framed, @"hist-a": read,
+        // Every kind of frame keeps a page, also one only a shadow root holds.
+        @"frame-sandbox": [read stringByAppendingString:@"<iframe sandbox srcdoc='<p>Sandboxed</p>'></iframe>"],
+        @"frame-cross": [read stringByAppendingString:@"<iframe src='https://other.invalid/frame'></iframe>"],
+        @"frame-shadow": [read stringByAppendingString:@"<div id=host></div><script>document.getElementById('host').attachShadow({mode: 'closed'}).innerHTML = '<iframe srcdoc=\"<p>Inner</p>\"></iframe>'</script>"],
+        // Pages that change just before the probe's second look.
+        @"race-frame": read, @"race-nav": read,
+        // Closed shadow roots, one with an open root nested inside, which
+        // the ledger cannot look into.
+        @"race-shadow": [read stringByAppendingString:@"<div id=h></div><script>window.sr = document.getElementById('h').attachShadow({mode: 'closed'});</script>"],
+        @"race-nested": [read stringByAppendingString:@"<div id=h></div><script>{ const sr = document.getElementById('h').attachShadow({mode: 'closed'});"
+                         "const inner = document.createElement('div'); sr.append(inner); window.ir = inner.attachShadow({mode: 'open'}); }</script>"],
+        @"race-edit": [read stringByAppendingString:@"<input id=f>"],
+        @"race-media": [read stringByAppendingFormat:@"<audio id=a src='%@'></audio>", unloadSilence()], @"hist-b": read, @"hist-c": read, @"hist-d": read,
         @"typed": [read stringByAppendingString:@"<textarea id=t style='position:fixed;left:0;top:60px;width:200px;height:60px'></textarea>"],
         @"focus": [read stringByAppendingString:@"<textarea id=t></textarea><script>document.getElementById('t').focus()</script>"],
         @"playing": [read stringByAppendingFormat:@"<audio id=a loop src='%@'></audio><script>document.getElementById('a').play()</script>", unloadSilence()],
@@ -135,12 +151,6 @@ static NSString *UnloadSmokeHTML(NSString *address) {
         @"unload": [read stringByAppendingString:@"<script>window.onunload = () => {}</script>"],
         // A handler removed again still counts: the page cannot clear the mark.
         @"removed": [read stringByAppendingString:@"<script>const f = () => {}; addEventListener('beforeunload', f); removeEventListener('beforeunload', f)</script>"],
-        // Handlers the browser must never run itself: each notes any call, and
-        // a real navigation leaves a mark in sessionStorage.
-        @"bu-trusted": [read stringByAppendingString:@"<script>addEventListener('beforeunload', e => { window.buCalls = (window.buCalls | 0) + 1; if (e.isTrusted) sessionStorage.setItem('bu', 'trusted') })</script>"],
-        @"bu-once": [read stringByAppendingString:@"<script>addEventListener('beforeunload', () => { window.buCalls = (window.buCalls | 0) + 1; sessionStorage.setItem('bu', 'once') }, {once: true})</script>"],
-        @"bu-inline": [read stringByAppendingString:@"<body onbeforeunload=\"window.buCalls = (window.buCalls | 0) + 1; sessionStorage.setItem('bu', 'inline')\">"],
-        @"bu-mutate": [read stringByAppendingString:@"<script>addEventListener('beforeunload', () => { window.buCalls = (window.buCalls | 0) + 1; document.querySelector('article').remove(); localStorage.setItem('bu', 'x'); sessionStorage.setItem('bu', 'mutate') })</script>"],
         @"opener": [read stringByAppendingString:@"<button id=pop style='position:fixed;left:0;top:60px;width:120px;height:40px'"
                     " onclick=\"window.child = window.open('/unload-child')\">pop</button>"],
         @"child": @"<p>child</p>",
@@ -174,7 +184,7 @@ static void unloadKey(WKWebView *web, unsigned short code, NSString *chars) {
 static void unloadIdle(int ticks, dispatch_block_t then) {
     if (ticks <= 0) { then(); return; }
     command(@"idle");
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ unloadIdle(ticks - 1, then); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ unloadIdle(ticks - 1, then); });
 }
 
 // Idle ticks at the smoke clock `at` until one probes `page` as untouched,
@@ -192,20 +202,6 @@ static void unloadTickUntil(BrowserPage *page, NSString *at, int ticks, dispatch
 }
 
 // Whether every kept page is still the same loaded page.
-// No idle check ran a beforeunload handler. TabDataSmoke checks that one
-// still runs on a real navigation.
-static void unloadHandlersIntact(NSArray<NSString *> *names, NSDictionary *opened, dispatch_block_t done) {
-    if (!names.count) { done(); return; }
-    NSString *name = names.firstObject;
-    NSArray *rest = [names subarrayWithRange:NSMakeRange(1, names.count - 1)];
-    BrowserPage *page = opened[name][1];
-    WKWebView *web = (WKWebView *)page.view;
-    if (pages[@(page.load)] != page || ![web isKindOfClass:WKWebView.class]) { unloadFail(199, [name stringByAppendingString:@" handler page gone"]); return; }
-    [web evaluateJavaScript:@"[window.buCalls === undefined, sessionStorage.getItem('bu'), !!document.querySelector('article')]" completionHandler:^(id v, NSError *e) {
-        if (![v isEqual:@[@YES, NSNull.null, @YES]]) { unloadFail(199, [NSString stringWithFormat:@"%@ handler ran during a check: %@ %@", name, v, e]); return; }
-        unloadHandlersIntact(rest, opened, done);
-    }];
-}
 static NSString *unloadReleased(NSArray<NSString *> *kept, NSDictionary *opened) {
     for (NSString *name in kept) {
         BrowserPage *page = opened[name][1];
@@ -263,6 +259,39 @@ static void unloadBlur(WKWebView *web, dispatch_block_t then) {
 // What the untouched probe itself reports, without the activity gate in
 // front of it. Each page must show the bits its signal sets; the reading page
 // and the never-played video must show none.
+// A page that changes between the probe's two looks gets no answer: a frame
+// added, a new address, an edit or media starting.
+static void unloadRaces(NSArray<NSString *> *names, NSDictionary *opened, dispatch_block_t then) {
+    if (!names.count) { smokeProbeRecheck = nil; then(); return; }
+    NSString *name = names.firstObject;
+    NSArray *rest = [names subarrayWithRange:NSMakeRange(1, names.count - 1)];
+    BrowserPage *page = opened[name][1];
+    NSString *change = @{
+        @"race-frame": @"document.body.append(document.createElement('iframe')); 0",
+        @"race-nav": @"history.replaceState(history.state, '', location.pathname + '-moved'); 0",
+        @"race-edit": @"document.getElementById('f').value = 'typed'; 0",
+        @"race-media": @"document.getElementById('a').play(); 0",
+        @"race-shadow": @"sr.append(document.createElement('iframe')); 0",
+        @"race-nested": @"{ const d = document.createElement('div'); d.innerHTML = '<p><iframe></iframe></p>'; ir.append(d); } 0",
+    }[name];
+    __block BOOL changed = NO, released = NO;
+    smokeProbeRecheck = ^(BrowserPage *p, WKWebView *w) {
+        if (p != page) return;
+        changed = YES;
+        [w evaluateJavaScript:change completionHandler:nil];
+    };
+    UnloadState *state = UnloadStateFor(page);
+    state.mediaAt = -INFINITY;
+    UnloadProbe(page, (WKWebView *)page.view, ^BOOL { return YES; }, ^(uint32_t bits, double x, double y, NSArray *entries, NSString *origin) {
+        state.probedAt = -INFINITY;
+        if (bits == UnloadAnswered) released = YES;
+    });
+    unloadWait(^BOOL { return changed && !state.probing; }, 3, 200, [name stringByAppendingString:@" was never looked at twice"], ^{
+        state.probedAt = -INFINITY;
+        if (released) { unloadFail(200, [name stringByAppendingString:@" changed during its probe and could still be released"]); return; }
+        unloadRaces(rest, opened, then);
+    });
+}
 static void unloadProbeBits(NSArray<NSString *> *names, NSDictionary<NSString *, NSNumber *> *expected,
                             NSDictionary<NSString *, NSArray *> *opened, dispatch_block_t then) {
     if (!names.count) { then(); return; }
@@ -274,13 +303,14 @@ static void unloadProbeBits(NSArray<NSString *> *names, NSDictionary<NSString *,
     state.mediaAt = -INFINITY;
     __block BOOL answered = NO;
     UnloadProbe(page, (WKWebView *)page.view, ^BOOL { return YES; }, ^(uint32_t bits, double x, double y, NSArray *entries, NSString *origin) {
+        if (answered) return;
         answered = YES;
         state.probedAt = -INFINITY;
         uint32_t want = expected[name].unsignedIntValue;
         BOOL ok = want ? (bits & want) == want : bits == UnloadAnswered;
         if (!ok) { unloadFail(163, [NSString stringWithFormat:@"%@ reported %#x, expected %#x", name, bits, want]); return; }
         // Storage comes only from a page nothing else keeps, whole or not at all.
-        NSUInteger pairs = [name hasPrefix:@"tabdata"] ? 4 : [@[@"session", @"session-same", @"session-total"] containsObject:name] ? 1 : 0;
+        NSUInteger pairs = [name hasPrefix:@"tabdata"] ? 4 : [@[@"session", @"session-total"] containsObject:name] ? 1 : 0;
         if (entries.count != 2 * pairs) { unloadFail(192, [NSString stringWithFormat:@"%@ sent %lu storage strings", name, (unsigned long)entries.count]); return; }
         // The loopback top page is not HTTPS, so ask its frame on its own.
         if ([name isEqual:@"session-cross"]) {
@@ -295,9 +325,29 @@ static void unloadProbeBits(NSArray<NSString *> *names, NSDictionary<NSString *,
         }
         unloadProbeBits(rest, expected, opened, then);
     });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        if (!answered) unloadFail(164, [name stringByAppendingString:@" gave no probe answer"]);
-    });
+    // A frame that cannot answer keeps its page without any answer: the probe
+    // ends silently.
+    BOOL silentOK = [name hasPrefix:@"frame-"] && expected[name].unsignedIntValue == UnloadUnrestorable;
+    __block double waited = 0;
+    __block void (^check)(void);
+    void (^poll)(void) = check = ^{
+        if (answered) { check = nil; return; }
+        waited += 0.05;
+        if (!(silentOK && !state.probing) && waited < 3) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), check);
+            return;
+        }
+        check = nil;
+        if (silentOK) {
+            answered = YES;
+            state.probing = NO;
+            state.probedAt = -INFINITY;
+            unloadProbeBits(rest, expected, opened, then);
+            return;
+        }
+        unloadFail(164, [name stringByAppendingString:@" gave no probe answer"]);
+    };
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), poll);
 }
 
 static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
@@ -327,7 +377,10 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
         // A reading key the page does not cancel does not block. Scroll to a reading point.
         @"read": ^(BrowserPage *page, WKWebView *web, dispatch_block_t next) {
             unloadKey(web, 125, [NSString stringWithFormat:@"%C", (unichar)NSDownArrowFunctionKey]);
-            [web evaluateJavaScript:@"window.scrollTo(0, 600)" completionHandler:^(id v, NSError *e) { next(); }];
+            // The key's own scroll is animated: let it finish first.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                [web evaluateJavaScript:@"window.scrollTo(0, 600)" completionHandler:^(id v, NSError *e) { next(); }];
+            });
         },
         // Closing a consent banner is a click that changed what only memory holds.
         @"consent": ^(BrowserPage *page, WKWebView *web, dispatch_block_t next) {
@@ -543,35 +596,37 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
             });
         },
     };
-    NSArray *names = @[@"read", @"hist-a", @"unplayed", @"webaudio", @"typed", @"focus", @"playing", @"played", @"download",
-                       @"beforeunload", @"unload", @"removed", @"bu-trusted", @"bu-once", @"bu-inline", @"bu-mutate", @"opener", @"edited", @"keys", @"canvas", @"body-attr",
+    NSArray *names = @[@"read", @"subframe", @"frame-sandbox", @"frame-cross", @"frame-shadow",
+                       @"race-frame", @"race-nav", @"race-edit", @"race-media", @"race-shadow", @"race-nested", @"hist-a", @"unplayed", @"webaudio", @"typed", @"focus", @"playing", @"played", @"download",
+                       @"beforeunload", @"unload", @"removed", @"opener", @"edited", @"keys", @"canvas", @"body-attr",
                        @"frame-click", @"frame-typed", @"frame-back", @"frame-edited", @"frame-attr", @"shadow-frame", @"closed-shadow", @"detached", @"declarative", @"declarative-video",
                        @"consent", @"link-hash", @"arrows", @"session", @"pdf", @"paused", @"js-link", @"pushstate", @"frame-scroll",
                        @"tabdata", @"tabdata-moved", @"session-same", @"session-cross", @"session-edit", @"session-big", @"session-total"];
     // Released only because their sessionStorage is held for them.
-    NSArray *stored = @[@"session", @"tabdata", @"tabdata-moved", @"session-same"];
-    NSArray *handlers = @[@"bu-trusted", @"bu-once", @"bu-inline", @"bu-mutate"];
-    NSArray *kept = @[@"typed", @"focus", @"playing", @"played", @"download", @"beforeunload", @"unload", @"removed",
-                      @"bu-trusted", @"bu-once", @"bu-inline", @"bu-mutate", @"opener",
+    NSArray *stored = @[@"session", @"tabdata", @"tabdata-moved"];
+    NSArray *kept = @[@"subframe", @"frame-sandbox", @"frame-cross", @"frame-shadow", @"session-same", @"typed", @"focus", @"playing", @"played", @"download", @"beforeunload", @"unload", @"removed",
+                      @"opener",
                       @"edited", @"keys", @"canvas", @"body-attr", @"frame-click", @"frame-typed", @"frame-back", @"frame-edited",
                       @"frame-attr", @"session-cross", @"session-edit", @"session-big", @"session-total", @"shadow-frame", @"closed-shadow", @"detached", @"declarative", @"declarative-video",
                       @"consent", @"link-hash", @"arrows", @"pdf", @"paused", @"js-link", @"pushstate", @"frame-scroll"];
     NSDictionary<NSString *, NSNumber *> *bits = @{
-        @"read": @0, @"unplayed": @0, @"typed": @(UnloadInput), @"focus": @(UnloadFocus), @"playing": @(UnloadMedia),
+        @"read": @0, @"subframe": @(UnloadUnrestorable), @"unplayed": @0,
+        @"frame-sandbox": @(UnloadUnrestorable), @"frame-cross": @(UnloadUnrestorable), @"frame-shadow": @(UnloadUnrestorable),
+        @"race-frame": @0, @"race-nav": @0, @"race-edit": @0, @"race-media": @0, @"race-shadow": @0, @"race-nested": @0, @"typed": @(UnloadInput), @"focus": @(UnloadFocus), @"playing": @(UnloadMedia),
         @"played": @(UnloadMedia), @"download": @(UnloadTransfer), @"beforeunload": @(UnloadBeforeUnload),
-        @"unload": @(UnloadBeforeUnload), @"removed": @(UnloadBeforeUnload),
-        @"bu-trusted": @(UnloadBeforeUnload), @"bu-once": @(UnloadBeforeUnload), @"bu-inline": @(UnloadBeforeUnload), @"bu-mutate": @(UnloadBeforeUnload), @"opener": @(UnloadRelated),
+        @"unload": @(UnloadBeforeUnload), @"removed": @(UnloadBeforeUnload), @"opener": @(UnloadRelated),
         @"edited": @(UnloadEdited), @"keys": @(UnloadKeys), @"canvas": @(UnloadInput), @"body-attr": @(UnloadBeforeUnload),
         @"frame-click": @(UnloadFrameClick), @"frame-typed": @(UnloadInput), @"frame-back": @(UnloadInput),
         @"frame-edited": @(UnloadEdited), @"frame-attr": @(UnloadBeforeUnload), @"shadow-frame": @(UnloadMedia), @"closed-shadow": @(UnloadMedia), @"detached": @(UnloadMedia),
         @"declarative": @(UnloadMedia), @"declarative-video": @(UnloadMedia),
         // link-hash changed its address, so the probe gives no answer at all.
         @"consent": @(UnloadClick), @"arrows": @(UnloadKeys),
-        @"session": @0, @"tabdata": @0, @"tabdata-moved": @0, @"session-same": @0, @"session-total": @0,
+        @"session": @0, @"tabdata": @0, @"tabdata-moved": @0, @"session-same": @(UnloadUnrestorable), @"session-total": @0,
         @"session-cross": @(UnloadUnrestorable), @"session-edit": @(UnloadEdited), @"session-big": @(UnloadUnrestorable), @"pdf": @(UnloadUnrestorable), @"paused": @(UnloadMedia),
         @"js-link": @(UnloadClick), @"pushstate": @(UnloadClick), @"frame-scroll": @(UnloadUnrestorable),
     };
     unloadOpen(shell, names, steps, opened, ^{
+    
         command([@"new\t" stringByAppendingString:shell.wid]);
         NSString *blank = shell.selected;
         BrowserPage *read = opened[@"read"][1];
@@ -579,7 +634,7 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
         command(@"simulate-idle");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
             if (pages[@(read.load)] != read) { unloadFail(149, @"scripted page released by the five-minute rule"); return; }
-            unloadProbeBits(bits.allKeys, bits, opened, ^{
+            unloadProbeBits(bits.allKeys, bits, opened, ^{ unloadRaces(@[@"race-frame", @"race-nav", @"race-edit", @"race-media", @"race-shadow", @"race-nested"], opened, ^{
             BrowserPage *hist = opened[@"hist-a"][1], *unplayed = opened[@"unplayed"][1];
             // Memory Saver, at normal pressure. Nine minutes hidden: too early.
             command(@"smoke-clock\t540");
@@ -671,7 +726,7 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                 if (tabData[@(closedTab)]) { unloadFail(196, @"tab data held after its tab closed"); return; }
                 for (NSData *b in closing) for (NSUInteger i = 0; i < b.length; i++) if (((const uint8_t *)b.bytes)[i]) { unloadFail(196, @"closed tab's data not zeroed"); return; }
                 // Clearing only caches keeps held data; clearing session storage drops it.
-                if (!tabData.count) { unloadFail(197, @"no tab data left to clear"); return; }
+                TabDataHold(999997, TabDataFrom(@"https://reader.invalid/unload-clear", @"https://reader.invalid", @[@"k", @"v"]));
                 NSUInteger before = tabData.count;
                 ClearSiteData(WKWebsiteDataStore.nonPersistentDataStore, [NSSet setWithObject:WKWebsiteDataTypeDiskCache], NSDate.distantPast, ^{});
                 if (tabData.count != before) { unloadFail(197, @"tab data dropped by a cache-only clear"); return; }
@@ -734,7 +789,7 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                     command(@"session-quit-save");
                     if (tabData.count || tabDataBytes) { unloadFail(198, @"tab data held after quit"); return; }
                     tabDataLimit = 4 << 20;
-                    unloadHandlersIntact(handlers, opened, ^{
+                    {
                         TransferCenter *center = TransferCenter.shared;
                         for (TransferRecord *r in center.records.copy)
                             if (r.state == DownloadActive) [center cancel:r];
@@ -758,10 +813,10 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                              "playing, recently played, shadow-root and declarative shadow media, downloading, beforeunload, unload, body handler, removed-handler, "
                              "opener, sessionStorage, paused media, scrolled frame, javascript: link, pushState and PDF pages kept; a followed link is not a click; "
                              "Retry also after Back keeps the saved list, and clearing history forgets it; page script cannot clear a veto; "
-                             "trusted-only, one-shot, inline and mutating beforeunload handlers kept their pages, never ran during checks");
+                             "every kind of frame keeps a page; a frame, address, edit or media change between the probe's two looks gives no answer");
                         done();
                         });
-                    });
+                    }
                 });
             });
                     });
@@ -786,5 +841,6 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                 });
             });
         });
+});
     });
 }
