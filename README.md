@@ -4,9 +4,9 @@ Check [current progress and next steps](progress.md) before starting work. See t
 
 ## Run the macOS prototype
 
-On Apple silicon, [download ChromeRewrite v0.1.3](https://github.com/Me3e3ep/ChromeRewrite/releases/download/v0.1.3/ChromeRewrite-macOS-arm64.zip). Unzip it and move ChromeRewrite.app to Applications or the project folder. For a Desktop shortcut, select the app in Finder, press ⌘L to create an alias, then drag the alias to your Desktop.
+On Apple silicon, [download ChromeRewrite v0.1.4](https://github.com/Me3e3ep/ChromeRewrite/releases/download/v0.1.4/ChromeRewrite-macOS-arm64.zip). Unzip it and move ChromeRewrite.app to Applications or the project folder. For a Desktop shortcut, select the app in Finder, press ⌘L to create an alias, then drag the alias to your Desktop.
 
-This preview is a snapshot of `5c2e82a` and does not update with Git pulls. It is ad-hoc signed and lacks Apple notarization, so macOS may block it.
+This preview is a snapshot of `8203bad` and does not update with Git pulls. It is ad-hoc signed and lacks Apple notarization, so macOS may block it.
 
 ### Build from source
 
