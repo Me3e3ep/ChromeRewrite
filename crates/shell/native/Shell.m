@@ -62,17 +62,7 @@ static NSColor *surface(void) { return ThemeColor(ThemeToolbar); }
     self.needsDisplay=YES;
 }
 @end
-// Empty tab-strip space remains available for dragging the native window.
-@interface StripViewport : NSClipView
-@end
-@implementation StripViewport
--(void)scrollWheel:(NSEvent *)e {
-    CGFloat delta=fabs(e.scrollingDeltaX)>fabs(e.scrollingDeltaY) ? e.scrollingDeltaX : e.scrollingDeltaY;
-    NSPoint origin=self.bounds.origin;
-    origin.x-=delta*(e.hasPreciseScrollingDeltas ? 1 : 24);
-    [self scrollToPoint:[self constrainBoundsRect:NSMakeRect(origin.x,0,NSWidth(self.bounds),40)].origin];
-}
-@end
+#import "StripLayout.h"
 // Count model tabs, including hidden members represented by one collapsed chip.
 static NSUInteger dropIndex(ShellView *shell, CGFloat x, NSString *skipTab, NSString *skipGroup);
 static void StripDragTrack(NSView *source, NSEvent *down);
@@ -82,6 +72,22 @@ static void scrollDuringDrag(NSView *strip, NSPoint q) {
     if (q.y<0 || q.y>40) return;
     if (q.x<NSMinX(visible)+12) [strip scrollPoint:NSMakePoint(NSMinX(visible)-24,0)];
     else if (q.x>NSMaxX(visible)-12) [strip scrollPoint:NSMakePoint(NSMinX(visible)+24,0)];
+}
+// The one place that draws a tab's icon in the strip, 16 points at `slot`.
+// Connect real site icons here: look one up by `address` and fall back to the
+// bundled icon, then to the globe.
+static void drawTabIcon(NSString *address, NSImage *bundled, NSRect slot) {
+    if (bundled) {
+        [bundled drawInRect:slot fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+        return;
+    }
+    CGFloat x=NSMinX(slot), y=NSMinY(slot);
+    [ThemeColor(ThemeFavicon) setStroke];
+    NSBezierPath *globe=[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(x+1,y+1,14,14)];
+    globe.lineWidth=1; [globe stroke];
+    NSBezierPath *meridian=[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(x+5,y+1,6,14)];
+    meridian.lineWidth=1; [meridian stroke];
+    [ThemeColor(ThemeFavicon) setFill]; NSRectFill(NSMakeRect(x+1,y+7.5,14,1));
 }
 // Bundled icons avoid network requests and retain a generic fallback for other hosts.
 static NSImage *siteIcon(NSURL *url) {
@@ -184,6 +190,17 @@ static NSString *hoverTitle(NSString *title, NSString *site, NSString *localName
 @interface ShellView (HoverCards)
 -(void)queueHover:(NSView *)tab;
 -(void)dismissHover;
+@end
+@interface ShellView (TabMenu)
+-(NSMenu *)menuForTab:(NSString *)tid;
+@end
+@interface ShellView (TabStrip)
+// The views of both strips, pinned first.
+-(NSArray<NSView *> *)stripViews;
+// Close a tab from the mouse, keeping widths so the next close button lands
+// under the pointer.
+-(void)closeTabWithMouse:(NSString *)tid;
+-(void)editGroup:(NSString *)gid from:(NSView *)chip;
 @end
 static NSColor *groupColor(NSString *name);
 // Chromium values (main, read 2026-12-22):
@@ -316,7 +333,7 @@ static void drawCentered(NSImage *image, NSPoint center) {
 @property(nonatomic) BOOL active;
 // Page state from the snapshot: loading shows the throbber in the favicon
 // slot, unloaded shows the discard ring, audible shows the speaker.
-@property(nonatomic) BOOL loading, unloaded, audible;
+@property(nonatomic) BOOL loading, unloaded, audible, pinned;
 @property(nonatomic,copy) NSString *url;
 @property(nonatomic,strong) TabThrobber *throbber;
 @property(nonatomic,strong) NSTrackingArea *tracking;
@@ -338,18 +355,16 @@ static void drawCentered(NSImage *image, NSPoint center) {
 }
 // Chromium (main, read 2026-12-22): layout_constants.cc kTabCloseButtonSize
 // is 16; tab/tab_close_button.cc pads the button by 12 to a 28-point target
-// and highlights it with a CircleHighlightPathGenerator. tab.cc shows the
-// close button on inactive tabs whenever the contents are wide enough, not
-// only on hover. Chromium's kMinimumContentsWidthForCloseButtons value was
-// not readable, so this keeps the shell's 68-point threshold.
-static const CGFloat TabCloseSize=16, TabClosePadding=12, TabCloseMinimumWidth=68;
--(NSPoint)closeCenter { return NSMakePoint(NSWidth(self.bounds)-21,17); }
+// and highlights it with a CircleHighlightPathGenerator. TabPartsFor decides
+// what a narrow tab shows.
+static const CGFloat TabCloseSize=16, TabClosePadding=12;
+-(TabParts)parts { return TabPartsFor(NSWidth(self.bounds),self.active || self.lifted,self.pinned,self.audible); }
 // The visible circle; hovering it shows the highlight.
 -(NSRect)closeCircle {
-    if (NSWidth(self.bounds)<TabCloseMinimumWidth) return NSZeroRect;
-    NSPoint c=self.closeCenter;
-    return NSMakeRect(c.x-TabCloseSize/2,c.y-TabCloseSize/2,TabCloseSize,TabCloseSize);
+    CGFloat x=self.parts.close;
+    return tabShows(x) ? NSMakeRect(x,17-TabCloseSize/2,TabCloseSize,TabCloseSize) : NSZeroRect;
 }
+-(NSPoint)closeCenter { NSRect c=self.closeCircle; return NSMakePoint(NSMidX(c),NSMidY(c)); }
 // The click target, padded like Chromium's TabCloseButton.
 -(NSRect)closeRect {
     NSRect circle=self.closeCircle;
@@ -361,31 +376,34 @@ static const CGFloat TabCloseSize=16, TabClosePadding=12, TabCloseMinimumWidth=6
     CGFloat radius=NSWidth(self.closeRect)/2;
     return (p.x-c.x)*(p.x-c.x)+(p.y-c.y)*(p.y-c.y)<=radius*radius;
 }
--(CGFloat)iconShift { return NSWidth(self.bounds)<TabCloseMinimumWidth ? NSWidth(self.bounds)/2-27 : 0; }
--(NSRect)iconRect { return NSMakeRect(19+self.iconShift,8,16,16); }
+-(NSRect)iconRect { return tabSlot(self.parts.icon); }
 // Chromium tab.cc places the alert indicator left of the close button,
 // separated by kTabAfterTitlePadding (4); kTabAlertIndicatorIconWidth is 16.
--(NSRect)audioRect {
-    if (!self.audible || NSIsEmptyRect(self.closeCircle)) return NSZeroRect;
-    CGFloat left=NSMinX(self.closeCircle)-4-16;
-    // Keep a 4-point gap from the favicon or loading spinner on compact tabs.
-    if (left<NSMaxX(self.iconRect)+4) return NSZeroRect;
-    return NSMakeRect(left,8,16,16);
+-(NSRect)audioRect { return tabSlot(self.parts.audio); }
+// The spinner takes the favicon's slot and hides with it.
+-(void)placeThrobber {
+    if (!self.throbber) return;
+    NSRect slot=self.iconRect;
+    BOOL hidden=NSIsEmptyRect(slot);
+    if (!hidden && !NSEqualRects(self.throbber.frame,slot)) self.throbber.frame=slot;
+    if (self.throbber.hidden!=hidden) { self.throbber.hidden=hidden; [TabThrobber updateTimer]; }
 }
 -(void)updateThrobber {
     if (self.loading && !self.throbber) {
-        self.throbber=[[TabThrobber alloc] initWithFrame:self.iconRect];
+        self.throbber=[[TabThrobber alloc] initWithFrame:NSMakeRect(0,8,16,16)];
         self.throbber.startedAt=NSProcessInfo.processInfo.systemUptime;
+        [self placeThrobber];
         [self addSubview:self.throbber];
     } else if (!self.loading && self.throbber) {
         [self.throbber removeFromSuperview]; self.throbber=nil;
     }
-    if (self.throbber) self.throbber.frame=self.iconRect;
+    [self placeThrobber];
 }
--(void)resizeSubviewsWithOldSize:(NSSize)old { [super resizeSubviewsWithOldSize:old]; if (self.throbber) self.throbber.frame=self.iconRect; }
+-(void)resizeSubviewsWithOldSize:(NSSize)old { [super resizeSubviewsWithOldSize:old]; [self placeThrobber]; }
 -(BOOL)configure:(NSArray *)t active:(BOOL)active separator:(BOOL)separator {
     BOOL dirty=NO;
-    NSString *title=[t[1] length] ? t[1] : @"New Tab";
+    // New Tab to the Right opens about:blank, which is its title for a moment.
+    NSString *title=[t[1] length] && ![t[1] isEqual:@"about:blank"] ? t[1] : @"New Tab";
     if (![self.title isEqualToString:title]) { self.title=title; dirty=YES; }
     if (![self.url isEqualToString:t[2]]) {
         self.url=t[2];
@@ -405,16 +423,16 @@ static const CGFloat TabCloseSize=16, TabClosePadding=12, TabCloseMinimumWidth=6
     if (self.separator!=separator) { self.separator=separator; dirty=YES; }
     NSString *state=t.count>7 ? t[7] : @"r";
     BOOL loading=[state hasPrefix:@"l"], unloaded=[state hasPrefix:@"u"];
-    BOOL audible=state.length>1 && [[state substringFromIndex:1] containsString:@"a"];
-    if (loading!=self.loading || unloaded!=self.unloaded || audible!=self.audible) {
-        self.loading=loading; self.unloaded=unloaded; self.audible=audible; dirty=YES;
+    BOOL audible=state.length>1 && [[state substringFromIndex:1] containsString:@"a"], pinned=tabIsPinned(t);
+    if (loading!=self.loading || unloaded!=self.unloaded || audible!=self.audible || pinned!=self.pinned) {
+        self.loading=loading; self.unloaded=unloaded; self.audible=audible; self.pinned=pinned; dirty=YES;
     }
     [self updateThrobber];
     if (dirty) [self setNeedsDisplay:YES];
     return dirty;
 }
 -(NSString *)accessibilityLabel {
-    NSString *title=self.title;
+    NSString *title=self.pinned ? [self.title stringByAppendingString:@", pinned"] : self.title;
     if (self.loading) return [title stringByAppendingString:@", loading"];
     if (self.audible) return [title stringByAppendingString:@", playing audio"];
     if (self.unloaded) return [title stringByAppendingString:@", unloaded to save memory"];
@@ -422,6 +440,7 @@ static const CGFloat TabCloseSize=16, TabClosePadding=12, TabCloseMinimumWidth=6
 }
 -(NSArray<NSAccessibilityCustomAction *> *)accessibilityCustomActions {
     __weak TabButton *weakSelf=self;
+    // Every tab can close this way, also one too narrow to show its button.
     return @[[[NSAccessibilityCustomAction alloc] initWithName:@"Close Tab" handler:^BOOL{
         TabButton *tab=weakSelf; if (!tab.shell) return NO;
         emit(@[@"close",tab.shell.wid,tab.tid]); return YES;
@@ -477,47 +496,37 @@ static void drawDiscardRing(NSRect icon, BOOL flipped) {
     }
     if (!active && self.hovered) {
         [ThemeColor(ThemeTabHover) setFill];
-        [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(r,5,1) xRadius:10 yRadius:10] fill];
+        CGFloat side=NSWidth(r)<StripPinnedWidth ? 0 : 5, radius=MIN(10,NSWidth(r)/2-side);
+        [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(r,side,1) xRadius:radius yRadius:radius] fill];
     }
     if (!active && self.separator && !self.hovered) {
         [ThemeColor(ThemeTabDivider) setFill]; NSRectFill(NSMakeRect(r.size.width-1,8,1,18));
     }
-    [NSGraphicsContext saveGraphicsState];
-    if (self.iconShift) {
-        NSAffineTransform *shift=[NSAffineTransform transform];
-        [shift translateXBy:self.iconShift yBy:0]; [shift concat];
+    TabParts parts=self.parts;
+    // The throbber subview replaces the favicon while the page loads.
+    if (tabShows(parts.icon) && !self.loading) {
+        NSRect slot=tabSlot(parts.icon);
+        [NSGraphicsContext saveGraphicsState];
+        // The narrowest tabs clip the favicon's sides and keep the divider.
+        if (NSWidth(r)<18) NSRectClip(NSInsetRect(r,1,0));
+        if (self.unloaded) {
+            // Shrink the favicon inside the discard ring.
+            drawDiscardRing(slot,self.isFlipped);
+            NSAffineTransform *shrink=[NSAffineTransform transform];
+            [shrink translateXBy:NSMidX(slot) yBy:NSMidY(slot)]; [shrink scaleBy:0.6875];
+            [shrink translateXBy:-NSMidX(slot) yBy:-NSMidY(slot)]; [shrink concat];
+        }
+        drawTabIcon(self.url,self.siteImage,slot);
+        [NSGraphicsContext restoreGraphicsState];
     }
-    if (self.unloaded && !self.loading) {
-        // Shrink the favicon inside the discard ring.
-        drawDiscardRing(NSMakeRect(19,8,16,16),self.isFlipped);
-        NSAffineTransform *shrink=[NSAffineTransform transform];
-        [shrink translateXBy:27 yBy:16]; [shrink scaleBy:0.6875]; [shrink translateXBy:-27 yBy:-16]; [shrink concat];
-    }
-    if (self.loading) {
-        // The throbber subview replaces the favicon.
-    } else if (self.siteImage) {
-        [self.siteImage drawInRect:NSMakeRect(19,8,16,16) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
-    } else {
-        [ThemeColor(ThemeFavicon) setStroke];
-        NSBezierPath *globe=[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(20,9,14,14)];
-        globe.lineWidth=1; [globe stroke];
-        NSBezierPath *meridian=[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(24,9,6,14)];
-        meridian.lineWidth=1; [meridian stroke];
-        [ThemeColor(ThemeFavicon) setFill]; NSRectFill(NSMakeRect(20,15.5,14,1));
-    }
-    [NSGraphicsContext restoreGraphicsState];
     NSDictionary *attrs=@{NSFontAttributeName:[NSFont systemFontOfSize:13 weight:active ? NSFontWeightMedium : NSFontWeightRegular],NSForegroundColorAttributeName:ThemeColor(active ? ThemeTitleActive : ThemeTitleInactive)};
-    // Chromium tab.cc: kTabAfterTitlePadding (4) before the alert indicator
-    // or close button.
-    NSRect audio=self.audioRect, circle=self.closeCircle;
-    CGFloat titleRight=!NSIsEmptyRect(audio) ? NSMinX(audio)-4 : !NSIsEmptyRect(circle) ? NSMinX(circle)-4 : NSWidth(r)-12;
-    CGFloat titleWidth=titleRight-42;
-    if (titleWidth>=14) {
+    if (parts.titleRight>parts.titleLeft) {
         NSMutableParagraphStyle *style=[NSMutableParagraphStyle new];
         style.lineBreakMode=NSLineBreakByTruncatingTail;
         NSMutableDictionary *text=[attrs mutableCopy]; text[NSParagraphStyleAttributeName]=style;
-        [self.title drawInRect:NSMakeRect(42,9,titleWidth,18) withAttributes:text];
+        [self.title drawInRect:NSMakeRect(parts.titleLeft,9,parts.titleRight-parts.titleLeft,18) withAttributes:text];
     }
+    NSRect audio=self.audioRect, circle=self.closeCircle;
     if (!active && self.groupColor) { [self.groupColor setFill]; NSRectFill(NSMakeRect(0,self.isFlipped ? NSHeight(r)-2 : 0,NSWidth(r),2)); }
     NSAppearance *appearance=self.effectiveAppearance;
     if (!NSIsEmptyRect(audio)) drawCentered(audioGlyph(active,appearance),NSMakePoint(NSMidX(audio),NSMidY(audio)));
@@ -530,37 +539,22 @@ static void drawDiscardRing(NSRect icon, BOOL flipped) {
 }
 // Live drag, Esc, moves to other windows and clicks are in TabDrag.h.
 -(void)mouseDown:(NSEvent *)e { StripDragTrack(self,e); }
--(void)otherMouseDown:(NSEvent *)e {
-    if (e.buttonNumber==2) emit(@[@"close",self.shell.wid,self.tid]);
+// Like Chrome, a middle click closes when it is released over the tab.
+-(void)otherMouseDown:(NSEvent *)e { if (e.buttonNumber!=2) [super otherMouseDown:e]; }
+-(void)otherMouseUp:(NSEvent *)e {
+    if (e.buttonNumber!=2) { [super otherMouseUp:e]; return; }
+    if (NSPointInRect([self convertPoint:e.locationInWindow fromView:nil],self.bounds)) [self.shell closeTabWithMouse:self.tid];
 }
--(void)joinGroup:(NSMenuItem *)item {
-    if ([item.representedObject isEqual:@"new"]) emit(@[@"groupnew",self.shell.wid,self.tid,@"",@"626c7565"]);
-    else if ([item.representedObject isEqual:@"none"]) emit(@[@"ungrouptab",self.shell.wid,self.tid]);
-    else emit(@[@"groupjoin",self.shell.wid,self.tid,item.representedObject]);
-}
+-(NSMenu *)menuForEvent:(NSEvent *)e { return [self.shell menuForTab:self.tid]; }
 -(void)rightMouseDown:(NSEvent *)e {
-    NSMenu *m=[NSMenu new];
-    NSMenuItem *add=[[NSMenuItem alloc] initWithTitle:@"Add Tab to Group" action:nil keyEquivalent:@""];
-    NSMenu *groups=[NSMenu new]; add.submenu=groups; [m addItem:add];
-    NSMenuItem *fresh=[[NSMenuItem alloc] initWithTitle:@"New Group" action:@selector(joinGroup:) keyEquivalent:@""];
-    fresh.target=self; fresh.representedObject=@"new"; [groups addItem:fresh];
-    NSMutableSet *seen=[NSMutableSet set];
-    BOOL grouped=NO;
-    for (NSArray *t in self.shell.tabs) {
-        if ([t[0] isEqual:self.tid] && [t[5] length]) grouped=YES;
-        if (![t[5] length] || [seen containsObject:t[5]]) continue;
-        [seen addObject:t[5]];
-        NSMenuItem *entry=[[NSMenuItem alloc] initWithTitle:[t[3] length] ? t[3] : @"Unnamed group" action:@selector(joinGroup:) keyEquivalent:@""];
-        entry.target=self; entry.representedObject=t[5]; [groups addItem:entry];
-    }
-    if (grouped) {
-        NSMenuItem *remove=[[NSMenuItem alloc] initWithTitle:@"Remove Tab from Group" action:@selector(joinGroup:) keyEquivalent:@""];
-        remove.target=self; remove.representedObject=@"none"; [m addItem:remove];
-    }
-    NSMenuItem *item=[[NSMenuItem alloc] initWithTitle:@"Close Tab" action:@selector(closeTab:) keyEquivalent:@""];
-    item.target=self; [m addItem:item]; [NSMenu popUpContextMenu:m withEvent:e forView:self];
+    [self.shell dismissHover];
+    NSMenu *menu=[self menuForEvent:e];
+    if (menu) [NSMenu popUpContextMenu:menu withEvent:e forView:self];
 }
--(void)closeTab:(id)sender { emit(@[@"close",self.shell.wid,self.tid]); }
+-(BOOL)accessibilityPerformShowMenu {
+    [self.shell dismissHover];
+    return [[self.shell menuForTab:self.tid] popUpMenuPositioningItem:nil atLocation:NSMakePoint(8,NSHeight(self.bounds)) inView:self];
+}
 @end
 // Share the four decoded shortcut images across new tabs.
 static NSArray<NSImage *> *serviceIcons(void) {
@@ -980,42 +974,23 @@ static NSColor *groupColor(NSString *name) { return ThemeGroupColor(name); }
     if (self.label.length) [self.label drawInRect:NSInsetRect(self.bounds,8,9) withAttributes:@{NSFontAttributeName:[NSFont systemFontOfSize:12],NSForegroundColorAttributeName:ThemeTextOn(groupColor(self.color)),NSParagraphStyleAttributeName:style}];
 }
 -(void)toggle:(id)sender { self.shell.stripFocus=YES; self.shell.focusedGroup=self.gid; [self.window makeFirstResponder:self.shell]; emit(@[@"collapse",self.shell.wid,self.gid,self.collapsed ? @"false" : @"true"]); }
--(void)edit:(id)sender {
-    NSAlert *alert=[NSAlert new]; alert.messageText=@"Edit tab group";
-    NSView *box=[[NSView alloc] initWithFrame:NSMakeRect(0,0,250,58)];
-    NSTextField *name=[[NSTextField alloc] initWithFrame:NSMakeRect(0,30,250,24)]; name.stringValue=self.label; name.placeholderString=@"Name group"; [box addSubview:name];
-    NSPopUpButton *colors=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(0,0,160,24)];
-    [colors addItemsWithTitles:@[@"blue",@"red",@"green",@"yellow",@"purple",@"orange",@"pink",@"cyan",@"gray"]]; [colors selectItemWithTitle:self.color]; [box addSubview:colors]; alert.accessoryView=box;
-    [alert addButtonWithTitle:@"Save"]; [alert addButtonWithTitle:@"Cancel"];
-    if ([alert runModal]==NSAlertFirstButtonReturn) emit(@[@"groupedit",self.shell.wid,self.gid,encode(name.stringValue),encode(colors.titleOfSelectedItem)]);
-}
--(void)menuAction:(NSMenuItem *)item {
-    NSString *action=item.representedObject;
-    if ([action isEqual:@"edit"]) [self edit:nil];
-    else emit(@[action,self.shell.wid,self.gid]);
-}
--(void)rightMouseDown:(NSEvent *)event {
-    [self.shell dismissHover];
-    NSMenu *menu=[NSMenu new];
-    NSArray *titles=@[@"Edit Group…",@"New Tab in Group",@"Ungroup",@"Close Group"];
-    NSArray *actions=@[@"edit",@"grouptab",@"ungroup",@"groupclose"];
-    for (NSUInteger i=0;i<titles.count;i++) {
-        NSMenuItem *item=[[NSMenuItem alloc] initWithTitle:titles[i] action:@selector(menuAction:) keyEquivalent:@""];
-        item.target=self; item.representedObject=actions[i]; [menu addItem:item];
-    }
-    [NSMenu popUpContextMenu:menu withEvent:event forView:self];
-}
+// Like Chrome, a right click on the chip opens the group's bubble.
+-(void)edit:(id)sender { [self.shell editGroup:self.gid from:self]; }
+-(void)rightMouseDown:(NSEvent *)event { [self edit:nil]; }
+-(BOOL)accessibilityPerformShowMenu { [self edit:nil]; return YES; }
 // Dragging moves the chip and its tabs together; a click toggles collapse.
 -(void)mouseDown:(NSEvent *)event { StripDragTrack(self,event); }
 @end
 static NSUInteger dropIndex(ShellView *shell, CGFloat x, NSString *skipTab, NSString *skipGroup) {
     NSMutableDictionary *tabs=[NSMutableDictionary dictionary], *groups=[NSMutableDictionary dictionary];
-    for (NSView *v in shell.strip.subviews) {
-        if ([v isKindOfClass:GroupButton.class]) groups[((GroupButton *)v).gid]=[NSValue valueWithRect:v.frame];
+    for (NSView *v in shell.stripViews) {
+        // `x` is in the scrolling strip, also over the pinned tabs left of it.
+        NSRect frame=v.superview==shell.strip ? v.frame : [shell.strip convertRect:v.frame fromView:v.superview];
+        if ([v isKindOfClass:GroupButton.class]) groups[((GroupButton *)v).gid]=[NSValue valueWithRect:frame];
         if ([v isKindOfClass:TabButton.class] && !((TabButton *)v).animationGhost) {
             TabButton *tab=(TabButton *)v;
-            tabs[tab.tid]=[NSValue valueWithRect:v.frame];
-            if (tab.gid.length) groups[tab.gid]=[NSValue valueWithRect:NSUnionRect([groups[tab.gid] rectValue],v.frame)];
+            tabs[tab.tid]=[NSValue valueWithRect:frame];
+            if (tab.gid.length) groups[tab.gid]=[NSValue valueWithRect:NSUnionRect([groups[tab.gid] rectValue],frame)];
         }
     }
     NSUInteger index=0;
@@ -1034,7 +1009,7 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
 #import "Dropdown.h"
 #import "AddressField.h"
 #import "SuggestionRow.h"
-@class StripDrag;
+@class StripDrag, GroupEditor;
 @interface ShellView ()
 @property(nonatomic,weak) ToolbarDropdown *activeDropdown;
 @property(nonatomic,strong) TabSearchController *tabSearchController;
@@ -1055,7 +1030,17 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
 @property(nonatomic,strong) NSMutableDictionary<NSString *,NSDictionary *> *findStash;
 @property(nonatomic) ShellSecurityLevel securityLevel;
 @property(nonatomic) BOOL addressTyping;
-@property(nonatomic,strong) StripViewport *viewport;
+// Pinned tabs stay put in their own strip, left of the one that scrolls.
+@property(nonatomic,strong) StripViewport *viewport, *pinnedViewport;
+@property(nonatomic,strong) NSView *pinnedStrip;
+@property(nonatomic) BOOL stripNarrow;
+// After closing a tab with the mouse, the width its neighbours keep sharing
+// until the pointer leaves the strip. 0 when nothing is held.
+@property(nonatomic) CGFloat closingSpace;
+// The last tab closed, so a scrolled strip follows its new end.
+@property(nonatomic) BOOL closedLast;
+@property(nonatomic,strong) NSTrackingArea *closingArea;
+@property(nonatomic,strong) GroupEditor *groupEditor;
 @property(nonatomic,strong) NSView *suggestionPanel;
 @property(nonatomic,copy) NSArray *suggestions;
 @property(nonatomic,strong) NSMutableArray<NSString *> *sessionSearches;
@@ -1080,8 +1065,12 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
 @property(nonatomic,readonly) AddressField *addressField;
 -(void)rebuild;
 -(void)updateChipVisibility:(NSNotification *)note;
+-(void)slideFrom:(NSMapTable<NSView *, NSValue *> *)before;
+-(NSMapTable<NSView *, NSValue *> *)stripFrames;
 @end
 #import "TabDrag.h"
+#import "GroupEditor.h"
+#import "TabMenu.h"
 @implementation ShellView
 -(void)fullscreenChanged:(NSNotification *)notification {
     [self positionWindowButtons];
@@ -1103,7 +1092,8 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
     [super viewDidChangeEffectiveAppearance];
     [self dismissHover];
     if (self.suggestionPanel.superview) [self drawSuggestions];
-    for (NSView *view in self.strip.subviews) view.needsDisplay=YES;
+    for (NSView *view in self.stripViews) view.needsDisplay=YES;
+    for (StripViewport *v in @[self.viewport,self.pinnedViewport]) { v.leading.needsDisplay=YES; v.trailing.needsDisplay=YES; }
     self.needsDisplay=YES;
 }
 -(void)viewDidMoveToWindow {
@@ -1168,12 +1158,17 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
 -(instancetype)initWithFrame:(NSRect)frame {
     if ((self=[super initWithFrame:frame])) {
 
-        self.viewport=[StripViewport new]; self.viewport.drawsBackground=NO;
-        self.viewport.postsBoundsChangedNotifications=YES;
-        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(updateChipVisibility:)
-            name:NSViewBoundsDidChangeNotification object:self.viewport];
-        if (@available(macOS 14.0,*)) self.viewport.clipsToBounds=YES;
-        self.strip=[TabStripView new]; self.viewport.documentView=self.strip; [self addSubview:self.viewport];
+        self.viewport=[StripViewport new]; self.strip=[TabStripView new];
+        self.pinnedViewport=[StripViewport new]; self.pinnedStrip=[TabStripView new];
+        self.viewport.documentView=self.strip; self.pinnedViewport.documentView=self.pinnedStrip;
+        self.pinnedViewport.next=self.viewport; self.pinnedViewport.hidden=YES;
+        for (StripViewport *viewport in @[self.pinnedViewport,self.viewport]) {
+            viewport.drawsBackground=NO; viewport.postsBoundsChangedNotifications=YES;
+            [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(updateChipVisibility:)
+                name:NSViewBoundsDidChangeNotification object:viewport];
+            if (@available(macOS 14.0,*)) viewport.clipsToBounds=YES;
+            [self addSubview:viewport];
+        }
         self.tabSearch=[NSButton buttonWithTitle:@"⌄" target:self action:@selector(searchTabs:)];
         self.plus=[NSButton buttonWithTitle:@"+" target:self action:@selector(newTab:)];
         for (NSButton *button in @[self.tabSearch,self.plus]) {
@@ -1374,7 +1369,6 @@ static NSColor *securityDangerColor(void) {
     CGFloat w=self.bounds.size.width,h=self.bounds.size.height;
     [self positionWindowButtons];
     self.tabSearch.frame=NSMakeRect(90,h-37,32,34);
-    self.viewport.frame=NSMakeRect(126,h-40,MAX(0,w-162),40);
     for (NSUInteger i=0;i<self.fullscreenButtons.count;i++)
         self.fullscreenButtons[i].frame=NSMakeRect(9+i*20,h-30,20,20);
     // The label depends on the pill width, so it follows window resizes.
@@ -1427,8 +1421,7 @@ static NSColor *securityDangerColor(void) {
 }
 -(void)showHover:(TabButton *)tab {
     if (self.hoverTab!=tab || !tab.hovered || tab.animationGhost || !self.window.isKeyWindow ||
-        ![self.strip.subviews containsObject:tab] || NSIsEmptyRect([tab convertRect:tab.bounds toView:self.viewport]) ||
-        !NSIntersectsRect([tab convertRect:tab.bounds toView:self.viewport],self.viewport.bounds)) return;
+        ![self.stripViews containsObject:tab] || NSIsEmptyRect(tab.visibleRect)) return;
     NSString *title=hoverTitle(tab.title,tab.siteLabel,tab.localName);
     CGFloat width=260, height=70;
     ThemeFillView *content=[[ThemeFillView alloc] initWithFrame:NSMakeRect(0,0,width,height)];
@@ -1470,36 +1463,53 @@ static NSColor *securityDangerColor(void) {
             view.hidden=![self.stripDrag.block containsObject:view] &&
                 (NSMinX(view.frame)<NSMinX(visible) || NSMaxX(view.frame)>NSMaxX(visible));
     }
+    [self.pinnedViewport updateEdges];
+    [self.viewport updateEdges];
+}
+-(NSArray<NSView *> *)stripViews {
+    NSArray *pinned=self.pinnedStrip.subviews;
+    return pinned.count ? [pinned arrayByAddingObjectsFromArray:self.strip.subviews] : self.strip.subviews;
 }
 // Reuse buttons by tab and group ID so a title change repaints one tab
 // instead of recreating the strip. Animation ghosts are dropped, as before.
 -(void)rebuild {
     NSMutableDictionary<NSString *, TabButton *> *oldTabs=[NSMutableDictionary dictionary];
     NSMutableDictionary<NSString *, GroupButton *> *oldGroups=[NSMutableDictionary dictionary];
-    for (NSView *v in self.strip.subviews) {
+    for (NSView *v in self.stripViews) {
         if ([v isKindOfClass:TabButton.class] && !((TabButton *)v).animationGhost) oldTabs[((TabButton *)v).tid]=(TabButton *)v;
         else if ([v isKindOfClass:GroupButton.class]) oldGroups[((GroupButton *)v).gid]=(GroupButton *)v;
     }
     TabButton *hovered=self.hoverTab;
     NSRect hoveredFrame=hovered.frame;
     NSString *hoveredTitle=hovered.title, *hoveredURL=hovered.url;
-    CGFloat available=NSWidth(self.viewport.bounds);
-    NSUInteger visible=0; CGFloat headers=0;
+    NSUInteger pinned=0, visible=0;
+    for (NSArray *t in self.tabs) if (tabIsPinned(t)) pinned++;
+    // Pinned tabs take what they need, short of room for the selected tab.
+    CGFloat region=MAX(0,NSWidth(self.bounds)-StripMargins), top=NSHeight(self.bounds)-40;
+    CGFloat pinnedLength=pinned*StripPinnedWidth;
+    CGFloat pinnedWidth=MIN(pinnedLength,pinned<self.tabs.count ? MAX(0,region-StripActiveMinimum) : region);
+    CGFloat available=region-pinnedWidth, headers=0;
+    BOOL activeHere=NO;
     NSString *previous=@"";
     for (NSArray *t in self.tabs) {
         if ([t[5] length] && ![t[5] isEqual:previous]) headers+=chipWidth(t[3],available);
-        if (![t[6] boolValue]) visible++;
         previous=t[5];
+        if ([t[6] boolValue] || tabIsPinned(t)) continue;
+        visible++;
+        if ([t[0] isEqual:self.selected]) activeHere=YES;
     }
-    CGFloat width=MIN(232,MAX(48,floor((available-headers)/MAX(1,visible))));
-    CGFloat length=headers+width*visible;
+    CGFloat space=self.closingSpace>0 ? MIN(self.closingSpace,available) : available;
+    StripWidths fit=StripFit(space-headers,visible,activeHere);
+    self.stripNarrow=fit.narrow;
     BOOL resized=self.previousWidth!=available;
     self.previousWidth=available;
-    [self.strip setFrameSize:NSMakeSize(MAX(available,length),40)];
-    self.plus.frame=NSMakeRect(126+MIN(length,available),NSHeight(self.bounds)-40,36,34);
-    NSMutableArray<NSView *> *views=[NSMutableArray arrayWithCapacity:self.tabs.count+8];
-    NSUInteger i=0;
-    CGFloat x=0;
+    NSRect pinnedFrame=NSMakeRect(StripLeft,top,pinnedWidth,40), frame=NSMakeRect(StripLeft+pinnedWidth,top,available,40);
+    if (!NSEqualRects(self.pinnedViewport.frame,pinnedFrame)) self.pinnedViewport.frame=pinnedFrame;
+    if (!NSEqualRects(self.viewport.frame,frame)) self.viewport.frame=frame;
+    self.pinnedViewport.hidden=!pinned;
+    NSMutableArray<NSView *> *views=[NSMutableArray arrayWithCapacity:self.tabs.count+8], *pinnedViews=[NSMutableArray arrayWithCapacity:pinned];
+    NSUInteger i=0, extra=fit.extra;
+    CGFloat x=0, pinnedX=0;
     NSView *selected=nil, *header=nil, *selectedHeader=nil;
     previous=@"";
     for (NSArray *t in self.tabs) {
@@ -1523,37 +1533,78 @@ static NSColor *securityDangerColor(void) {
         }
         previous=t[5];
         if ([t[6] boolValue]) { i++; continue; }
+        BOOL active=[t[0] isEqual:self.selected], pin=i<pinned && tabIsPinned(t);
+        CGFloat width=StripPinnedWidth;
+        if (!pin) {
+            width=active ? fit.active : fit.inactive;
+            if (extra && !(active && fit.narrow)) { width++; extra--; }
+        }
+        NSRect place=NSMakeRect(pin ? pinnedX : x,0,width,34);
         TabButton *b=oldTabs[t[0]];
         if (b) [oldTabs removeObjectForKey:t[0]];
         else {
-            b=[[TabButton alloc] initWithFrame:NSMakeRect(x,0,width,34)];
+            b=[[TabButton alloc] initWithFrame:place];
             b.shell=self; b.tid=t[0];
             // Hover cards replace native tooltips for tabs. Group names are on the chip.
             b.bordered=NO; b.lineBreakMode=NSLineBreakByTruncatingTail;
         }
-        BOOL active=[t[0] isEqual:self.selected];
         [b configure:t active:active separator:(i+1<self.tabs.count && ![self.tabs[i+1][0] isEqual:self.selected])];
-        b.frame=NSMakeRect(x,0,width,34);
+        b.frame=place;
         if (active) { selected=b; if (b.gid.length) selectedHeader=header; }
-        [views addObject:b]; i++; x+=width;
+        if (pin) { [pinnedViews addObject:b]; pinnedX+=width; }
+        else { [views addObject:b]; x+=width; }
+        i++;
     }
+    // While closing with the mouse, the end of a scrolled strip stays put too.
+    CGFloat document=MAX(available,x);
+    if (self.closingSpace>0 && !self.closedLast) document=MAX(document,NSMaxX(self.viewport.bounds));
+    self.viewport.length=x; self.pinnedViewport.length=pinnedX;
+    [self.strip setFrameSize:NSMakeSize(document,40)];
+    [self.pinnedStrip setFrameSize:NSMakeSize(MAX(pinnedWidth,pinnedX),40)];
+    self.plus.frame=NSMakeRect(StripLeft+pinnedWidth+MIN(x,available),top,36,34);
+    if (![self.pinnedStrip.subviews isEqualToArray:pinnedViews]) self.pinnedStrip.subviews=pinnedViews;
     if (![self.strip.subviews isEqualToArray:views]) self.strip.subviews=views;
     // Keep an open hover card unless its tab moved, changed title or site, or went away.
-    if (hovered && (hovered.superview!=self.strip || !NSEqualRects(hovered.frame,hoveredFrame) ||
+    if (hovered && (!hovered.superview || !NSEqualRects(hovered.frame,hoveredFrame) ||
                     ![hovered.title isEqual:hoveredTitle] || ![hovered.url isEqual:hoveredURL]))
         [self dismissHover];
-    if (selected && !self.stripDrag && (resized || !NSEqualRects(selected.frame,self.previousSelection) || ![self.lastVisibleSelection isEqual:self.selected]))
+    BOOL switched=![self.lastVisibleSelection isEqual:self.selected];
+    if (selected && !self.stripDrag && (switched || (!(self.closingSpace>0) && (resized || !NSEqualRects(selected.frame,self.previousSelection)))))
     {
         NSRect target=selected.frame;
-        if (selectedHeader && NSWidth(NSUnionRect(target,selectedHeader.frame))<=available)
+        // Its group's chip too, if both fit between the marks.
+        if (selectedHeader && NSWidth(NSUnionRect(target,selectedHeader.frame))+2*StripEdgeWidth<=available)
             target=NSUnionRect(target,selectedHeader.frame);
-        [self.strip scrollRectToVisible:target];
+        [(StripViewport *)selected.superview.superview reveal:target];
     }
+    // Closing tabs or a wider window can leave the strip scrolled past its end.
+    for (StripViewport *v in @[self.pinnedViewport,self.viewport]) [v scrollTo:NSMinX(v.bounds) animated:NO];
     [self updateChipVisibility:nil];
     self.previousSelection=selected.frame;
     self.lastVisibleSelection=self.selected;
     // A render mid-drag: lay the live order over the model again.
     [self.stripDrag stripRebuilt];
+}
+-(NSMapTable<NSView *, NSValue *> *)stripFrames {
+    NSMapTable *frames=[NSMapTable strongToStrongObjectsMapTable];
+    for (NSView *v in self.stripViews)
+        if (isLiveTab(v) || [v isKindOfClass:GroupButton.class]) [frames setObject:[NSValue valueWithRect:v.frame] forKey:v];
+    return frames;
+}
+// Slide the views in sight from where they were to where a rebuild put them.
+-(void)slideFrom:(NSMapTable<NSView *, NSValue *> *)before {
+    if (reduceMotion()) return;
+    for (NSView *v in self.stripViews) {
+        NSValue *was=[before objectForKey:v];
+        if (!was || NSEqualRects(was.rectValue,v.frame) || !(isLiveTab(v) || [v isKindOfClass:GroupButton.class])) continue;
+        NSRect target=v.frame, visible=v.superview.visibleRect;
+        if (!NSIntersectsRect(target,visible) && !NSIntersectsRect(was.rectValue,visible)) continue;
+        v.frame=was.rectValue;
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
+            context.duration=StripSlideDuration;
+            v.animator.frame=target;
+        } completionHandler:nil];
+    }
 }
 // The Tab groups menu lists grouped tabs' IDs and titles under each group's
 // name and color. Loading, audio, address and ungrouped-tab changes leave it open.
@@ -1570,7 +1621,7 @@ static NSArray *groupMenuFields(NSArray *tabs) {
     NSArray *oldTabs=self.tabs;
     NSMutableDictionary *oldFrames=[NSMutableDictionary dictionary];
     NSMutableArray<TabButton *> *oldViews=[NSMutableArray array];
-    for (NSView *v in self.strip.subviews) if ([v isKindOfClass:TabButton.class] && !((TabButton *)v).animationGhost) {
+    for (NSView *v in self.stripViews) if ([v isKindOfClass:TabButton.class] && !((TabButton *)v).animationGhost) {
         oldFrames[((TabButton *)v).tid]=[NSValue valueWithRect:v.frame];
         [oldViews addObject:(TabButton *)v];
     }
@@ -1592,6 +1643,7 @@ static NSArray *groupMenuFields(NSArray *tabs) {
     if (![old isEqual:self.selected]) { [self stashFindForTab:old]; [self hideSuggestions]; }
     if (self.dropdown.anchor.tag==35 && (![old isEqual:self.selected] || ![groupMenuFields(oldTabs) isEqual:groupMenuFields(tabs)]))
         [self.dropdown removeFromSuperview];
+    if (self.closingSpace>0) [self narrowHoldFrom:oldTabs to:tabs selected:old];
     self.tabs=tabs;
     if ([old isEqual:self.selected]) {
         for (NSArray *tab in tabs) if ([tab[0] isEqual:self.selected] && ![tab[2] isEqual:previousURL]) [self closeFind];
@@ -1634,14 +1686,15 @@ static NSArray *groupMenuFields(NSArray *tabs) {
         }
     }
     [self rebuild];
+    [self.groupEditor refresh];
     if (oldTabs.count && !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
         NSMutableSet *visibleIDs=[NSMutableSet set];
-        for (NSView *v in self.strip.subviews) if ([v isKindOfClass:TabButton.class] && !((TabButton *)v).animationGhost)
+        for (NSView *v in self.stripViews) if ([v isKindOfClass:TabButton.class] && !((TabButton *)v).animationGhost)
             [visibleIDs addObject:((TabButton *)v).tid];
         for (TabButton *ghost in oldViews) {
             if ([visibleIDs containsObject:ghost.tid]) continue;
             ghost.animationGhost=YES;
-            [self.strip addSubview:ghost];
+            [ghost.pinned ? self.pinnedStrip : self.strip addSubview:ghost];
             [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
                 context.duration=0.12;
                 ghost.animator.alphaValue=0;
@@ -1656,12 +1709,16 @@ static NSArray *groupMenuFields(NSArray *tabs) {
         }
         // A drag animates its own drop, and slides tabs itself while it lasts.
         if (self.stripDrag || self.stripSettling) reordered=NO;
-        if (reordered) for (NSView *v in self.strip.subviews) {
+        if (reordered) for (NSView *v in self.stripViews) {
             if (![v isKindOfClass:TabButton.class] || ((TabButton *)v).animationGhost) continue;
             NSValue *value=oldFrames[((TabButton *)v).tid];
             if (!value) continue;
+            // Neighbours can differ in width by a point, and by more when
+            // the selection moves too. A tab that was just pinned or
+            // unpinned changed strips, so its old place means nothing here.
             NSRect destination=v.frame, start=value.rectValue;
-            if (NSEqualRects(start,destination) || start.size.width!=destination.size.width) continue;
+            if (NSMinX(start)==NSMinX(destination) || (NSWidth(start)==StripPinnedWidth)!=(NSWidth(destination)==StripPinnedWidth)) continue;
+            start.size=destination.size;
             v.frame=start;
             [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
                 context.duration=0.16;
@@ -1669,7 +1726,7 @@ static NSArray *groupMenuFields(NSArray *tabs) {
             } completionHandler:nil];
         }
         NSSet *previous=[NSSet setWithArray:oldFrames.allKeys];
-        for (NSView *view in self.strip.subviews) {
+        for (NSView *view in self.stripViews) {
             if (![view isKindOfClass:TabButton.class] || ((TabButton *)view).animationGhost) continue;
             TabButton *tab=(TabButton *)view;
             if ([previous containsObject:tab.tid]) continue;
@@ -1682,6 +1739,81 @@ static NSArray *groupMenuFields(NSArray *tabs) {
     }
     [self menusDidApply];
     [self layoutBookmarks];
+}
+// Chromium views/tabs/tab_container.cc (adc13e779c62) UpdateClosingModeOnRemovedTab:
+// a closed tab takes its width with it, so the rest keep theirs and the next
+// one arrives under the pointer. Closing the last tab lets the others share
+// its room, which puts the new last close button there instead.
+-(void)closeTabWithMouse:(NSString *)tid {
+    if (!(self.closingSpace>0) && self.viewport.length>0) {
+        self.closingSpace=self.viewport.length;
+        // Chrome's kTabStripAnimationVSlop and HSlop: 40 points below the
+        // strip, and 60 past its end for the + button.
+        NSRect strip=NSUnionRect(self.pinnedViewport.frame,self.viewport.frame);
+        strip.origin.y-=40; strip.size.height+=40; strip.size.width+=60;
+        self.closingArea=[[NSTrackingArea alloc] initWithRect:strip
+            options:NSTrackingMouseEnteredAndExited|NSTrackingActiveAlways|NSTrackingAssumeInside owner:self userInfo:nil];
+        [self addTrackingArea:self.closingArea];
+    }
+    emit(@[@"close",self.wid,tid]);
+}
+-(void)endHold {
+    self.closingSpace=0; self.closedLast=NO;
+    if (self.closingArea) [self removeTrackingArea:self.closingArea];
+    self.closingArea=nil;
+}
+-(void)mouseExited:(NSEvent *)event {
+    if (!self.closingArea || event.trackingArea!=self.closingArea) { [super mouseExited:event]; return; }
+    [self endHold];
+    NSMapTable *before=self.stripDrag ? nil : self.stripFrames;
+    [self rebuild];
+    if (before) [self slideFrom:before];
+}
+-(void)narrowHoldFrom:(NSArray *)old to:(NSArray *)tabs selected:(NSString *)selected {
+    NSMutableSet *live=[NSMutableSet set], *known=[NSMutableSet set];
+    CGFloat available=NSWidth(self.viewport.bounds), lost=0;
+    NSMutableDictionary<NSString *, NSNumber *> *widths=[NSMutableDictionary dictionary];
+    for (NSView *v in self.strip.subviews) if (isLiveTab(v)) widths[((TabButton *)v).tid]=@(NSWidth(v.frame));
+    NSUInteger count=0;
+    CGFloat headers=0;
+    NSString *group=@"", *next=self.lastSnapshot[2];
+    for (NSArray *t in old) [known addObject:t[0]];
+    for (NSArray *t in tabs) {
+        [live addObject:t[0]];
+        // A new tab ends the hold, as in Chrome.
+        if (![known containsObject:t[0]]) { [self endHold]; return; }
+        if ([t[5] length] && ![t[5] isEqual:group]) headers+=chipWidth(t[3],available);
+        group=t[5];
+        if (![t[6] boolValue] && !tabIsPinned(t)) count++;
+    }
+    NSString *last=nil;
+    for (NSArray *t in old) if (widths[t[0]]) last=t[0];
+    BOOL inner=NO;
+    for (NSArray *t in old) {
+        NSString *tid=t[0];
+        if (!widths[tid] || [live containsObject:tid] || [tid isEqual:last]) continue;
+        inner=YES;
+        // The next selected tab takes over the selected width.
+        BOOL handed=self.stripNarrow && [tid isEqual:selected] && widths[next];
+        lost+=widths[handed ? next : tid].doubleValue;
+    }
+    if (inner) {
+        group=@"";
+        for (NSArray *t in old) {
+            if ([t[5] length] && ![t[5] isEqual:group]) lost+=chipWidth(t[3],available);
+            group=t[5];
+        }
+        lost-=headers;
+    }
+    self.closedLast=last && ![live containsObject:last];
+    self.closingSpace-=lost;
+    if (count<=1 || self.closingSpace>=headers+count*StripTabWidth) [self endHold];
+}
+-(void)editGroup:(NSString *)gid from:(NSView *)chip {
+    [self dismissHover];
+    [self.groupEditor dismiss];
+    self.groupEditor=[[GroupEditor alloc] initWithShell:self group:gid];
+    [self.groupEditor show:chip];
 }
 -(void)groupCurrentTab:(id)sender {
     if (self.selected.length) emit(@[@"groupnew",self.wid,self.selected,@"",encode(@"blue")]);
@@ -1700,12 +1832,7 @@ static NSArray *groupMenuFields(NSArray *tabs) {
             if (!groups.count) [menu addItem:NSMenuItem.separatorItem];
             NSString *name=[tab[3] length] ? tab[3] : @"Unnamed group";
             NSMenuItem *item=[menu addItemWithTitle:name action:nil keyEquivalent:@""];
-            NSColor *color=groupColor(tab[4]);
-            item.image=[NSImage imageWithSize:NSMakeSize(12,12) flipped:NO drawingHandler:^BOOL(NSRect r) {
-                [color setFill]; [[NSBezierPath bezierPathWithOvalInRect:r] fill]; return YES;
-            }];
-            // Redraw per appearance instead of keeping the first render.
-            item.image.cacheMode=NSImageCacheNever;
+            item.image=groupDot(tab[4]);
             list=[[NSMenu alloc] initWithTitle:name];
             item.submenu=list;
             groups[gid]=list;
@@ -1743,6 +1870,7 @@ static NSArray *groupMenuFields(NSArray *tabs) {
     [panel show:menu];
 }
 -(void)setFrameSize:(NSSize)size {
+    if (size.width!=NSWidth(self.frame)) [self endHold];
     if (!NSEqualSizes(self.frame.size,size)) [self.dropdown removeFromSuperview];
     [super setFrameSize:size];
 }
@@ -2436,10 +2564,11 @@ static NSString *findCountText(NSInteger ordinal, NSInteger total, BOOL limited)
     }
 
     if (!f && self.stripFocus && self.window.firstResponder==self) {
-        NSArray *items=[self.strip.subviews filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSView *v, NSDictionary *bindings) {
+        NSArray *items=[self.stripViews filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSView *v, NSDictionary *bindings) {
             return ([v isKindOfClass:TabButton.class] && !((TabButton *)v).animationGhost) || [v isKindOfClass:GroupButton.class];
         }]];
         items=[items sortedArrayUsingComparator:^NSComparisonResult(NSView *a, NSView *b) {
+            if (a.superview!=b.superview) return a.superview==self.pinnedStrip ? NSOrderedAscending : NSOrderedDescending;
             return NSMinX(a.frame)<NSMinX(b.frame) ? NSOrderedAscending : NSOrderedDescending;
         }];
         if (self.focusedGroup && (e.keyCode==36 || e.keyCode==49)) {
@@ -2454,7 +2583,7 @@ static NSString *findCountText(NSInteger ordinal, NSInteger total, BOOL limited)
             NSInteger next=current+(e.keyCode==123 ? -1 : 1);
             if (next>=0 && next<(NSInteger)items.count) {
                 NSView *v=items[next];
-                if ([v isKindOfClass:GroupButton.class]) { self.focusedGroup=((GroupButton *)v).gid; [self.strip scrollRectToVisible:v.frame]; [self setNeedsDisplay:YES]; }
+                if ([v isKindOfClass:GroupButton.class]) { self.focusedGroup=((GroupButton *)v).gid; [self.viewport reveal:v.frame]; [self setNeedsDisplay:YES]; }
                 else { self.focusedGroup=nil; emit(@[@"select",self.wid,((TabButton *)v).tid]); }
             }
             return YES;

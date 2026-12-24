@@ -456,6 +456,41 @@ fn native_tab_drag_live() {
     );
 }
 
+// Tab widths, overflow marks, widths kept while closing, pinned tabs, the tab
+// menu, the group bubble and drags at the pinned border, in both themes at
+// three widths.
+#[cfg(target_os = "macos")]
+#[test]
+fn native_tab_strip() {
+    let _appkit_guard = APPKIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("shell-tab-strip-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let exe = dir.join("tab-strip");
+    assert!(std::process::Command::new("xcrun")
+        .args(["clang", "-fobjc-arc", "-fblocks", "-framework", "AppKit"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native/tab_strip.m"
+        ))
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .unwrap()
+        .success());
+    let mut run = std::process::Command::new(exe);
+    if let Some(previews) = std::env::var_os("SHELL_PREVIEW_DIR") {
+        run.env("SHELL_PREVIEW_DIR", previews);
+    }
+    let output = run.output().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 // Address display, suggestions, new tab page and bookmarks bar in both themes.
 #[cfg(target_os = "macos")]
 #[test]

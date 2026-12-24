@@ -84,8 +84,10 @@ int main(void) {
         if (![chip isKindOfClass:GroupButton.class]) continue;
         [shell.strip scrollRectToVisible:chip.frame];
         assert(!chip.hidden);
-        [shell.strip scrollPoint:NSMakePoint(NSMidX(chip.frame),0)];
-        assert(chip.hidden);
+        // The last chip can be too near the end to scroll half out of sight.
+        CGFloat furthest=NSWidth(shell.strip.frame)-NSWidth(shell.viewport.bounds);
+        [shell.strip scrollPoint:NSMakePoint(MIN(NSMidX(chip.frame),furthest),0)];
+        assert(chip.hidden==(NSMidX(chip.frame)<=furthest || furthest>NSMinX(chip.frame)));
         [shell.strip scrollRectToVisible:chip.frame];
         assert(!chip.hidden);
         if (NSMidX(chip.frame)>NSWidth(shell.viewport.bounds)) {
@@ -97,7 +99,7 @@ int main(void) {
     }
     [shell.strip scrollPoint:NSZeroPoint];
     assert(NSMinX(shell.strip.visibleRect)==0);
-    drag(shell,1,NSMaxX(shell.strip.visibleRect)-4,16,@"drop\t1\t1\t3\t1");
+    drag(shell,1,NSMaxX(shell.strip.visibleRect)-4,16,@"drop\t1\t1\t5\t2");
     assert(NSMinX(shell.strip.visibleRect)>0);
     [window close];
  }
