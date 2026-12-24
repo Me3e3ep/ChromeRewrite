@@ -12,6 +12,7 @@
 #import "Library.h"
 #import "MainMenu.h"
 #import "QuitGuard.h"
+#import "TypedInput.h"
 
 // Mirror recovery::ReadingPosition.
 typedef struct {
@@ -115,7 +116,24 @@ void user_notice(const char *message) {
 // The address whose saved list replaced a restored tab's seed document, until
 // a document commits. See decidePolicyForNavigationAction.
 @property(nonatomic, strong) NSURL *seedListURL;
+// HTTPS-Upgrades (TypedInput.h): the http address a typed https upgrade
+// falls back to, held only for the navigation loadRequest: returned for it.
+// Any other navigation, a redirect, a commit or a failure consumes it.
+@property(nonatomic, copy) NSURL *httpFallback;
+@property(nonatomic, strong) WKNavigation *fallbackNavigation;
+// After a fallback, the upgraded and http addresses and the http load, so
+// that reloading the error page of that load tries https again. WebKit may
+// rewrite the address, so the load, not its URL, identifies the page.
+@property(nonatomic, copy) NSURL *upgradedURL, *downgradedURL;
+@property(nonatomic, strong) WKNavigation *downgradeNavigation;
+@property(nonatomic, weak) ErrorPage *downgradeError;
+// The error page is for a certificate failure: the red "Not secure" chip.
+@property BOOL certificateError;
+- (WKNavigation *)loadTyped:(NSURL *)url fallback:(NSURL *)fallback;
 @end
+
+static NSUInteger httpFallbackCount;  // For the smoke test, with the last
+static NSInteger httpFallbackCode;    // error that caused a fallback.
 
 // Load IDs are unique across all windows. Closing a page removes the only
 // owning entry and makes any queued callbacks for that generation harmless.
@@ -124,6 +142,7 @@ static NSMutableDictionary<NSString *, NSWindow *> *windows;
 static void checkSmoke(BrowserPage *page, NSString *title);
 static BOOL ignoredFailure(NSError *error);
 #import "Transfers.h"
+#import "PageCommands.h"
 #import "Links.h"
 #import "Unload.h"
 
@@ -185,7 +204,33 @@ static BOOL ignoredFailure(NSError *error);
         if (smoke && visit) checkSmoke(self, title);
     });
 }
+// A typed address. A fallback is kept only for the navigation started here,
+// so a same-document load, a link or a rewritten URL cannot claim another's.
+- (WKNavigation *)loadTyped:(NSURL *)url fallback:(NSURL *)fallback {
+    if (![self.view isKindOfClass:WKWebView.class]) return nil;
+    WKNavigation *navigation = [(WKWebView *)self.view loadRequest:[NSURLRequest requestWithURL:url]];
+    self.httpFallback = navigation ? fallback : nil;
+    self.fallbackNavigation = self.httpFallback ? navigation : nil;
+    [self forgetDowngrade];
+    return navigation;
+}
+- (void)forgetDowngrade {
+    self.upgradedURL = self.downgradedURL = nil;
+    self.downgradeNavigation = nil;
+    self.downgradeError = nil;
+}
+- (void)dropFallback {
+    self.httpFallback = nil;
+    self.fallbackNavigation = nil;
+}
+// https answered, so it worked: a redirect target that then fails is not
+// retried over http (HttpsUpgradesInterceptor falls back only on network errors).
+- (void)webView:(WKWebView *)web didReceiveServerRedirectForProvisionalNavigation:(WKNavigation *)navigation {
+    if (navigation == self.fallbackNavigation) [self dropFallback];
+}
 - (void)webView:(WKWebView *)web didCommitNavigation:(WKNavigation *)navigation {
+    [self dropFallback];
+    [self forgetDowngrade];
     [self.sitePopup close];
     if (self.playbackSuspended) {
         [web setAllMediaPlaybackSuspended:NO completionHandler:nil];
@@ -205,6 +250,7 @@ static BOOL ignoredFailure(NSError *error);
     [self stopBackup];
     self.playing = self.streaming = NO;
     self.address = web.URL.absoluteString ?: self.address;
+    PageCommandsDidCommit(self, web);
     [self publish:web.URL.host ?: @"Loading…" failed:NO];
 }
 - (void)webView:(WKWebView *)web didFinishNavigation:(WKNavigation *)navigation {
@@ -220,15 +266,38 @@ static BOOL ignoredFailure(NSError *error) {
 - (void)webView:(WKWebView *)web didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     self.seedListURL = nil;
     if (TransferInterrupted(self, error) || ignoredFailure(error)) return;
+    // HTTPS-Upgrades: a connection or TLS failure of the typed upgrade retries
+    // it over http. HTTP responses of any status never reach this callback.
+    NSURL *fallback = navigation && navigation == self.fallbackNavigation ? self.httpFallback : nil;
+    if (navigation == self.fallbackNavigation) [self dropFallback];
+    // A certificate error never falls back: it shows the privacy error page.
+    if (fallback && ShellHTTPSFallbackError(error)) {
+        httpFallbackCount++;
+        httpFallbackCode = error.code;
+        NSURL *upgraded = error.userInfo[NSURLErrorFailingURLErrorKey];
+        WKNavigation *downgrade = [self loadTyped:fallback fallback:nil];
+        if ([upgraded isKindOfClass:NSURL.class] && downgrade) {
+            self.upgradedURL = upgraded;
+            self.downgradedURL = fallback;
+            self.downgradeNavigation = downgrade;
+        }
+        return;
+    }
+    BOOL downgradeFailed = navigation && navigation == self.downgradeNavigation && self.upgradedURL;
+    self.downgradeNavigation = nil;
+    BOOL certificate = ShellCertificateError(error);
     NSURL *url = error.userInfo[NSURLErrorFailingURLErrorKey];
     if (![url isKindOfClass:NSURL.class]) url = [NSURL URLWithString:error.userInfo[NSURLErrorFailingURLStringErrorKey] ?: self.address];
     ErrorPage *overlay = ErrorPageForFailure(error, url ?: web.URL);
     overlay.beforeCommit = YES;
     [self showError:overlay];
+    self.certificateError = certificate;  // showError: resets it.
+    self.downgradeError = downgradeFailed ? overlay : nil;
 }
 - (void)webView:(WKWebView *)web didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     if (ignoredFailure(error)) return;
     [self showError:ErrorPageForFailure(error, web.URL)];
+    self.certificateError = ShellCertificateError(error);  // showError: resets it.
 }
 // Keep the view. WebKit keeps the back/forward list and relaunches on reload.
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)web {
@@ -253,6 +322,7 @@ static BOOL ignoredFailure(NSError *error) {
     if (smoke) dispatch_async(dispatch_get_main_queue(), ^{ checkSmoke(self, nil); });
 }
 - (void)hideError {
+    self.certificateError = NO;
     [self.errorPage removeFromSuperview];
     self.errorPage = nil;
 }
@@ -264,6 +334,11 @@ static BOOL ignoredFailure(NSError *error) {
     ErrorPage *overlay = self.errorPage;
     if (!overlay || ![self.view isKindOfClass:WKWebView.class]) return;
     WKWebView *web = (WKWebView *)self.view;
+    // The http fallback failed too: start again from the https address.
+    if (overlay.beforeCommit && self.upgradedURL && overlay == self.downgradeError) {
+        [self loadTyped:self.upgradedURL fallback:self.downgradedURL];
+        return;
+    }
     // A reopened unloaded tab that failed to load keeps its Back and Forward
     // entries: a plain load would replace the forward list. After Back or
     // Forward failed too, go to that entry of the saved list, wherever
@@ -338,22 +413,25 @@ static BOOL ignoredFailure(NSError *error) {
 }
 @end
 
-static NSURL *webURL(NSString *input) {
-    NSURL *url = [NSURL URLWithString:input];
-    if (url.scheme.length) {
-        if (url.host.length && [@[@"https", @"http"] containsObject:url.scheme.lowercaseString]) return url;
-        return nil;
-    }
-    if ([input containsString:@"."] && [input rangeOfCharacterFromSet:NSCharacterSet.whitespaceCharacterSet].location == NSNotFound)
-        return [NSURL URLWithString:[@"https://" stringByAppendingString:input]];
-    NSURLComponents *search = [NSURLComponents componentsWithString:@"https://www.google.com/search"];
-    search.queryItems = @[[NSURLQueryItem queryItemWithName:@"q" value:input]];
-    return search.URL;
+// Typed text to an address, as Chrome's omnibox classifies it (TypedInput.h).
+// A typed https upgrade also returns its http fallback (see loadTyped:).
+static NSURL *webURL(NSString *input, NSURL **fallback) {
+    NSURL *url = nil, *http = nil;
+    ShellInputKind kind = ShellClassifyInput(input, &url, &http);
+    if (fallback) *fallback = http;
+    if (kind != ShellInputURL && kind != ShellInputSearch) return nil;
+    return url;
 }
 
 // The smoke test may load its own loopback server. Nothing else leaves the process.
 static BOOL loopbackFixture(NSString *text) {
-    return smoke && [text hasPrefix:@"http://127.0.0.1:"];
+    if (!smoke) return NO;
+    if ([text hasPrefix:@"http://127.0.0.1:"]) return YES;
+    // Typed loopback addresses: "127.0.0.1:PORT/…", "localhost:PORT/…" and
+    // the same with credentials or an explicit http://.
+    NSURL *url = nil;
+    if (ShellClassifyInput(text, &url, NULL) != ShellInputURL) return NO;
+    return [url.host isEqual:@"127.0.0.1"] || [url.host isEqual:@"localhost"];
 }
 
 // Tab data: the top frame's sessionStorage of each released tab, in memory
@@ -561,6 +639,11 @@ void page_open(uint64_t tab, uint64_t load, const char *raw) {
     // hint already. installMediaHint skips a controller it has seen.
     installMediaHint(config.userContentController);
     WKWebView *web = [[BrowserWebView alloc] initWithFrame:NSMakeRect(0,0,800,600) configuration:config];
+    // Two-finger swipes go Back and Forward with WebKit's sliding preview. WebKit
+    // follows Swipe between pages and natural scrolling, begins only once the
+    // page cannot scroll further sideways, and navigates through the same
+    // back/forward list and delegate callbacks as goBack and goForward.
+    web.allowsBackForwardNavigationGestures = YES;
     web.navigationDelegate = page;
     TransferAttach(page, web);
     page.view = web;
@@ -808,9 +891,9 @@ static void pageLoad(BrowserPage *page, WKWebView *web, NSString *text) {
         [web loadHTMLString:@"<title>Offline test</title><div contenteditable=true id=prompt-textarea>Offline draft</div>" baseURL:[NSURL URLWithString:@"https://chatgpt.com/c/offline-test"]];
         return;
     }
-    NSURL *url = webURL(text);
+    NSURL *fallback = nil, *url = webURL(text, &fallback);
     if (!url) { [page fail:@"Enter an HTTP or HTTPS address, or open a local PDF."]; return; }
-    [web loadRequest:[NSURLRequest requestWithURL:url]];
+    [page loadTyped:url fallback:fallback];
 }
 
 static BOOL sameFile(ReadingPosition a, ReadingPosition b) {
@@ -1081,7 +1164,8 @@ void web_ask(uint64_t load, bool simulate, uint32_t signals, WebReady ready) {
     }
 }
 
-void web_scroll(uint64_t load, double x, double y, double zoom) {
+void web_scroll(uint64_t load, double x, double y, double unloadedZoom) {
+    double zoom = PageRestoredZoom(pages[@(load)]); // PageCommands.h
     BrowserPage *page = pages[@(load)];
     if (![page.view isKindOfClass:WKWebView.class] || !page.finished || page.unsafeNavigation) return;
     WKWebView *web = (WKWebView *)page.view;
@@ -1155,7 +1239,7 @@ void page_navigate(uint64_t tab, uint64_t from, uint64_t to, const char *raw) {
     BrowserPage *page = pages[@(from)];
     NSString *text = [@(raw) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     BOOL local = [text hasPrefix:@"/"] || [text hasPrefix:@"file:"] || [text isEqual:@"about:blank"] || !text.length;
-    NSURL *url = local ? nil : webURL(text);
+    NSURL *fallback = nil, *url = local ? nil : webURL(text, &fallback);
     BOOL offline = smoke && !loopbackFixture(text) && ![text hasPrefix:@"https://reader.invalid/"];
     if (!url || offline || page.tab != tab || ![page.view isKindOfClass:WKWebView.class]) {
         page_close(from);
@@ -1188,7 +1272,7 @@ void page_navigate(uint64_t tab, uint64_t from, uint64_t to, const char *raw) {
                 responseHTMLString:UnloadSmokeHTML(text) ?: @"<!doctype html><title>Reading</title><article style='height:5000px'>Study</article>"];
         return;
     }
-    [web loadRequest:[NSURLRequest requestWithURL:url]];
+    [page loadTyped:url fallback:fallback];
 }
 
 void page_control(uint64_t load, int action) {
@@ -1225,7 +1309,8 @@ void page_control(uint64_t load, int action) {
 -(void)refresh {
     ShellView *shell=self.shell;
     if (!shell || shell.navigationObserver!=self || self.page.view!=self.web) return;
-    [shell setNavigationBack:self.web.canGoBack || self.page.errorPage
+    // Back from an error page needs a committed page under a provisional failure. See backFromError.
+    [shell setNavigationBack:self.web.canGoBack || (self.page.errorPage.beforeCommit && self.page.committed && self.web.URL)
                      forward:self.web.canGoForward loading:self.web.loading
                       reload:self.web.URL!=nil || self.page.errorPage];
 }
@@ -1322,7 +1407,7 @@ void present_window(const char *snapshot, uint64_t load) {
         w.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
         w.delegate = (id<NSWindowDelegate>)NSApp.delegate;
         w.contentView = [[ShellView alloc] initWithFrame:w.contentView.bounds];
-        [w center];
+        ShellPlaceNewWindow(w);
         windows[wid] = w;
     }
     ShellView *shell = (ShellView *)w.contentView;
@@ -1334,7 +1419,10 @@ void present_window(const char *snapshot, uint64_t load) {
     }
     shell.showSiteInfo=^(ShellView *current) { showSiteCard(current,pages[@(load)]); };
     bindNavigation(shell,pages[@(load)]);
-    if (![shell.selected isEqual:parts[2]]) [shell closeFind];
+    // apply: stashes the previous tab's Find bar while its view is still bound.
+    BrowserPage *selectedPage = pages[@(load)];
+    shell.errorURL = selectedPage.errorPage.failedURL.absoluteString;
+    shell.certificateError = selectedPage.errorPage && selectedPage.certificateError;
     [shell apply:parts];
     [shell layoutSubtreeIfNeeded];
     BrowserPage *page = pages[@(load)];
@@ -1343,9 +1431,10 @@ void present_window(const char *snapshot, uint64_t load) {
     if (shell.content.subviews.firstObject!=view) {
         [shell closeFind];
         bindFind(shell,view);
+        // A same-page refresh must keep the in-progress swipe overlay.
+        for (NSView *old in shell.content.subviews.copy)
+            if (old != view) [old removeFromSuperview];
     }
-    for (NSView *old in shell.content.subviews.copy)
-        if (old != view) [old removeFromSuperview];
     if (view && view.superview != shell.content) {
         // A brief return to this tab invalidates any outstanding idle probe.
         page.generation++;
@@ -1366,7 +1455,8 @@ void present_window(const char *snapshot, uint64_t load) {
         // otherwise the page and its last focused element.
         [shell restoreFocusForSelectedTab];
     }
-    w.title = @"Rust Browser";
+    // ShellView names the window after the selected tab.
+    shell.zoomPercent = PageZoomPercent(page);
     if (created && !smoke) [w makeKeyAndOrderFront:nil];
     if ([page.address isEqual:@"about:blank"] && !shell.address.currentEditor)
         shell.address.stringValue = @"";
@@ -1720,10 +1810,13 @@ static void checkLoneSurrogate(BrowserPage *page, NSString *chat, ShellView *she
         }];
 }
 static BOOL startNavigationOnce(void);
+static BOOL TypedSmokeOnce(void);
 static void finishSmoke(int code) {
     // The address navigation stage runs after every earlier stage has passed.
     if (!code && startNavigationOnce()) return;
     if (!code && LinkSmokeOnce()) return;
+    if (!code && TypedSmokeOnce()) return;
+    if (!code) code = PageCommandsSmoke();
     result = code;
     [NSApp stop:nil];
     [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
@@ -1732,7 +1825,9 @@ static void finishSmoke(int code) {
 }
 
 static BOOL checkLoadingObservers(void);
+static BOOL everyWebViewSwipes(void);
 #import "NavigationSmoke.h"
+#import "TypedSmoke.h"
 
 // The speaker must clear when a page stops playing, visible or not. These
 // pages play nothing, so a forced stale flag must be corrected by WebKit.
@@ -1766,6 +1861,12 @@ static void checkMediaHints(BrowserPage *page, void (^next)(void)) {
 }
 
 // Every live web view has exactly one loading observer and nothing else does.
+// Every live WebKit page accepts history swipes.
+static BOOL everyWebViewSwipes(void) {
+    for (BrowserPage *page in pages.allValues)
+        if ([page.view isKindOfClass:WKWebView.class] && !((WKWebView *)page.view).allowsBackForwardNavigationGestures) return NO;
+    return YES;
+}
 static BOOL checkLoadingObservers(void) {
     NSUInteger web = 0;
     for (BrowserPage *page in pages.allValues) {
@@ -1790,7 +1891,10 @@ static void checkWebIdle(BrowserPage *page) {
         navigate(shell, @"https://reader.invalid/read");
     } else if (webTest == 2) {
         webTest = 3;
-        web.pageZoom = 1.25;
+        // Zoom through the per-host store (in memory for smoke runs).
+        PageCommandRun(@selector(zoomIn:), page);
+        PageCommandRun(@selector(zoomIn:), page);
+        if (fabs(web.pageZoom-1.25)>.01 || PageZoomForHost(@"reader.invalid") != 1.25) { finishSmoke(29); return; }
         [web evaluateJavaScript:@"window.scrollTo(0,410)" completionHandler:^(id value,NSError *error) {
             if (error) { finishSmoke(20); return; }
             command([@"new\t" stringByAppendingString:shell.wid]);
@@ -1805,19 +1909,23 @@ static void checkWebIdle(BrowserPage *page) {
                 command(blank);
                 command(@"simulate-idle");
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC),dispatch_get_main_queue(),^{
-                    BOOL editor = NO;
+                    BrowserPage *editor = nil;
                     for (BrowserPage *candidate in pages.allValues)
-                        if ([candidate.address isEqual:@"https://reader.invalid/edit"] && candidate.probe) editor = YES;
+                        if ([candidate.address isEqual:@"https://reader.invalid/edit"] && candidate.probe) editor = candidate;
                     if (!editor || pages[@(page.load)]) { finishSmoke(24); return; }
+                    // While the reader is unloaded at 125 %, another tab on its
+                    // host zooms to 150 %; the reader must return at 150 %.
+                    PageCommandRun(@selector(zoomIn:), editor);
                     command(select);
                 });
             });
         }];
     } else if (webTest == 3) {
         [web evaluateJavaScript:@"window.scrollY" completionHandler:^(id y,NSError *error) {
-            if (error || fabs([y doubleValue]-410)>2 || fabs(web.pageZoom-1.25)>.01) {
+            if (error || fabs([y doubleValue]-410)>2 || fabs(web.pageZoom-1.5)>.01) {
                 finishSmoke(25); return;
             }
+            PageCommandRun(@selector(zoomReset:), page);
             // A removed media element must still veto future idle checks.
             [web callAsyncJavaScript:@"const v = document.createElement('video'); document.body.append(v);"
                  "v.remove(); await Promise.resolve(); return globalThis.readOnlyPosition() === null;"
@@ -1844,7 +1952,7 @@ static void checkWebIdle(BrowserPage *page) {
 // without external network access, credentials or a visible window. Address
 // navigation uses only a loopback server owned by this process.
 static void checkSmoke(BrowserPage *page, NSString *title) {
-    if (![page.view isKindOfClass:WKWebView.class] || linkTest) return;
+    if (![page.view isKindOfClass:WKWebView.class] || linkTest || typedTest) return;
     if (navTest) { checkNavigation(page); return; }
     if (webTest) { checkWebIdle(page); return; }
     if (!activeRules) { finishSmoke(5); return; }
@@ -2116,12 +2224,18 @@ static void checkPDF(ShellView *shell, NSView *original) {
     });
 }
 
-@interface BrowserHost : NSObject <NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate,WKNavigationDelegate,ShellMenuHost>
+@interface BrowserHost : NSObject <NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate,WKNavigationDelegate,ShellMenuHost,ShellPageCommands>
 @property(nonatomic, strong) WKWebView *fixture;
 @property(nonatomic, strong) QuitGuard *quitGuard;
 @property(nonatomic) BOOL smokeQuitWarning;
 @end
 @implementation BrowserHost
+// Runs inside [app run], after browser_run sets `smoke` and before any window.
+// The smoke test keeps the appearance choice in memory.
+- (void)applicationWillFinishLaunching:(NSNotification *)note {
+    ShellAppearanceSetStore(smoke ? nil : NSUserDefaults.standardUserDefaults);
+    ShellAppearanceRestore();
+}
 - (void)webView:(WKWebView *)web didFinishNavigation:(WKNavigation *)navigation {
     if (!smoke || web != self.fixture) return;
     [web evaluateJavaScript:
@@ -2149,6 +2263,7 @@ static void checkPDF(ShellView *shell, NSView *original) {
         ClearSiteData(smoke ? WKWebsiteDataStore.nonPersistentDataStore : WKWebsiteDataStore.defaultDataStore,
                       siteDataTypes(cookies, cache), since, done);
     });
+    LibrarySetHistoryCleared(^(NSString *site) { PageZoomForget(site); });
     command(@"menus");
     // Offers to restore the windows saved at the last quit, or opens a window.
     command(smoke ? @"window" : @"launch");
@@ -2260,7 +2375,16 @@ static void checkPDF(ShellView *shell, NSView *original) {
     if (smoke) self.smokeQuitWarning = warn;
     else [NSUserDefaults.standardUserDefaults setBool:warn forKey:@"WarnBeforeQuitting"];
 }
+// Page commands from the menu bar and the ⋮ menu (PageCommands.h).
+- (void)printPage:(id)sender { PageCommandRun(_cmd, PageSelectedIn(PageCommandShell())); }
+- (void)savePageAs:(id)sender { PageCommandRun(_cmd, PageSelectedIn(PageCommandShell())); }
+- (void)viewSource:(id)sender { PageCommandRun(_cmd, PageSelectedIn(PageCommandShell())); }
+- (void)developerTools:(id)sender { PageCommandRun(_cmd, PageSelectedIn(PageCommandShell())); }
+- (void)zoomIn:(id)sender { PageCommandRun(_cmd, PageSelectedIn(PageCommandShell())); }
+- (void)zoomOut:(id)sender { PageCommandRun(_cmd, PageSelectedIn(PageCommandShell())); }
+- (void)zoomReset:(id)sender { PageCommandRun(_cmd, PageSelectedIn(PageCommandShell())); }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (PageCommandHandles(item.action)) return PageCommandValidate(item, PageSelectedIn(PageCommandShell()));
     if (item.action == @selector(toggleQuitWarning:))
         item.state = self.warnBeforeQuitting ? NSControlStateValueOn : NSControlStateValueOff;
     return YES;
@@ -2370,7 +2494,9 @@ int browser_run(ShellCommandSink sink, PageReport callback, bool (*refresh)(void
         draftAction = draft;
         pages = [NSMutableDictionary dictionary];
         windows = [NSMutableDictionary dictionary];
-        ShellSetCommandSink(enqueue);
+        // Bookmarks bar and window frame. The smoke test keeps them in memory.
+        ShellUsePreferences(PagePreferencesStore(smoke));
+        ShellSetQueuedCommandSink(enqueue);
         NSApplication *app = NSApplication.sharedApplication;
         __attribute__((objc_precise_lifetime)) BrowserHost *host = [BrowserHost new];
         app.delegate = host;

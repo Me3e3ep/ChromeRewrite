@@ -1,6 +1,6 @@
 # ChromeRewrite progress
 
-Updated 2026-12-22 · macOS prototype · [v0.1.3 for Apple silicon](https://github.com/Me3e3ep/ChromeRewrite/releases/tag/v0.1.3) · [Tested source 5c2e82a](https://github.com/Me3e3ep/ChromeRewrite/commit/5c2e82a97704b1deb73c96f17db5f3f661e33026)
+Updated 2026-12-23 · macOS prototype · [v0.1.3 for Apple silicon](https://github.com/Me3e3ep/ChromeRewrite/releases/tag/v0.1.3) · [Tested source 5c2e82a](https://github.com/Me3e3ep/ChromeRewrite/commit/5c2e82a97704b1deb73c96f17db5f3f661e33026)
 
 Our goal is to use less memory than Chrome during study sessions while keeping familiar tab controls and protecting work in progress.
 
@@ -8,6 +8,8 @@ Our goal is to use less memory than Chrome during study sessions while keeping f
 
 | Owner | Status | Next handoff |
 | --- | --- | --- |
+| Claude feature review | Merged six branches locally at `cd0dee3`. Appearance, address selection, swipe navigation, live tab dragging, URL and Find updates, menus and zoom. Preserved the HTTP packaging template. | 123 workspace tests, formatting, Clippy, standalone native UI checks, strip benchmark and release smoke passed. Desktop and published build remain at v0.1.3. |
+| Claude web unloading | Held `claude/web-unload` at `22afd38`. Do not merge this revision. | Preserve sessionStorage across failed restores, reject stale navigation callbacks, scope data clearing to the correct site and data types, and keep pages loaded when beforeunload, frame coverage or history state make recovery uncertain. Add regression tests before reconsidering. |
 | Claude integration review | Merged `463a8d6` and fixes through `9df93d7`. Includes appearance, tab state, text conversion, links, keyboard controls, session recovery and memory pressure. | 113 workspace tests, formatting, Clippy, native UI and Find tests, strip benchmark and release smoke passed. Repeat the study RAM benchmark before claiming savings. |
 | Recovery and memory | Retained unreadable quit sessions, guarded deferred tab closure, restored hidden selections, separated PDF Find from manual selections and fixed narrow speaker spacing. | Normal idle timeout remains five minutes. macOS warning and critical pressure allow eligible tabs to unload after 60 and 10 seconds respectively. Test live Keychain denial and memory pressure on real workloads. |
 | AppKit interaction QA | Merged desktop build 0.1.2 at `7ba59e3`. Both dropdowns dismissed on outside clicks and focus loss. Fixed Return activation, Back selection and tab movement outside editors. All 81 workspace tests, native layout checks, WebKit key tests, formatting, Clippy and release smoke passed. | Simulated AppKit events covered standard fields and frames. Physical input and closed shadow-root editors remain unverified. |

@@ -121,7 +121,7 @@ int main(void) {
         shortcut(w,18,@"1",cmd,@"select\t1\t1");
         shortcut(w,25,@"9",cmd,@"select\t1\t3");
         __block NSString *found=nil;
-        s.findHandler=^(NSString *q, NSInteger d, void (^done)(BOOL)) { if (q.length) found=q; done(YES); };
+        s.findHandler=^(NSString *q, NSInteger d, void (^done)(NSInteger, NSInteger)) { if (q.length) found=q; done(1,1); };
         js(web,@"getSelection().selectAllChildren(b)");
         key(w,14,@"e",cmd);
         waitUntil(@"use selection for find",^BOOL{return [found isEqual:@"b"];});

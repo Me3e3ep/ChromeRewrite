@@ -18,7 +18,9 @@ static NSString *encode(NSString *s) {
     return r;
 }
 static void (*commandSink)(const char *);
-void ShellSetCommandSink(void (*sink)(const char *)) { commandSink=sink; }
+static BOOL queuedCommands;
+void ShellSetCommandSink(void (*sink)(const char *)) { commandSink=sink; queuedCommands=NO; }
+void ShellSetQueuedCommandSink(void (*sink)(const char *)) { commandSink=sink; queuedCommands=YES; }
 static void emit(NSArray *a) {
     NSString *line=[a componentsJoinedByString:@"\t"];
     if (commandSink) commandSink(LossyUTF8(line));
@@ -28,6 +30,7 @@ static void emit(NSArray *a) {
 #import "Library.h"
 #import "SiteIcons.h"
 #import "Theme.h"
+#import "TypedInput.h"
 static ShellDownloadsHandler downloadsHandler;
 void ShellSetDownloadsHandler(ShellDownloadsHandler handler) { downloadsHandler=handler; }
 static NSColor *shade(CGFloat r, CGFloat g, CGFloat b) {
@@ -71,8 +74,9 @@ static NSColor *surface(void) { return ThemeColor(ThemeToolbar); }
 @end
 // Count model tabs, including hidden members represented by one collapsed chip.
 static NSUInteger dropIndex(ShellView *shell, CGFloat x, NSString *skipTab, NSString *skipGroup);
-static void scrollDuringDrag(NSView *strip, NSEvent *event) {
-    NSPoint q=[strip convertPoint:event.locationInWindow fromView:nil];
+static void StripDragTrack(NSView *source, NSEvent *down);
+// Scroll the strip while a drag holds the pointer, in strip coordinates, at either edge.
+static void scrollDuringDrag(NSView *strip, NSPoint q) {
     NSRect visible=strip.visibleRect;
     if (q.y<0 || q.y>40) return;
     if (q.x<NSMinX(visible)+12) [strip scrollPoint:NSMakePoint(NSMinX(visible)-24,0)];
@@ -301,6 +305,8 @@ static void drawCentered(NSImage *image, NSPoint center) {
 @property(nonatomic) BOOL hovered;
 @property(nonatomic) BOOL closeHovered;
 @property(nonatomic) BOOL animationGhost;
+// Drawn like the selected tab while it follows the pointer, as in Chrome.
+@property(nonatomic) BOOL lifted;
 @property(nonatomic) BOOL separator;
 @property(nonatomic) BOOL active;
 // Page state from the snapshot: loading shows the throbber in the favicon
@@ -386,9 +392,10 @@ static const CGFloat TabCloseSize=16, TabClosePadding=12, TabCloseMinimumWidth=6
             [scheme isEqual:@"file"] ? @"Local document" : @"New tab";
         dirty=YES;
     }
-    if (![self.gid isEqualToString:t[5]]) {
-        self.gid=t[5]; self.groupColor=[t[5] length] ? groupColor(t[4]) : nil; dirty=YES;
-    } else if ([t[5] length] && ![self.groupColor isEqual:groupColor(t[4])]) { self.groupColor=groupColor(t[4]); dirty=YES; }
+    // A drag previews another group's color; a render always restores the model's.
+    NSColor *color=[t[5] length] ? groupColor(t[4]) : nil;
+    if (![self.gid isEqualToString:t[5]]) { self.gid=t[5]; dirty=YES; }
+    if (color!=self.groupColor && ![color isEqual:self.groupColor]) { self.groupColor=color; dirty=YES; }
     if (self.active!=active) { self.active=active; self.state=active ? NSControlStateValueOn : NSControlStateValueOff; dirty=YES; }
     if (self.separator!=separator) { self.separator=separator; dirty=YES; }
     NSString *state=t.count>7 ? t[7] : @"r";
@@ -435,7 +442,7 @@ static void drawDiscardRing(NSRect icon, BOOL flipped) {
 }
 -(void)drawRect:(NSRect)dirty {
     NSRect r=self.bounds;
-    BOOL active=self.active;
+    BOOL active=self.active || self.lifted;
     if (active) {
         NSBezierPath *p=[NSBezierPath bezierPath];
         [p moveToPoint:NSMakePoint(0,0)];
@@ -516,44 +523,8 @@ static void drawDiscardRing(NSRect icon, BOOL flipped) {
     }
     if (!NSIsEmptyRect(circle)) drawCentered(closeGlyph(active,appearance),self.closeCenter);
 }
--(void)mouseDown:(NSEvent *)e {
-    [self.shell dismissHover];
-    NSPoint start=e.locationInWindow;
-    while (YES) {
-        NSEvent *n=[self.window nextEventMatchingMask:NSEventMaskLeftMouseUp|NSEventMaskLeftMouseDragged];
-        if (!n) return;
-        if (n.type==NSEventTypeLeftMouseDragged) scrollDuringDrag(self.shell.strip,n);
-        if (n.type==NSEventTypeLeftMouseUp) {
-            NSPoint p=n.locationInWindow;
-            if (fabs(p.x-start.x)>5 || fabs(p.y-start.y)>5) {
-                NSPoint screen=[self.window convertPointToScreen:p];
-                for (NSWindow *w in NSApp.orderedWindows) {
-                    if (![w isVisible] || !NSPointInRect(screen,w.frame) || ![w.contentView isKindOfClass:ShellView.class]) continue;
-                    ShellView *dest=(ShellView *)w.contentView;
-                    NSPoint q=[dest.strip convertPoint:[w convertPointFromScreen:screen] fromView:nil];
-                    if (!NSPointInRect(q,dest.strip.visibleRect)) break;
-                    BOOL same=[dest.wid isEqual:self.shell.wid];
-                    NSUInteger index=dropIndex(dest,q.x,same ? self.tid : nil,nil);
-                    if (same) {
-                        NSString *group=@"-";
-                        for (NSView *v in dest.strip.subviews) {
-                            if (NSPointInRect(q,v.frame) && v.identifier && [v.identifier hasPrefix:@"group:"]) group=[v.identifier substringFromIndex:6];
-                            if ([v isKindOfClass:TabButton.class] && !((TabButton *)v).animationGhost && NSPointInRect(q,v.frame)) group=((TabButton *)v).gid.length ? ((TabButton *)v).gid : @"-";
-                        }
-                        emit(@[@"drop",dest.wid,self.tid,@(index).stringValue,group]);
-                    } else emit(@[@"moveto",self.shell.wid,self.tid,dest.wid,@(index).stringValue]);
-                    break;
-                }
-            } else if ([self closeContains:[self convertPoint:p fromView:nil]]) {
-                emit(@[@"close",self.shell.wid,self.tid]);
-            } else {
-                // Like Chrome, a clicked tab gives keyboard focus to its page.
-                [self.shell selectTabID:self.tid];
-            }
-            return;
-        }
-    }
-}
+// Live drag, Esc, moves to other windows and clicks are in TabDrag.h.
+-(void)mouseDown:(NSEvent *)e { StripDragTrack(self,e); }
 -(void)otherMouseDown:(NSEvent *)e {
     if (e.buttonNumber==2) emit(@[@"close",self.shell.wid,self.tid]);
 }
@@ -988,9 +959,16 @@ static NSColor *groupColor(NSString *name) { return ThemeGroupColor(name); }
 @implementation GroupButton
 -(void)drawRect:(NSRect)dirty {
     [groupColor(self.color) setFill];
-    [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds,2,7) xRadius:8 yRadius:8] fill];
+    NSRect pill=NSInsetRect(self.bounds,2,7);
+    [[NSBezierPath bezierPathWithRoundedRect:pill xRadius:8 yRadius:8] fill];
+    // Chromium tab_group_underline.cc (main, read 2026-12-22) spans the
+    // underline from the header, inset by the stroke, through the last tab.
+    // It starts under the chip's leading edge with a rounded end and runs on
+    // into the first member. A collapsed group shows the chip alone.
     if (!self.collapsed) {
-        NSRectFill(NSMakeRect(NSMidX(self.bounds),NSHeight(self.bounds)-2,NSWidth(self.bounds)/2,2));
+        NSRect line=NSMakeRect(NSMinX(pill),self.isFlipped ? NSHeight(self.bounds)-2 : 0,NSWidth(self.bounds)-NSMinX(pill),2);
+        [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(NSMinX(line),NSMinY(line),4,2) xRadius:1 yRadius:1] fill];
+        NSRectFill(NSMakeRect(NSMinX(line)+1,NSMinY(line),NSWidth(line)-1,2));
     }
     NSMutableParagraphStyle *style=[NSMutableParagraphStyle new];
     style.lineBreakMode=NSLineBreakByTruncatingTail; style.alignment=NSTextAlignmentCenter;
@@ -1022,20 +1000,8 @@ static NSColor *groupColor(NSString *name) { return ThemeGroupColor(name); }
     }
     [NSMenu popUpContextMenu:menu withEvent:event forView:self];
 }
--(void)mouseDown:(NSEvent *)event {
-    NSPoint start=event.locationInWindow;
-    while (YES) {
-        NSEvent *next=[self.window nextEventMatchingMask:NSEventMaskLeftMouseUp|NSEventMaskLeftMouseDragged];
-        if (!next) return;
-        if (next.type != NSEventTypeLeftMouseUp) { scrollDuringDrag(self.shell.strip,next); continue; }
-        NSPoint p=next.locationInWindow;
-        if (fabs(p.x-start.x)<5 && fabs(p.y-start.y)<5) { [self toggle:nil]; return; }
-        NSPoint q=[self.shell.strip convertPoint:p fromView:nil];
-        if (!NSPointInRect(q,self.shell.strip.visibleRect)) return;
-        NSUInteger index=dropIndex(self.shell,q.x,nil,self.gid);
-        emit(@[@"groupmove",self.shell.wid,self.gid,@(index).stringValue]); return;
-    }
-}
+// Dragging moves the chip and its tabs together; a click toggles collapse.
+-(void)mouseDown:(NSEvent *)event { StripDragTrack(self,event); }
 @end
 static NSUInteger dropIndex(ShellView *shell, CGFloat x, NSString *skipTab, NSString *skipGroup) {
     NSMutableDictionary *tabs=[NSMutableDictionary dictionary], *groups=[NSMutableDictionary dictionary];
@@ -1061,15 +1027,28 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
 }
 #import "TabSearch.h"
 #import "Dropdown.h"
+#import "AddressField.h"
+@class StripDrag;
 @interface ShellView ()
 @property(nonatomic,weak) ToolbarDropdown *activeDropdown;
 @property(nonatomic,strong) TabSearchController *tabSearchController;
 @property(nonatomic,strong) NSMutableDictionary *addressDrafts;
 @property(nonatomic,strong) NSMutableSet<NSString *> *addressFocusTabs;
+// Chromium's user_input_in_progress: any edit sets it, and submitting,
+// reverting with Esc or leaving the field clears it. A restored draft that
+// differs from the tab's URL counts as input. While it is set, URL updates
+// leave the focused field alone.
+@property(nonatomic) BOOL addressInputInProgress;
+// Text last submitted from the address field. Leaving the field saves no
+// draft for it, so a reload or a download doesn't bring it back.
+@property(nonatomic,copy) NSString *submittedAddress;
 @property(nonatomic,strong) NSView *findBar;
 @property(nonatomic,strong) NSTextField *findField, *findStatus;
 @property(nonatomic) NSUInteger findGeneration;
 @property(nonatomic) BOOL findLimitReached;
+@property(nonatomic,strong) NSMutableDictionary<NSString *,NSDictionary *> *findStash;
+@property(nonatomic) ShellSecurityLevel securityLevel;
+@property(nonatomic) BOOL addressTyping;
 @property(nonatomic,strong) StripViewport *viewport;
 @property(nonatomic,strong) NSView *suggestionPanel;
 @property(nonatomic,copy) NSArray *suggestions;
@@ -1084,7 +1063,13 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
 @property(nonatomic,weak) TabButton *hoverTab;
 @property(nonatomic) NSTimeInterval hoverShownAt;
 @property(nonatomic,copy) NSArray *lastSnapshot;
+// A live tab or group drag in this strip, and the render that ends one.
+@property(nonatomic,strong) StripDrag *stripDrag;
+@property(nonatomic,strong) StripDrag *stripSettling;
+-(void)rebuild;
+-(void)updateChipVisibility:(NSNotification *)note;
 @end
+#import "TabDrag.h"
 @implementation ShellView
 -(void)fullscreenChanged:(NSNotification *)notification {
     [self positionWindowButtons];
@@ -1206,7 +1191,7 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
         self.siteButton.toolTip=@"View site information";
         self.siteButton.accessibilityLabel=self.siteButton.toolTip;
         [self addSubview:self.siteButton];
-        self.address=[NSTextField new]; self.address.placeholderAttributedString=[[NSAttributedString alloc] initWithString:@"Search Google or type a URL" attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:15],NSForegroundColorAttributeName:ThemeColor(ThemePlaceholder)}];
+        self.address=[AddressField new]; self.address.placeholderAttributedString=[[NSAttributedString alloc] initWithString:@"Search Google or type a URL" attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:15],NSForegroundColorAttributeName:ThemeColor(ThemePlaceholder)}];
         self.address.bordered=NO; self.address.drawsBackground=NO;
         self.address.usesSingleLineMode=YES;
         self.address.focusRingType=NSFocusRingTypeNone;
@@ -1260,7 +1245,94 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
         if (@available(macOS 14.0, *)) self.content.clipsToBounds=YES;
         [self addSubview:self.content];
         [self setNavigationBack:NO forward:NO loading:NO reload:NO];
+        // The chip's label hides while the user types, as Chrome's
+        // LocationIconView does once input is in progress.
+        for (NSNotificationName name in @[NSControlTextDidBeginEditingNotification,NSControlTextDidEndEditingNotification])
+            [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(addressEditingChanged:) name:name object:nil];
     } return self;
+}
+// Security chip, after Chrome's location bar (checked 2026-12-22):
+// components/security_state/core/security_state.cc GetSecurityLevel returns
+// WARNING for an http page that is not an error page and not potentially
+// trustworthy (localhost and loopback are), and DANGEROUS for a major
+// certificate error. Both show "Not secure"; DANGEROUS is red.
+ShellSecurityLevel ShellSecurityLevelFor(NSString *url, NSString *state, BOOL certificateError) {
+    NSURL *parsed=[NSURL URLWithString:url ?: @""];
+    NSString *scheme=parsed.scheme.lowercaseString;
+    if (certificateError && [scheme isEqual:@"https"]) return ShellSecurityDangerous;
+    if ([scheme isEqual:@"http"] && ![state hasPrefix:@"f"] && parsed.host.length && !ShellLoopbackHost(parsed.host))
+        return ShellSecurityWarning;
+    return ShellSecurityNone;
+}
+// GM3 baseline Error40 / Error80. Chrome's kColorOmniboxSecurityChipDangerous
+// resolves to kColorSysError; the grayscale value is unverified.
+static NSColor *securityDangerColor(void) {
+    return [NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *a) {
+        BOOL dark=[[a bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua,NSAppearanceNameDarkAqua]] isEqual:NSAppearanceNameDarkAqua];
+        return dark ? [NSColor colorWithSRGBRed:0xF2/255.0 green:0xB8/255.0 blue:0xB5/255.0 alpha:1] :
+                      [NSColor colorWithSRGBRed:0xB3/255.0 green:0x26/255.0 blue:0x1E/255.0 alpha:1];
+    }];
+}
+-(BOOL)siteChipLabeled {
+    // Chrome drops the label when the omnibox is narrow or while typing.
+    return self.securityLevel!=ShellSecurityNone && !self.addressTyping && NSWidth(self.addressPill)>=300;
+}
+-(NSRect)siteChipFrame {
+    CGFloat h=NSHeight(self.bounds), width=24;
+    if (self.siteChipLabeled) {
+        CGFloat text=ceil([@"\u2009Not secure" sizeWithAttributes:@{NSFontAttributeName:[NSFont systemFontOfSize:13 weight:NSFontWeightMedium]}].width);
+        width=8+16+5+text+10;
+    }
+    return NSMakeRect(126,h-75,width,24);
+}
+-(void)setCertificateError:(BOOL)certificateError {
+    _certificateError=certificateError;
+    [self updateSiteChip];
+}
+-(void)setErrorURL:(NSString *)errorURL {
+    if (errorURL==_errorURL || [errorURL isEqual:_errorURL]) return;
+    _errorURL=[errorURL copy];
+    [self updateSiteChip];
+}
+-(void)addressEditingChanged:(NSNotification *)note {
+    if (note.object!=self.address) return;
+    BOOL typing=[note.name isEqual:NSControlTextDidBeginEditingNotification];
+    if (typing==self.addressTyping) return;
+    self.addressTyping=typing;
+    [self updateSiteChip];
+}
+-(void)updateSiteChip {
+    NSString *url=@"", *state=@"r";
+    for (NSArray *t in self.tabs) if ([t[0] isEqual:self.selected]) { url=t[2]; state=t.count>7 ? t[7] : @"r"; }
+    if (self.errorURL.length) { url=self.errorURL; state=@"f"; }  // An error page.
+    BOOL site=url.length && ![url isEqual:@"about:blank"];
+    ShellSecurityLevel level=site ? ShellSecurityLevelFor(url,state,self.certificateError) : ShellSecurityNone;
+    self.securityLevel=level;
+    NSButton *b=self.siteButton;
+    if (level==ShellSecurityNone) {
+        b.attributedTitle=[[NSAttributedString alloc] initWithString:site ? @"" : @"G" attributes:@{
+            NSFontAttributeName:[NSFont boldSystemFontOfSize:17],NSForegroundColorAttributeName:ThemeColor(ThemeIcon)}];
+        b.image=site ? [NSImage imageWithSystemSymbolName:@"slider.horizontal.3" accessibilityDescription:@"Site information"] : nil;
+        b.imagePosition=site ? NSImageOnly : NSNoImage;
+        b.contentTintColor=ThemeColor(ThemeIcon);
+        b.toolTip=@"View site information";
+    } else {
+        BOOL danger=level==ShellSecurityDangerous;
+        NSColor *color=danger ? securityDangerColor() : ThemeColor(ThemeIcon);
+        NSImageSymbolConfiguration *config=[NSImageSymbolConfiguration configurationWithPointSize:13 weight:NSFontWeightMedium];
+        b.image=[[NSImage imageWithSystemSymbolName:danger ? @"exclamationmark.triangle.fill" : @"exclamationmark.triangle"
+                           accessibilityDescription:@"Not secure"] imageWithSymbolConfiguration:config];
+        b.contentTintColor=color;
+        BOOL labeled=self.siteChipLabeled;
+        // A thin space separates the icon from the label, as in Chrome's chip.
+        b.attributedTitle=[[NSAttributedString alloc] initWithString:labeled ? @"\u2009Not secure" : @"" attributes:@{
+            NSFontAttributeName:[NSFont systemFontOfSize:13 weight:NSFontWeightMedium],NSForegroundColorAttributeName:color}];
+        b.imagePosition=labeled ? NSImageLeading : NSImageOnly;
+        b.imageHugsTitle=YES;
+        b.toolTip=@"Not secure. View site information";
+    }
+    b.accessibilityLabel=level==ShellSecurityNone ? @"View site information" : @"Not secure. View site information";
+    if (!NSEqualRects(b.frame,self.siteChipFrame)) { [self setNeedsLayout:YES]; [self setNeedsDisplay:YES]; }
 }
 -(NSRect)downloadsFrame {
     return NSMakeRect(NSWidth(self.bounds)-118,NSHeight(self.bounds)-77,28,28);
@@ -1276,12 +1348,13 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
     [ThemeColor(ThemeOmnibox) setFill];
     NSBezierPath *bar=[NSBezierPath bezierPathWithRoundedRect:self.addressPill xRadius:17 yRadius:17]; [bar fill];
     [ThemeColor(ThemeChip) setFill];
-    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(126,h-75,24,24)] fill];
+    [[NSBezierPath bezierPathWithRoundedRect:self.siteChipFrame xRadius:12 yRadius:12] fill];
     if (self.address.currentEditor) {
         [ThemeColor(ThemeFocusRing) setStroke]; bar.lineWidth=2; [bar stroke];
     }
-    [ThemeColor(ThemeToolbarSeparator) setFill]; NSRectFill(NSMakeRect(0,h-120,w,1));
-    [ThemeColor(ThemeToolbarSeparator) setFill]; NSRectFill(NSMakeRect(43,h-110,2,16));
+    [ThemeColor(ThemeToolbarSeparator) setFill]; NSRectFill(NSMakeRect(0,h-self.toolbarHeight,w,1));
+    if (!self.bookmarksBarVisible) return;
+    NSRectFill(NSMakeRect(43,h-110,2,16));
     NSRectFill(NSMakeRect(MAX(0,w-137),h-110,2,16));
 }
 -(void)layout {
@@ -1292,11 +1365,13 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
     self.viewport.frame=NSMakeRect(126,h-40,MAX(0,w-162),40);
     for (NSUInteger i=0;i<self.fullscreenButtons.count;i++)
         self.fullscreenButtons[i].frame=NSMakeRect(9+i*20,h-30,20,20);
-    self.siteButton.frame=NSMakeRect(126,h-75,24,24);
+    // The label depends on the pill width, so it follows window resizes.
+    if ((self.securityLevel!=ShellSecurityNone) && (self.siteButton.title.length>0)!=self.siteChipLabeled) [self updateSiteChip];
+    self.siteButton.frame=self.siteChipFrame;
     CGFloat textHeight=ceil(self.address.intrinsicContentSize.height);
     NSRect pill=self.addressPill;
     NSRect star=NSMakeRect(NSMaxX(pill)-38,NSMidY(pill)-14,28,28);
-    CGFloat left=NSMinX(pill)+38;
+    CGFloat left=NSMaxX(self.siteChipFrame)+8;
     self.address.frame=NSMakeRect(left,round(NSMidY(pill)-textHeight/2),MAX(1,NSMinX(star)-8-left),textHeight);
     NSString *hint=NSWidth(self.address.frame)<210 ? @"Search or type" : @"Search Google or type a URL";
     if (![self.address.placeholderAttributedString.string isEqual:hint])
@@ -1311,7 +1386,9 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
     [self viewWithTag:30].frame=NSMakeRect(w-46,h-79,36,32);
     [self viewWithTag:10].frame=NSMakeRect(MAX(0,w-120),h-115,116,24);
     [self layoutBookmarks];
-    self.content.frame=NSMakeRect(0,0,w,MAX(0,h-120));
+    self.content.frame=NSMakeRect(0,0,w,MAX(0,h-self.toolbarHeight));
+    // The find bar hangs below the toolbar, whose height follows the bookmarks bar.
+    if (self.findBar) [self.findBar setFrameOrigin:NSMakePoint(NSMinX(self.findBar.frame),NSMaxY(self.content.frame)-NSHeight(self.findBar.frame)-4)];
     [self rebuild];
     if (self.suggestionPanel) [self addSubview:self.suggestionPanel positioned:NSWindowAbove relativeTo:nil];
 }
@@ -1371,8 +1448,10 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
 -(void)updateChipVisibility:(NSNotification *)note {
     NSRect visible=self.viewport.bounds;
     for (NSView *view in self.strip.subviews) {
+        // The chip of a dragged group stays visible while it follows the pointer.
         if ([view isKindOfClass:GroupButton.class])
-            view.hidden=NSMinX(view.frame)<NSMinX(visible) || NSMaxX(view.frame)>NSMaxX(visible);
+            view.hidden=![self.stripDrag.block containsObject:view] &&
+                (NSMinX(view.frame)<NSMinX(visible) || NSMaxX(view.frame)>NSMaxX(visible));
     }
 }
 // Reuse buttons by tab and group ID so a title change repaints one tab
@@ -1446,7 +1525,7 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
     if (hovered && (hovered.superview!=self.strip || !NSEqualRects(hovered.frame,hoveredFrame) ||
                     ![hovered.title isEqual:hoveredTitle] || ![hovered.url isEqual:hoveredURL]))
         [self dismissHover];
-    if (selected && (resized || !NSEqualRects(selected.frame,self.previousSelection) || ![self.lastVisibleSelection isEqual:self.selected]))
+    if (selected && !self.stripDrag && (resized || !NSEqualRects(selected.frame,self.previousSelection) || ![self.lastVisibleSelection isEqual:self.selected]))
     {
         NSRect target=selected.frame;
         if (selectedHeader && NSWidth(NSUnionRect(target,selectedHeader.frame))<=available)
@@ -1456,6 +1535,8 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
     [self updateChipVisibility:nil];
     self.previousSelection=selected.frame;
     self.lastVisibleSelection=self.selected;
+    // A render mid-drag: lay the live order over the model again.
+    [self.stripDrag stripRebuilt];
 }
 // The Tab groups menu lists grouped tabs' IDs and titles under each group's
 // name and color. Loading, audio, address and ungrouped-tab changes leave it open.
@@ -1491,13 +1572,14 @@ static NSArray *groupMenuFields(NSArray *tabs) {
         else if (f.count==7) [tabs addObject:@[f[0],decode(f[1]),decode(f[2]),decode(f[3]),decode(f[4]),f[5],f[6]]];
         else if (f.count==5) [tabs addObject:@[f[0],decode(f[1]),decode(f[2]),decode(f[3]),decode(f[4]),@"",@"0"]];
     }
-    if (![old isEqual:self.selected]) { [self closeFind]; [self hideSuggestions]; }
+    if (![old isEqual:self.selected]) { [self stashFindForTab:old]; [self hideSuggestions]; }
     if (self.dropdown.anchor.tag==35 && (![old isEqual:self.selected] || ![groupMenuFields(oldTabs) isEqual:groupMenuFields(tabs)]))
         [self.dropdown removeFromSuperview];
     self.tabs=tabs;
     if ([old isEqual:self.selected]) {
         for (NSArray *tab in tabs) if ([tab[0] isEqual:self.selected] && ![tab[2] isEqual:previousURL]) [self closeFind];
     }
+    [self pruneFindStash];
     NSMutableSet *live=[NSMutableSet set];
     for (NSArray *t in tabs) {
         [live addObject:t[0]];
@@ -1509,17 +1591,21 @@ static NSArray *groupMenuFields(NSArray *tabs) {
     if (self.tabSearchController.popover.shown) [self.tabSearchController refresh];
     NSString *url=@"";
     for (NSArray *t in tabs) if ([t[0] isEqual:self.selected]) url=t[2];
-    BOOL site=url.length && ![url isEqual:@"about:blank"];
-    self.siteButton.title=site ? @"" : @"G";
-    self.siteButton.image=site ? [NSImage imageWithSystemSymbolName:@"slider.horizontal.3" accessibilityDescription:@"Site information"] : nil;
-    self.siteButton.imagePosition=site ? NSImageOnly : NSNoImage;
+    [self updateSiteChip];
     [self updateStar];
-    if (![old isEqual:self.selected] || !self.address.currentEditor || ![previousURL isEqual:url]) {
+    // While the user edits this tab's address, a new URL replaces the text
+    // only if no input is in progress, and then selects it all, as in Chrome.
+    // A tab switch while the field keeps focus is not a new focus: the text
+    // changes and the caret goes to the end.
+    NSText *editing=[old isEqual:self.selected] ? self.address.currentEditor : nil;
+    if (![old isEqual:self.selected] || !editing || (![previousURL isEqual:url] && !self.addressInputInProgress)) {
         if (![previousURL isEqual:url] && [old isEqual:self.selected])
             [self.addressDrafts removeObjectForKey:self.selected];
         BOOL blank=!url.length || [url isEqual:@"about:blank"];
         self.address.stringValue=self.addressDrafts[self.selected][@"text"] ?: (blank ? @"" : url);
         if (self.address.currentEditor) ((NSText *)self.address.currentEditor).string=self.address.stringValue;
+        if (editing) [editing setSelectedRange:NSMakeRange(0,editing.string.length)];
+        else if (self.address.currentEditor) self.addressInputInProgress=[self addressDraftIsInput];
         if (!self.address.currentEditor) [self styleAddress];
         if (blank && ![old isEqual:self.selected] && self.window.isKeyWindow) {
             [self.window makeFirstResponder:self.address];
@@ -1547,6 +1633,8 @@ static NSArray *groupMenuFields(NSArray *tabs) {
             for (NSArray *t in tabs) [newIDs addObject:t[0]];
             reordered=[oldIDs isEqual:newIDs] && ![[oldTabs valueForKey:@"description"] isEqual:[tabs valueForKey:@"description"]];
         }
+        // A drag animates its own drop, and slides tabs itself while it lasts.
+        if (self.stripDrag || self.stripSettling) reordered=NO;
         if (reordered) for (NSView *v in self.strip.subviews) {
             if (![v isKindOfClass:TabButton.class] || ((TabButton *)v).animationGhost) continue;
             NSValue *value=oldFrames[((TabButton *)v).tid];
@@ -1571,6 +1659,7 @@ static NSArray *groupMenuFields(NSArray *tabs) {
             } completionHandler:nil];
         }
     }
+    [self menusDidApply];
     [self layoutBookmarks];
 }
 -(void)groupCurrentTab:(id)sender {
@@ -1674,6 +1763,9 @@ static NSArray *groupMenuFields(NSArray *tabs) {
 -(void)layoutBookmarks {
     for (NSView *v in self.subviews.copy)
         if ((v.tag >= 1000 && v.tag < 2000) || v.tag==34) [v removeFromSuperview];
+    BOOL bar=self.bookmarksBarVisible;
+    [self viewWithTag:10].hidden=!bar; [self viewWithTag:35].hidden=!bar;
+    if (!bar) { if (self.dropdown.anchor.tag==35) [self.dropdown removeFromSuperview]; return; }
     CGFloat x=58, y=self.bounds.size.height-115;
     CGFloat limit=MAX(x,self.bounds.size.width-140);
     NSMutableArray<NSDictionary *> *nodes=[NSMutableArray array];
@@ -1822,28 +1914,6 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     if (LibraryAvailable()) LibraryShowEditor(self);
     else emit(@[@"bookmark",self.wid]);
 }
--(void)browserMenu:(DropdownAnchor *)sender {
-    NSMenu *menu=[NSMenu new];
-    NSArray *titles=@[@"New Tab",@"New Window",@"Reopen Closed Tab",@"",@"Downloads",@"Search Tabs"];
-    NSArray *icons=@[@"plus.square",@"macwindow",@"arrow.uturn.backward",@"",@"arrow.down.to.line",@"magnifyingglass"];
-    NSArray *shortcuts=@[@"⌘T",@"⌘N",@"⇧⌘T",@"",@"",@"⇧⌘A"];
-    for (NSUInteger i=0;i<titles.count;i++) {
-        if (![titles[i] length]) { [menu addItem:NSMenuItem.separatorItem]; continue; }
-        NSMenuItem *item=[menu addItemWithTitle:titles[i] action:@selector(menuCommand:) keyEquivalent:@""];
-        item.image=dropdownIcon(icons[i]);
-        item.target=self; item.tag=i; item.toolTip=shortcuts[i];
-    }
-    [self displayDropdown:menu anchor:sender];
-}
--(void)menuCommand:(NSMenuItem *)item {
-    switch (item.tag) {
-        case 0: [self newTab:item]; break;
-        case 1: emit(@[@"window"]); break;
-        case 2: emit(@[@"reopen"]); break;
-        case 4: [self openDownloadsFolder:[self viewWithTag:33]]; break;
-        case 5: [self searchTabs:nil]; break;
-    }
-}
 -(void)newTab:(id)sender { emit(@[@"new",self.wid]); }
 // Suggestions live only while editing. The first row always submits the typed value.
 -(void)hideSuggestions {
@@ -1899,7 +1969,9 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
 -(void)updateSuggestions {
     NSString *query=[self.address.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!query.length || !self.address.currentEditor) { [self hideSuggestions]; return; }
-    BOOL url=![query containsString:@" "] && ([query containsString:@"."] || [query containsString:@"://"] || [query hasPrefix:@"localhost"]);
+    // Classified as Return would load it (TypedInput.h), so "user:pass@host"
+    // is never offered as a search.
+    BOOL url=ShellClassifyInput(query,NULL,NULL)!=ShellInputSearch;
     NSMutableArray *rows=[NSMutableArray arrayWithObject:@{@"url":query,@"kind":url ? @"history" : @"search",@"label":url ? query : [query stringByAppendingString:@" – Google Search"]}];
     for (NSString *search in self.sessionSearches) {
         if (rows.count>=6) break;
@@ -1938,7 +2010,10 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
 }
 -(void)controlTextDidChange:(NSNotification *)n {
     if (n.object==self.findField) [self runFind:0];
-    else if (n.object==self.address) [self updateSuggestions];
+    else if (n.object==self.address) {
+        self.addressInputInProgress=YES; self.submittedAddress=nil;
+        [self updateSuggestions];
+    }
 }
 -(BOOL)control:(NSControl *)control textView:(NSTextView *)view doCommandBySelector:(SEL)selector {
     if (control==self.findField) {
@@ -1954,6 +2029,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
         self.address.stringValue=committed;
         NSText *editor=self.address.currentEditor;
         if (editor) { editor.string=committed; [editor setSelectedRange:NSMakeRange(committed.length,0)]; }
+        self.addressInputInProgress=NO;
         return YES;
     }
     if (!self.suggestions.count) return NO;
@@ -1969,7 +2045,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
 -(void)navigate:(id)sender {
     [self.addressDrafts removeObjectForKey:self.selected ?: @""];
     NSString *query=[self.address.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (query.length && ![query containsString:@"://"] && ![query containsString:@"."] && ![query hasPrefix:@"localhost"]) {
+    if (query.length && ShellClassifyInput(query,NULL,NULL)==ShellInputSearch) {
         if (!self.sessionSearches) self.sessionSearches=[NSMutableArray array];
         [self.sessionSearches removeObject:query];
         [self.sessionSearches insertObject:query atIndex:0];
@@ -1977,6 +2053,8 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     }
     if (!self.selected.length) return;
     emit(@[@"nav",self.wid,self.selected,encode(self.address.stringValue)]);
+    self.submittedAddress=self.address.stringValue;
+    self.addressInputInProgress=NO;
     // The page takes keyboard focus after Return, so Space and the arrow keys scroll it.
     [self.addressFocusTabs removeObject:self.selected];
     self.stripFocus=NO;
@@ -2006,13 +2084,32 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     self.stripFocus=NO;
     NSTextView *editor=(NSTextView *)self.address.currentEditor;
     if ([editor isKindOfClass:NSTextView.class]) {
+        // Focus restores the draft first (addressFieldDidFocus:).
         NSString *draft=self.addressDrafts[self.selected][@"text"];
-        if (draft) { self.address.stringValue=draft; editor.string=draft; }
+        if (draft && ![editor.string isEqual:draft]) { self.address.stringValue=draft; editor.string=draft; }
         [editor.textStorage setAttributes:@{NSFontAttributeName:self.address.font ?: [NSFont systemFontOfSize:15],
                                              NSForegroundColorAttributeName:ThemeColor(ThemeOmniboxText)}
                                    range:NSMakeRange(0,editor.textStorage.length)];
     }
     [self setNeedsDisplay:YES];
+}
+// Focus selects the whole address by every route that finds the field
+// unfocused: a click (AddressField selects again after mouse-up), ⌘L, Tab and
+// a restored tab. An unsubmitted edit for this tab returns first.
+-(void)addressFieldDidFocus:(AddressField *)field {
+    if (field!=self.address) return;
+    NSText *editor=field.currentEditor;
+    NSString *draft=self.addressDrafts[self.selected][@"text"];
+    if (editor && draft && ![editor.string isEqual:draft]) { field.stringValue=draft; editor.string=draft; }
+    [editor setSelectedRange:NSMakeRange(0,editor.string.length)];
+    self.addressInputInProgress=[self addressDraftIsInput];
+    self.submittedAddress=nil;
+}
+// YES when the selected tab has a draft that differs from its address.
+-(BOOL)addressDraftIsInput {
+    NSString *draft=self.addressDrafts[self.selected][@"text"], *url=@"";
+    for (NSArray *tab in self.tabs) if ([tab[0] isEqual:self.selected]) url=tab[2];
+    return draft && ![draft isEqual:[url isEqual:@"about:blank"] ? @"" : url];
 }
 -(void)restoreCommittedAddressIfUnfocused {
     if (self.address.currentEditor) return;
@@ -2023,14 +2120,18 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
 }
 -(void)controlTextDidEndEditing:(NSNotification *)n {
     if (n.object!=self.address) return;
+    self.addressInputInProgress=NO;
     NSString *committed=@"";
     for (NSArray *tab in self.tabs) if ([tab[0] isEqual:self.selected]) committed=tab[2];
-    if (![committed isEqual:@"about:blank"] && self.selected.length) {
+    if (self.submittedAddress && [self.address.stringValue isEqual:self.submittedAddress]) {
+        [self.addressDrafts removeObjectForKey:self.selected ?: @""];
+    } else if (![committed isEqual:@"about:blank"] && self.selected.length) {
         if (!self.addressDrafts) self.addressDrafts=[NSMutableDictionary dictionary];
         self.addressDrafts[self.selected]=@{@"text":self.address.stringValue,@"url":committed};
     } else if (self.selected.length) {
         self.addressDrafts[self.selected]=@{@"text":self.address.stringValue,@"url":committed};
     }
+    self.submittedAddress=nil;
     [self hideSuggestions];
     __weak ShellView *weakSelf=self;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -2039,55 +2140,147 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     });
     [self setNeedsDisplay:YES];
 }
+// Find bar, after Chrome's FindBarView (chrome/browser/ui/views/find_bar_view.cc,
+// checked 2026-12-22): a borderless field, the "n/m" count
+// (IDS_FIND_IN_PAGE_COUNT), a divider, then previous, next and close. Previous
+// and next are disabled without matches. The count is cleared for an empty
+// field (ClearMatchCount) and reads "0/0" when nothing matches. When the
+// active match is outside the counted text (ordinal 0), only the total shows.
+static NSString *findCountText(NSInteger ordinal, NSInteger total, BOOL limited) {
+    if (total<0) return @"";
+    static NSNumberFormatter *format;
+    if (!format) { format=[NSNumberFormatter new]; format.numberStyle=NSNumberFormatterDecimalStyle; }
+    NSString *count=[[format stringFromNumber:@(total)] stringByAppendingString:limited ? @"+" : @""];
+    if (total>0 && ordinal<=0) return count;
+    return [NSString stringWithFormat:@"%@/%@",[format stringFromNumber:@(MAX(0,MIN(ordinal,total)))],count];
+}
 -(void)setFindLimitReached:(BOOL)limited {
     _findLimitReached=limited;
-    if (limited && self.findBar) { self.findStatus.stringValue=@"2,000 limit"; self.findStatus.toolTip=@"Only the first 2,000 PDF matches can be navigated."; }
+    self.findStatus.toolTip=limited ? @"Only the first 2,000 PDF matches can be navigated." : nil;
+}
+-(void)showFindResult:(NSInteger)ordinal total:(NSInteger)total {
+    if (!self.findBar) return;
+    BOOL empty=!self.findField.stringValue.length;
+    self.findStatus.stringValue=empty ? @"" : findCountText(ordinal,total,self.findLimitReached);
+    self.findStatus.accessibilityLabel=empty || total<0 ? nil : (!total ? @"No results" : ordinal>0 ? [NSString stringWithFormat:@"%ld of %ld",(long)ordinal,(long)total] :
+        [NSString stringWithFormat:@"%ld results",(long)total]);
+    BOOL navigable=!empty && total!=0;
+    for (NSView *v in self.findBar.subviews) if ([v isKindOfClass:NSButton.class] && v.tag<2) ((NSButton *)v).enabled=navigable;
 }
 -(void)closeFind {
     if (!self.findBar) return;
     self.findGeneration++; self.findLimitReached=NO;
-    if (self.findHandler) self.findHandler(@"",2,^(BOOL found){});
+    if (self.findHandler) self.findHandler(@"",2,^(NSInteger ordinal, NSInteger total){});
     [self.findBar removeFromSuperview]; self.findBar=nil; self.findField=nil; self.findStatus=nil;
+}
+// Chrome keeps Find per tab (FindBarController::ChangeWebContents): leaving a
+// tab hides its bar, and returning shows it again with its text.
+-(void)stashFindForTab:(NSString *)tab {
+    if (!self.findBar || !tab.length) { [self closeFind]; return; }
+    if (!self.findStash) self.findStash=[NSMutableDictionary dictionary];
+    NSString *url=@"";
+    for (NSArray *t in self.tabs) if ([t[0] isEqual:tab]) url=t[2];  // Still the previous snapshot.
+    self.findStash[tab]=@{@"text":self.findField.stringValue ?: @"",@"focused":@(self.findField.currentEditor!=nil),@"url":url};
+    [self closeFind];
+}
+// A navigation ends the session, as does closing the tab.
+-(void)pruneFindStash {
+    NSMutableDictionary *urls=[NSMutableDictionary dictionary];
+    for (NSArray *t in self.tabs) urls[t[0]]=t[2];
+    for (NSString *tab in self.findStash.allKeys)
+        if (![urls[tab] isEqual:self.findStash[tab][@"url"]]) [self.findStash removeObjectForKey:tab];
+}
+-(void)setFindHandler:(void (^)(NSString *, NSInteger, void (^)(NSInteger, NSInteger)))handler {
+    _findHandler=[handler copy];
+    if (handler) [self restoreFindForSelectedTab];
+}
+-(void)restoreFindForSelectedTab {
+    NSString *tab=self.selected ?: @"";
+    NSDictionary *state=self.findStash[tab];
+    if (!state || self.findBar || !self.findHandler) return;
+    [self.findStash removeObjectForKey:tab];
+    [self buildFindBar];
+    self.findField.stringValue=state[@"text"];
+    [self runFind:0];
+    if (![state[@"focused"] boolValue]) return;
+    // Focus follows once the host has finished attaching the page.
+    __weak ShellView *weakSelf=self;
+    NSTextField *field=self.findField;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ShellView *s=weakSelf;
+        if (s && s.findField==field && [s.selected isEqual:tab]) { [s.window makeFirstResponder:field]; [field selectText:nil]; }
+    });
 }
 -(void)runFind:(NSInteger)direction {
     NSString *query=self.findField.stringValue ?: @"";
     NSUInteger generation=++self.findGeneration;
     if (!direction) self.findLimitReached=NO;
-    self.findStatus.stringValue=@"";
-    if (!query.length) { if (self.findHandler) self.findHandler(@"",2,^(BOOL f){}); return; }
+    if (!query.length) {
+        [self showFindResult:0 total:-1];
+        if (self.findHandler) self.findHandler(@"",2,^(NSInteger o, NSInteger t){});
+        return;
+    }
     __weak ShellView *weakSelf=self;
-    if (self.findHandler) self.findHandler(query,direction,^(BOOL found) {
-        dispatch_async(dispatch_get_main_queue(), ^{
+    if (self.findHandler) self.findHandler(query,direction,^(NSInteger ordinal, NSInteger total) {
+        void (^show)(void)=^{
             ShellView *s=weakSelf;
-            if (s && s.findBar && s.findGeneration==generation) s.findStatus.stringValue=s.findLimitReached ? @"2,000 limit" : (found ? @"" : @"No results");
-        });
+            if (s && s.findBar && s.findGeneration==generation) [s showFindResult:ordinal total:total];
+        };
+        if (NSThread.isMainThread) show(); else dispatch_async(dispatch_get_main_queue(), show);
     });
-    else self.findStatus.stringValue=@"No results";
+    else [self showFindResult:0 total:0];
+}
+-(void)buildFindBar {
+    CGFloat width=MIN(360,MAX(200,NSWidth(self.bounds)-16));
+    BOOL compact=width<300;
+    CGFloat height=36, button=compact ? 24 : 28, countWidth=compact ? 44 : 60;
+    ThemeFillView *bar=[[ThemeFillView alloc] initWithFrame:NSMakeRect(MAX(8,NSWidth(self.bounds)-width-8),NSHeight(self.bounds)-self.toolbarHeight-height-4,width,height)];
+    bar.wantsLayer=YES; bar.fill=ThemePopup; bar.edge=YES;
+    bar.layer.cornerRadius=8; bar.autoresizingMask=NSViewMinXMargin|NSViewMinYMargin;
+    bar.identifier=@"find-bar";
+    self.findBar=bar;
+    CGFloat buttons=3*button+6, divider=width-buttons-9;
+    CGFloat fieldWidth=MAX(30,divider-8-countWidth-12);
+    NSTextField *field=[[NSTextField alloc] initWithFrame:NSMakeRect(12,(height-20)/2,fieldWidth,20)];
+    field.bezeled=NO; field.bordered=NO; field.drawsBackground=NO;
+    field.focusRingType=NSFocusRingTypeNone; field.usesSingleLineMode=YES;
+    field.cell.scrollable=YES; field.cell.wraps=NO;
+    field.font=[NSFont systemFontOfSize:13];
+    field.placeholderString=@"Find in page"; field.textColor=ThemeColor(ThemePopupText);
+    field.accessibilityLabel=@"Find in page";
+    field.delegate=self; field.target=self; field.action=@selector(findNext:);
+    self.findField=field; [bar addSubview:field];
+    self.findStatus=[NSTextField labelWithString:@""];
+    self.findStatus.font=[NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
+    self.findStatus.alignment=NSTextAlignmentRight;
+    self.findStatus.lineBreakMode=NSLineBreakByClipping;
+    self.findStatus.frame=NSMakeRect(divider-8-countWidth,(height-16)/2+1,countWidth,16);  // Baseline with the field text.
+    self.findStatus.textColor=ThemeColor(ThemePopupSecondary); [bar addSubview:self.findStatus];
+    ThemeFillView *line=[[ThemeFillView alloc] initWithFrame:NSMakeRect(divider,8,1,height-16)];
+    line.wantsLayer=YES; line.fill=ThemePopupDivider; [bar addSubview:line];
+    NSImageSymbolConfiguration *config=[NSImageSymbolConfiguration configurationWithPointSize:13 weight:NSFontWeightMedium];
+    NSArray *symbols=@[@"chevron.up",@"chevron.down",@"xmark"];
+    NSArray *labels=@[@"Previous match",@"Next match",@"Close find bar"];
+    for (NSInteger i=0;i<3;i++) {
+        NSButton *b=[NSButton buttonWithTitle:@"" target:self action:@selector(findButton:)];
+        b.image=[[NSImage imageWithSystemSymbolName:symbols[i] accessibilityDescription:labels[i]] imageWithSymbolConfiguration:config];
+        b.imagePosition=NSImageOnly; b.bordered=NO;
+        b.tag=i; b.contentTintColor=ThemeColor(ThemeIcon);
+        b.toolTip=labels[i]; b.accessibilityLabel=labels[i];
+        b.frame=NSMakeRect(divider+5+button*i,(height-button)/2,button,button); [bar addSubview:b];
+    }
+    [self addSubview:bar positioned:NSWindowAbove relativeTo:nil];
+    [self showFindResult:0 total:-1];
 }
 -(void)showFind {
     if (!self.findBar) {
-        CGFloat width=MIN(342,MAX(180,NSWidth(self.bounds)-16));
-        BOOL compact=width<300;
-        CGFloat height=compact ? 54 : 34;
-        ThemeFillView *bar=[[ThemeFillView alloc] initWithFrame:NSMakeRect(MAX(8,NSWidth(self.bounds)-width-8),NSHeight(self.bounds)-120-height,width,height)];
-        bar.wantsLayer=YES; bar.fill=ThemePopup; bar.edge=YES;
-        bar.layer.cornerRadius=8; bar.autoresizingMask=NSViewMinXMargin|NSViewMinYMargin;
-        self.findBar=bar;
-        CGFloat fieldWidth=MAX(40,width-(compact ? 122 : 184));
-        NSTextField *field=[[NSTextField alloc] initWithFrame:NSMakeRect(8,compact ? 27 : 5,fieldWidth,24)];
-        field.placeholderString=@"Find in page"; field.textColor=ThemeColor(ThemePopupText);
-        field.delegate=self; field.target=self; field.action=@selector(findNext:);
-        self.findField=field; [bar addSubview:field];
-        self.findStatus=[NSTextField labelWithString:@""];
-        self.findStatus.font=[NSFont systemFontOfSize:10]; self.findStatus.frame=compact ? NSMakeRect(8,3,width-16,20) : NSMakeRect(fieldWidth+10,8,60,18);
-        self.findStatus.textColor=ThemeColor(ThemePopupSecondary); [bar addSubview:self.findStatus];
-        for (NSInteger i=0;i<3;i++) {
-            NSButton *button=[NSButton buttonWithTitle:(@[@"↑",@"↓",@"×"])[i] target:self action:@selector(findButton:)];
-            button.tag=i; button.bordered=NO; button.contentTintColor=ThemeColor(ThemeIcon);
-            button.accessibilityLabel=(@[@"Previous match",@"Next match",@"Close find"])[i];
-            button.frame=NSMakeRect(width-108+36*i,compact ? 24 : 3,34,28); [bar addSubview:button];
+        NSDictionary *state=self.findStash[self.selected ?: @""];
+        [self buildFindBar];
+        if (state) {
+            [self.findStash removeObjectForKey:self.selected];
+            self.findField.stringValue=state[@"text"];
+            [self runFind:0];
         }
-        [self addSubview:bar positioned:NSWindowAbove relativeTo:nil];
     }
     [self.window makeFirstResponder:self.findField]; [self.findField selectText:nil];
 }
@@ -2160,8 +2353,6 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
         if ([c isEqual:@"l"]) {
             self.stripFocus=NO;
             [self.window makeFirstResponder:self.address];
-            NSString *draft=self.addressDrafts[self.selected][@"text"];
-            if (draft) { self.address.stringValue=draft; ((NSText *)self.address.currentEditor).string=draft; }
             [self.address selectText:nil]; return YES;
         }
     }
@@ -2202,6 +2393,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
 @implementation Host
 -(void)applicationDidFinishLaunching:(NSNotification *)n {
     self.windows=[NSMutableDictionary dictionary];
+    NSWindow.allowsAutomaticWindowTabbing=NO;
     NSMenu *menu=[NSMenu new], *app=[NSMenu new];
     NSMenuItem *root=[NSMenuItem new]; [menu addItem:root]; root.submenu=app;
     [app addItemWithTitle:@"Quit Shell" action:@selector(terminate:) keyEquivalent:@"q"];
@@ -2228,7 +2420,7 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
             backing:NSBackingStoreBuffered defer:NO];
         w.title=@"Browser"; w.collectionBehavior=NSWindowCollectionBehaviorFullScreenPrimary;
         w.contentView=[[ShellView alloc] initWithFrame:w.contentView.bounds]; w.delegate=self;
-        [w center]; self.windows[p[1]]=w; [w makeKeyAndOrderFront:nil];
+        ShellPlaceNewWindow(w); self.windows[p[1]]=w; [w makeKeyAndOrderFront:nil];
     }
     [(ShellView *)w.contentView apply:p];
 }
@@ -2240,8 +2432,11 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
 -(BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { return YES; }
 @end
 #import "ShellKeyboard.h"
+#import "Swipe.h"
+#import "ShellMenus.h"
 #import "DownloadList.m"
 #import "Library.m"
+#import "Appearance.m"
 #ifndef SHELL_EMBEDDED
 int main(void) {
     @autoreleasepool {

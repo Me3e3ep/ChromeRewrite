@@ -58,7 +58,10 @@ int main(void) {
     drag(shell,0,end,16,@"groupmove\t1\t10\t3");
     drag(shell,1,end,16,@"drop\t1\t1\t3\t-");
     drag(shell,3,NSMidX([items[1] frame]),16,@"drop\t1\t4\t0\t10");
-    drag(shell,3,NSMinX([items[2] frame])+5,16,@"drop\t1\t4\t1\t11");
+    // A tab passes a collapsed group as Chrome does; overlapping the end of
+    // group 10 by more than a quarter of its width joins that group instead.
+    drag(shell,3,NSMinX([items[2] frame])+5,16,@"drop\t1\t4\t1\t10");
+    drag(shell,3,NSMaxX([items[2] frame])+60,16,@"drop\t1\t4\t1\t-");
     drag(shell,2,15,16,@"groupmove\t1\t11\t0");
     drag(shell,0,end,-90,nil);
     drag(shell,1,end,-90,nil);

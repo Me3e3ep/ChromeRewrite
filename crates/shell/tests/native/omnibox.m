@@ -16,6 +16,9 @@ int main(void) {
     [s apply:@[@"S",@"1",@"2",@"1|4e657720546162|61626f75743a626c616e6b||",@"2|4578616d706c65|68747470733a2f2f6578616d706c652e6f7267||"]];
     [s apply:@[@"S",@"1",@"1",@"1|4e657720546162|61626f75743a626c616e6b||",@"2|4578616d706c65|68747470733a2f2f6578616d706c652e6f7267||"]];
     assert([s.address.stringValue isEqual:@"draft"]);
+    // A stored draft ends when its tab navigates. Text typed in the focused
+    // field stays (address_clicks.m), so leave the field first.
+    [w makeFirstResponder:s];
     [s apply:@[@"S",@"1",@"1",@"1|4e657720546162|68747470733a2f2f6578616d706c652e6f7267||"]];
     assert(![s.address.stringValue isEqual:@"draft"]);
     [w makeFirstResponder:s.address];

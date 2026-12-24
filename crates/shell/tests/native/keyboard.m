@@ -99,7 +99,7 @@ static void presentTab(ShellView *s, NSArray *snapshot, NSView *page) {
 
 static void checkMenus(void) {
     NSArray *titles=[NSApp.mainMenu.itemArray valueForKey:@"title"];
-    NSArray *expected=@[@"Browser",@"File",@"Edit",@"View",@"History",@"Bookmarks",@"Tab",@"Window",@"Help"];
+    NSArray *expected=@[@"ChromeRewrite",@"File",@"Edit",@"View",@"History",@"Bookmarks",@"Tab",@"Window",@"Help"];
     assert([titles isEqual:expected]);
     NSMenuItem *undo=menuItem(@"Edit",@"Undo"), *redo=menuItem(@"Edit",@"Redo");
     assert(undo.action==@selector(undo:) && !undo.target && [undo.keyEquivalent isEqual:@"z"]);
@@ -123,7 +123,7 @@ static void checkUndo(ShellView *s, NSWindow *w) {
     assert([field.currentEditor.string isEqual:@"abc"]);
     // ⌘E finds the field's selection; ⌘G and ⇧⌘G repeat it.
     __block NSMutableArray *finds=[NSMutableArray array];
-    s.findHandler=^(NSString *q, NSInteger d, void (^done)(BOOL)) { if (q.length) [finds addObject:[NSString stringWithFormat:@"%@ %ld",q,(long)d]]; done(YES); };
+    s.findHandler=^(NSString *q, NSInteger d, void (^done)(NSInteger, NSInteger)) { if (q.length) [finds addObject:[NSString stringWithFormat:@"%@ %ld",q,(long)d]]; done(1,1); };
     [field.currentEditor setSelectedRange:NSMakeRange(1,2)];
     pressKey(w,14,@"e",NSEventModifierFlagCommand);
     assert([finds.lastObject isEqual:@"bc 0"] && [s.findField.stringValue isEqual:@"bc"]);

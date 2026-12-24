@@ -46,6 +46,62 @@ fn native_library_windows() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+// Typed address classification and search encoding (Foundation only).
+#[cfg(target_os = "macos")]
+#[test]
+fn native_typed_input() {
+    let dir = std::env::temp_dir().join(format!("shell-typed-input-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("typed-input");
+    assert!(std::process::Command::new("xcrun")
+        .args([
+            "clang",
+            "-fobjc-arc",
+            "-fblocks",
+            "-Werror",
+            "-framework",
+            "Foundation"
+        ])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native/typed_input.m"
+        ))
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new(exe).status().unwrap().success());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+// Find bar count, icons and per-tab state, and the "Not secure" chip.
+#[cfg(target_os = "macos")]
+#[test]
+fn native_find_bar_and_security_chip() {
+    let _appkit_guard = APPKIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("shell-find-bar-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("find-bar");
+    assert!(std::process::Command::new("xcrun")
+        .args(["clang", "-fobjc-arc", "-fblocks", "-framework", "AppKit"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native/find_bar.m"
+        ))
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .unwrap()
+        .success());
+    let mut run = std::process::Command::new(exe);
+    if let Some(previews) = std::env::var_os("SHELL_PREVIEW_DIR") {
+        run.env("SHELL_PREVIEW_DIR", previews);
+    }
+    assert!(run.status().unwrap().success());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn native_tab_search() {
@@ -110,6 +166,37 @@ fn native_omnibox() {
         .success());
     assert!(std::process::Command::new(exe).status().unwrap().success());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+// Chrome's first-click select-all in the address field, with synthetic mouse
+// events: drags, multi-clicks, right-clicks, ⌘L and updates while editing.
+#[cfg(target_os = "macos")]
+#[test]
+fn native_address_clicks() {
+    let _appkit_guard = APPKIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("shell-address-clicks-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("address-clicks");
+    assert!(std::process::Command::new("xcrun")
+        .args(["clang", "-fobjc-arc", "-fblocks", "-framework", "AppKit"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native/address_clicks.m"
+        ))
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .unwrap()
+        .success());
+    let output = std::process::Command::new(exe).output().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -197,6 +284,55 @@ fn native_lossy_utf8() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn native_dark_mode() {
+    let _appkit_guard = APPKIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("shell-dark-mode-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("dark-mode");
+    assert!(std::process::Command::new("xcrun")
+        .args(["clang", "-fobjc-arc", "-fblocks"])
+        .args([
+            "-framework",
+            "AppKit",
+            "-framework",
+            "WebKit",
+            "-framework",
+            "PDFKit"
+        ])
+        .arg("-I")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/native"))
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native/dark_mode.m"
+        ))
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .unwrap()
+        .success());
+    // Once in this Mac's own appearance, and once with System resolving to
+    // Light for this process only (an argument-domain default; nothing is
+    // written), so a dark Mac covers both. The real setting is never changed.
+    for extra in [&[][..], &["-NSRequiresAquaSystemAppearance", "YES"][..]] {
+        let mut run = std::process::Command::new(&exe);
+        run.args(extra);
+        if let Some(previews) = std::env::var_os("SHELL_PREVIEW_DIR") {
+            run.env("SHELL_PREVIEW_DIR", previews);
+        }
+        let output = run.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{:?} {}\n{}",
+            extra,
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn native_appearance() {
     let _appkit_guard = APPKIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("shell-appearance-{}", std::process::id()));
@@ -246,6 +382,71 @@ fn native_tab_state() {
         .unwrap()
         .success());
     let output = std::process::Command::new(exe).output().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+// Drop indices for tabs and group chips, collapsed groups, crowded strips
+// and the chips shown at either edge while scrolling.
+#[cfg(target_os = "macos")]
+#[test]
+fn native_group_drag() {
+    let _appkit_guard = APPKIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("shell-group-drag-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let exe = dir.join("group-drag");
+    assert!(std::process::Command::new("xcrun")
+        .args(["clang", "-fobjc-arc", "-fblocks", "-framework", "AppKit"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native/group_drag.m"
+        ))
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .unwrap()
+        .success());
+    let output = std::process::Command::new(exe).output().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+// Live tab and group dragging with synthetic events: frames before mouse-up,
+// drop indices and groups, Esc, clicks, renders mid-drag, moves to another
+// window, 200 tabs and the group underline in both appearances.
+#[cfg(target_os = "macos")]
+#[test]
+fn native_tab_drag_live() {
+    let _appkit_guard = APPKIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("shell-tab-drag-live-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let exe = dir.join("tab-drag-live");
+    assert!(std::process::Command::new("xcrun")
+        .args(["clang", "-fobjc-arc", "-fblocks", "-framework", "AppKit"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native/tab_drag_live.m"
+        ))
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .unwrap()
+        .success());
+    let mut run = std::process::Command::new(exe);
+    if let Some(previews) = std::env::var_os("SHELL_PREVIEW_DIR") {
+        run.env("SHELL_PREVIEW_DIR", previews);
+    }
+    let output = run.output().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
     assert!(
         output.status.success(),
@@ -339,6 +540,60 @@ fn native_keyboard() {
         output.status.success(),
         "{}\n{}",
         output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+// Two-finger history swipes on native page surfaces: direction, the system
+// setting, vertical and momentum scrolling, and Back/Forward availability.
+#[cfg(target_os = "macos")]
+#[test]
+fn native_swipe_navigation() {
+    let _appkit_guard = APPKIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("shell-swipe-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("swipe");
+    let status = std::process::Command::new("xcrun")
+        .args(["clang", "-fobjc-arc", "-fblocks", "-framework", "AppKit"])
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/native/swipe.m"))
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(std::process::Command::new(exe).status().unwrap().success());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_main_menu() {
+    let _appkit_guard = APPKIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("shell-main-menu-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("main-menu");
+    assert!(std::process::Command::new("xcrun")
+        .args(["clang", "-fobjc-arc", "-fblocks", "-framework", "AppKit"])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/native/main_menu.m"
+        ))
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .unwrap()
+        .success());
+    let mut run = std::process::Command::new(exe);
+    if let Some(previews) = std::env::var_os("SHELL_PREVIEW_DIR") {
+        run.env("SHELL_PREVIEW_DIR", previews);
+    }
+    let output = run.output().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
 }

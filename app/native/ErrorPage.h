@@ -1,4 +1,5 @@
 #import "Theme.h"
+#import "TypedInput.h"
 // Native error page shown over a kept WebKit view. It never runs page script,
 // so a failed address cannot inject content or count as a passive document.
 @interface ErrorPage : NSView
@@ -23,12 +24,17 @@ static NSString *errorCode(NSError *error) {
         case NSURLErrorCannotParseResponse: return @"ERR_INVALID_RESPONSE";
         case NSURLErrorHTTPTooManyRedirects:
         case NSURLErrorRedirectToNonExistentLocation: return @"ERR_TOO_MANY_REDIRECTS";
-        case NSURLErrorSecureConnectionFailed:
-        case NSURLErrorServerCertificateHasBadDate:
+        // Chrome's net error names. WebKit reports an untrusted issuer, an
+        // expired certificate and a hostname mismatch all as -1202, and
+        // telling them apart needs the Security framework; all three
+        // self-signed cases tried had an untrusted anchor.
         case NSURLErrorServerCertificateUntrusted:
-        case NSURLErrorServerCertificateHasUnknownRoot:
-        case NSURLErrorServerCertificateNotYetValid:
-        case NSURLErrorClientCertificateRejected: return @"ERR_SSL_PROTOCOL_ERROR";
+        case NSURLErrorServerCertificateHasUnknownRoot: return @"NET::ERR_CERT_AUTHORITY_INVALID";
+        case NSURLErrorServerCertificateHasBadDate:
+        case NSURLErrorServerCertificateNotYetValid: return @"NET::ERR_CERT_DATE_INVALID";
+        case NSURLErrorSecureConnectionFailed: return ShellCertificateError(error) ? @"NET::ERR_CERT_INVALID" : @"ERR_SSL_PROTOCOL_ERROR";
+        case NSURLErrorClientCertificateRejected:
+        case NSURLErrorClientCertificateRequired: return @"ERR_SSL_PROTOCOL_ERROR";
         case NSURLErrorAppTransportSecurityRequiresSecureConnection: return @"ERR_BLOCKED_BY_CLIENT";
     }
     return @"ERR_FAILED";
@@ -45,6 +51,18 @@ static NSString *errorDetail(NSString *code, NSString *host, NSError *error) {
 
 @implementation ErrorPage
 - (BOOL)isFlipped { return YES; }
+// WebKit's own swipe would skip the page committed underneath a provisional
+// failure, or do nothing when only the error page leads back. Swipes over the
+// overlay send the toolbar's Back and Forward commands instead. The overlay
+// keeps every scroll event, so WebKit never starts a second gesture.
+- (void)scrollWheel:(NSEvent *)e {
+    ShellView *shell = (ShellView *)self.window.contentView;
+    if ([shell isKindOfClass:ShellView.class]) [shell trackHistorySwipe:e];
+}
+- (void)swipeWithEvent:(NSEvent *)e {
+    ShellView *shell = (ShellView *)self.window.contentView;
+    if ([shell isKindOfClass:ShellView.class]) [shell historySwipeWithEvent:e];
+}
 // Follows the window's appearance, like the new-tab page and Chrome's error page.
 - (void)drawRect:(NSRect)dirty {
     [ThemeColor(ThemeToolbar) setFill];
@@ -113,7 +131,23 @@ static NSString *errorDetail(NSString *code, NSString *host, NSError *error) {
 - (void)reload:(id)sender { if (self.retry) self.retry(); }
 @end
 
+// A certificate failure: Chrome's privacy error, with Reload (which tries
+// https again) and no way to continue to the site.
+static ErrorPage *ErrorPageForCertificate(NSError *error, NSURL *url) {
+    NSString *host=url.host.length ? url.host : @"this site", *code=errorCode(error);
+    NSString *reason=[code isEqual:@"NET::ERR_CERT_DATE_INVALID"] ? @"Its security certificate has expired or is not yet valid."
+        : @"Its security certificate is not trusted.";
+    ErrorPage *page=[[ErrorPage alloc] initWithTitle:@"Your connection is not private"
+        detail:[NSString stringWithFormat:@"Attackers might be trying to steal your information from %@ (for example, passwords, messages or credit cards). %@",host,reason]
+        code:code symbol:@"exclamationmark.triangle.fill"];
+    for (NSView *v in page.subviews)
+        if ([v.identifier isEqual:@"icon"]) ((NSImageView *)v).contentTintColor=NSColor.systemRedColor;
+    page.failedURL=url;
+    return page;
+}
+
 static ErrorPage *ErrorPageForFailure(NSError *error, NSURL *url) {
+    if (ShellCertificateError(error)) return ErrorPageForCertificate(error, url);
     NSString *code=errorCode(error);
     NSString *title=[code isEqual:@"ERR_INTERNET_DISCONNECTED"] ? @"No internet" : @"This site can’t be reached";
     ErrorPage *page=[[ErrorPage alloc] initWithTitle:title detail:errorDetail(code,url.host,error)

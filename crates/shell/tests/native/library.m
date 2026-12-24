@@ -178,7 +178,10 @@ int main(void) {
         manager.search.stringValue=@"";
         [manager reload];
 
-        // History: delete selected and delete site.
+        // History: delete selected and delete site. The host hears which
+        // history went: the site, or nil for a clear of any range.
+        NSMutableArray *clearedSites=[NSMutableArray array];
+        LibrarySetHistoryCleared(^(NSString *site) { [clearedSites addObject:site ?: NSNull.null]; });
         NSWindow *historyWindow=LibraryShowHistory();
         assert(history.table.numberOfRows==5);
         // Previews never reveal the machine's time zone.
@@ -188,6 +191,7 @@ int main(void) {
         [history.table selectRowIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(1,2)] byExtendingSelection:NO];
         snapshot(historyWindow.contentView,@"library-history.png");
         [history deleteSelected:nil];
+        assert(clearedSites.count==0);
         NSDictionary *del=nil;
         for (NSDictionary *r in requests) if ([r[@"op"] isEqual:@"history-delete"]) del=r;
         assert([del[@"ids"] isEqual:(@[@40,@39])]);
@@ -195,6 +199,7 @@ int main(void) {
         [history deleteSite:nil];
         for (NSDictionary *r in requests) if ([r[@"op"] isEqual:@"history-delete-site"]) del=r;
         assert([del[@"host"] isEqual:@"example.test"]);
+        assert([clearedSites isEqual:(@[@"example.test"])]);
 
         // Import preview: counts, duplicates choice, deleted imports, commit.
         NSWindow *importWindow=LibraryShowImportPreview(@"/synthetic/bookmarks.html");
@@ -224,6 +229,10 @@ int main(void) {
         NSWindow *clearWindow=LibraryShowClearData();
         assert(clearData.historyBox.state==NSControlStateValueOn && clearData.cookiesBox.state==NSControlStateValueOff);
         snapshot(clearWindow.contentView,@"library-clear-data.png");
+        BOOL zoomNote=NO;
+        for (NSView *v in clearWindow.contentView.subviews)
+            if ([v isKindOfClass:NSTextField.class] && [((NSTextField *)v).stringValue containsString:@"resets every site’s zoom level"]) zoomNote=YES;
+        assert(zoomNote);
         [clearData.range selectItemAtIndex:1];
         clearData.cookiesBox.state=NSControlStateValueOn;
         NSTimeInterval before=NSDate.date.timeIntervalSince1970;
@@ -234,6 +243,7 @@ int main(void) {
         assert(range && !range[@"end_us"] && fabs(start-(before-86400))<5);
         assert(clearedCookies && !clearedCache && fabs(clearedSince.timeIntervalSince1970-start)<1);
         assert(shell.sessionSearches.count==0);
+        assert([clearedSites isEqual:(@[@"example.test",NSNull.null])]);
         assert(!clearData);
         clearWindow=LibraryShowClearData();
         [clearData.range selectItemAtIndex:4];
@@ -241,6 +251,14 @@ int main(void) {
         [requests removeAllObjects];
         [clearData clear:nil];
         assert([requests.lastObject[@"op"] isEqual:@"history-delete-range"] && !requests.lastObject[@"start_us"]);
+        assert(clearedSites.count==3);
+        // Website data alone leaves history and zoom levels.
+        LibraryShowClearData();
+        clearData.historyBox.state=NSControlStateValueOff;
+        clearData.cacheBox.state=NSControlStateValueOn;
+        [requests removeAllObjects];
+        [clearData clear:nil];
+        assert(clearedCache && clearedSites.count==3 && ![[requests valueForKey:@"op"] containsObject:@"history-delete-range"]);
         (void)findTitle;
         puts("library windows passed");
     }
