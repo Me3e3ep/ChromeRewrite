@@ -28,6 +28,7 @@ fn main() -> std::io::Result<()> {
         title: title.into(),
         url: url.into(),
         group: None,
+        pinned: false,
         state: PageState::Ready,
         revision: Revision(0),
     };
