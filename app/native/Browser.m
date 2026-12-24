@@ -98,7 +98,9 @@ void user_notice(const char *message) {
 @property(nonatomic,strong) NSPopover *sitePopup;
 @property BOOL playbackSuspended;
 @property BOOL checkedPosition, playing, streaming, checkingMedia, checkingResponse;
-@property BOOL observingLoading, recheckMedia;
+@property BOOL observingLoading, recheckMedia, observingFullscreen;
+// WebKit's stand-in for a full screen view. See Fullscreen.h.
+@property(nonatomic, strong) NSView *fullscreenPlaceholder;
 @property(nonatomic, strong) NSView *view;
 @property(nonatomic, copy) NSString *address;
 // HTTPS-Upgrades (TypedInput.h): the http address a typed https upgrade
@@ -126,6 +128,7 @@ static NSMutableDictionary<NSNumber *, BrowserPage *> *pages;
 static NSMutableDictionary<NSString *, NSWindow *> *windows;
 static void checkSmoke(BrowserPage *page, NSString *title);
 static BOOL ignoredFailure(NSError *error);
+#import "Fullscreen.h"
 #import "Transfers.h"
 #import "PageCommands.h"
 #import "Links.h"
@@ -144,6 +147,7 @@ static BOOL ignoredFailure(NSError *error);
     [self stopBackup];
     if (![self.view isKindOfClass:WKWebView.class]) return;
     WKWebView *web = (WKWebView *)self.view;
+    FullscreenDetach(self, web);
     [self hideError];
     [web removeObserver:self forKeyPath:@"title"];
     [web removeObserver:self forKeyPath:@"URL"];
@@ -162,6 +166,7 @@ static BOOL ignoredFailure(NSError *error);
         if (web == self.view) scheduleRefresh();
         return;
     }
+    if (context == FullscreenContext) { FullscreenChanged(self, web); return; }
     if ([keyPath isEqual:@"URL"]) {
         [self.sitePopup close];
         self.generation++;
@@ -287,6 +292,7 @@ static BOOL ignoredFailure(NSError *error) {
 - (void)showError:(ErrorPage *)overlay {
     if (![self.view isKindOfClass:WKWebView.class]) return;
     WKWebView *web = (WKWebView *)self.view;
+    FullscreenLeave(self);
     [self hideError];
     [self.sitePopup close];
     [self stopBackup];
@@ -486,6 +492,7 @@ void page_open(uint64_t tab, uint64_t load, const char *raw) {
     // Adopted children share the opener's controller, which normally has the
     // hint already. installMediaHint skips a controller it has seen.
     installMediaHint(config.userContentController);
+    FullscreenAllow(config);
     WKWebView *web = [[BrowserWebView alloc] initWithFrame:NSMakeRect(0,0,800,600) configuration:config];
     // Two-finger swipes go Back and Forward with WebKit's sliding preview. WebKit
     // follows Swipe between pages and natural scrolling, begins only once the
@@ -502,6 +509,7 @@ void page_open(uint64_t tab, uint64_t load, const char *raw) {
     [web addObserver:page forKeyPath:@"loading" options:0 context:PageLoadingContext];
     page.observingLoading = YES;
     loadingObservers++;
+    FullscreenAttach(page, web);
     // WebKit loads the window.open request into the view it receives.
     if (LinkAdopt(page, web)) return;
     if (restoreHistory(page, web, text)) return;
@@ -644,7 +652,7 @@ static BOOL canProbe(BrowserPage *page, uint64_t generation) {
     if (!page || page.historyCleared || pages[@(page.load)] != page || page.generation != generation ||
         ![page.view isKindOfClass:WKWebView.class] || page.view.superview || page.errorPage ||
         page.unsafeNavigation || !page.finished || page.saving || page.backupChat ||
-        page_activity(page.load) || LinkRelated(page)) return NO;
+        page_activity(page.load) || LinkRelated(page) || FullscreenProtects(page)) return NO;
     WKWebView *web = (WKWebView *)page.view;
     return [web.URL.absoluteString isEqual:page.address] && [web.URL.scheme isEqual:@"https"];
 }
@@ -748,7 +756,7 @@ void pdf_restore(uint64_t load, const ReadingPosition *pos) {
 void page_close(uint64_t load) {
     NSView *view = pages[@(load)].view;
     [pages[@(load)] detachWebView];
-    [view removeFromSuperview];
+    if (!FullscreenOwnsView(view)) [view removeFromSuperview];
     [pages removeObjectForKey:@(load)];
 }
 
@@ -772,6 +780,7 @@ void page_navigate(uint64_t tab, uint64_t from, uint64_t to, const char *raw) {
     page.generation++;
     page.finished = page.approved = NO;
     [page.sitePopup close];
+    FullscreenLeave(page);
     [page stopBackup];
     [page hideError];
     page.address = url.absoluteString;
@@ -909,6 +918,7 @@ void present_window(const char *snapshot, uint64_t load) {
     ShellView *shell = (ShellView *)w.contentView;
     shell.bookmarkNodes = bookmarkTree ?: @[];
     shell.recentPages = recentPages ?: @[];
+    FullscreenWillPresent(shell, pages[@(load)], created);
     if (![shell.selected isEqual:parts[2]]) {
         for (BrowserPage *old in pages.allValues)
             if (old.view.superview==shell.content) [old.sitePopup close];
@@ -922,11 +932,11 @@ void present_window(const char *snapshot, uint64_t load) {
     [shell apply:parts];
     [shell layoutSubtreeIfNeeded];
     BrowserPage *page = pages[@(load)];
-    NSView *view = page.view;
+    NSView *view = FullscreenStandIn(page);
     // Retain the search binding only for the selected view.
     if (shell.content.subviews.firstObject!=view) {
         [shell closeFind];
-        bindFind(shell,view);
+        bindFind(shell,page.view);
         // A same-page refresh must keep the in-progress swipe overlay.
         for (NSView *old in shell.content.subviews.copy)
             if (old != view) [old removeFromSuperview];
@@ -961,6 +971,7 @@ void present_window(const char *snapshot, uint64_t load) {
 void dismiss_window(uint64_t wid) {
     NSString *key = @(wid).stringValue;
     NSWindow *w = windows[key];
+    FullscreenLeaveShell((ShellView *)w.contentView);
     w.delegate = nil;
     [windows removeObjectForKey:key];
     [w close];
@@ -1355,11 +1366,11 @@ static void checkMediaHints(BrowserPage *page, void (^next)(void)) {
 }
 
 // Every live web view has exactly one loading observer and nothing else does.
-// Every live WebKit page accepts history swipes.
+// Every live WebKit page accepts history swipes and page full screen.
 static BOOL everyWebViewSwipes(void) {
     for (BrowserPage *page in pages.allValues)
         if ([page.view isKindOfClass:WKWebView.class] && !((WKWebView *)page.view).allowsBackForwardNavigationGestures) return NO;
-    return YES;
+    return FullscreenEverywhere();
 }
 static BOOL checkLoadingObservers(void) {
     NSUInteger web = 0;
@@ -1847,6 +1858,7 @@ static void checkPDF(ShellView *shell, NSView *original) {
 - (void)applicationWillTerminate:(NSNotification *)note {
     command(@"save-positions");
     command(@"session-quit-save");
+    FullscreenLeaveAll();
 }
 - (BOOL)warnBeforeQuitting {
     if (smoke) return self.smokeQuitWarning;
@@ -1953,6 +1965,7 @@ static void checkPDF(ShellView *shell, NSView *original) {
 }
 - (void)windowWillClose:(NSNotification *)note {
     ShellView *shell = (ShellView *)[note.object contentView];
+    FullscreenLeaveShell(shell);
     [windows removeObjectForKey:shell.wid];
     command([@"closewindow\t" stringByAppendingString:shell.wid]);
 }

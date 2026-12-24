@@ -351,6 +351,8 @@ static BOOL TransferDecideResponse(BrowserPage *page, WKNavigationResponse *resp
         done(files.count ? files : nil);
     };
     if (smoke) { picked(transferTestFiles); return; }
+    // A sheet on WebKit's full screen window would outlive that window.
+    FullscreenLeave(self);
     NSOpenPanel *panel = [NSOpenPanel openPanel];
     panel.canChooseFiles = YES;
     panel.canChooseDirectories = parameters.allowsDirectories;
@@ -371,6 +373,7 @@ static BOOL TransferDecideResponse(BrowserPage *page, WKNavigationResponse *resp
     NSMutableDictionary *known = [TransferCenter.shared.capture objectForKey:self];
     if (known[key]) { decide([known[key] integerValue]); return; }
     if (smoke || !web.window || !origin.host.length) { decide(WKPermissionDecisionDeny); return; }
+    FullscreenLeave(self);
     NSString *device = type == WKMediaCaptureTypeCamera ? @"camera" :
         type == WKMediaCaptureTypeMicrophone ? @"microphone" : @"camera and microphone";
     NSAlert *alert = [NSAlert new];

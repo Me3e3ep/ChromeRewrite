@@ -28,6 +28,8 @@ Press ⌘L to enter an HTTP or HTTPS address. Bare domains use HTTPS and search 
 
 The ⋮ menu has New Tab, New Window, History, Downloads, Bookmarks, Clear Browsing Data…, a Zoom row (− level + and full screen), Print…, Find and Edit, Save and Share, and More Tools (Search Tabs…, Tab Diagnostics, Developer Tools and View Source). The bookmarks bar choice and the last browser window's size and position are kept in the app's macOS preferences. New windows open down and to the right of the front window, at its size.
 
+**Page full screen.** On macOS 13 and later, a page can fill the screen, as on YouTube and Netflix. WebKit shows it in a window of its own, and the browser window keeps its size, tab and toolbar underneath, whether or not it was already full screen. Escape, ⌃⌘F, Globe-F and the page's own button leave full screen. Closing, switching or moving the tab, opening a window, typing an address, printing, choosing files to upload, a camera or microphone request, a page crash and quitting leave it first. Tab and window shortcuts, such as ⌘W, ⌘T, ⌘1–⌘9 and ⌃Tab, leave full screen and then act. Leaving that way also closes a picture-in-picture video of the same page. A full screen page never unloads. The browser shows no "press Esc" hint.
+
 **Page commands.** Zoom uses Chrome's levels from 25 % to 500 %. A web page's level applies to every tab on its host and is remembered for that host in `site-zoom.plist` (at most 200 hosts, mode 0600) in `~/Library/Application Support/ChromeRewrite`. The file holds host names in plain text and no times, so clearing browsing history for any time range resets every site's level, and Delete Site in History resets that site and its subdomains. Open tabs keep their level until they reload. A tab that unloaded returns at its site's current level, or 100 % if the site has none. A PDF zooms on its own and returns to fitting its width at Actual Size. Print… and Save Page As… work for web pages (a web archive) and PDFs (the PDF's own bytes). A right-click on a page adds Save As…, Print… and View Page Source. View Source opens a read-only window with wrapped lines. It shows the bytes the server sent, read from the HTTP cache without a new request and decoded as the page was. After a POST, after the page changed its address with pushState, or when the page is not cached, it shows the page as it is now, marked as such. Sources are cut at 2 MB. Developer Tools lets Safari's Web Inspector attach to the tab; choose it again to stop, and it turns off when the tab moves to another host.
 
 Clicking a tab, switching tabs or pressing Return in the address field gives the page keyboard focus, so Space, Page Down, the arrow keys, Home and End scroll it. A page keeps its focused text box when you switch away and back. Blank tabs, and tabs you left while typing an address, return to the address field.
@@ -117,6 +119,16 @@ The list of known top-level domains in `crates/shell/native/KnownTLDs.h` comes f
 ## Check menus and page commands
 
 `cargo test --workspace` runs `crates/shell/tests/native/main_menu.m`, which walks the menu bar and the ⋮ menu, the bookmarks bar preference, window titles and window placement with no key window. It also builds `app/native/PageCommandsTest.m`, which drives real WebKit and PDFKit views: zoom steps and the per-host store in a temporary 0700 folder, zoom for restored tabs, clearing zoom levels, printing to PDF, Save Page As data, the page right-click menu, Developer Tools and `present_window`. View Source reads pages from a loopback HTTP server through a throwaway WebKit data store, which the test removes. Its last part sends ⌘=, ⇧⌘=, ⌘− and ⌘0 from page focus and needs an unlocked desktop session.
+
+## Check page full screen
+
+`cargo test --workspace` builds `app/native/FullscreenTest.m`. It opens, switches, moves, closes, navigates and crashes tabs around a full screen page, with hidden windows and a stand-in for WebKit's own full screen window. The same checks run against real WebKit full screen, with a synthetic video, Escape, menu shortcuts and a browser window that is already full screen, in a separate test. It covers the screen for about 40 seconds, ends by itself and needs an unlocked desktop session:
+
+```sh
+cargo test -p browser --test fullscreen -- --ignored
+```
+
+Protected video, such as Netflix, needs a manual check.
 
 ## Check site icons, the Back/Forward list and pinned tabs
 
