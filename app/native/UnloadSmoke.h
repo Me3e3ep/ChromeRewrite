@@ -74,25 +74,6 @@ static NSString *UnloadSmokeHTML(NSString *address) {
         @"unplayed": [plain stringByAppendingFormat:@"<video src='%@'></video>", silence],
         @"edited": [read stringByAppendingString:@"<input id=f><script>document.getElementById('f').value = 'prefilled'</script>"],
         @"keys": read,
-        // Asking the page. Each handler below keeps it for its own reason.
-        @"ask-quiet": [read stringByAppendingString:@"<script>addEventListener('beforeunload', () => { window.asked = (window.asked || 0) + 1 })</script>"],
-        @"ask-return": [read stringByAppendingString:@"<script>window.onbeforeunload = () => 'Leave?'</script>"],
-        @"ask-value": [read stringByAppendingString:@"<script>addEventListener('beforeunload', e => { e.returnValue = 'Leave?' })</script>"],
-        @"ask-throw": [read stringByAppendingString:@"<script>addEventListener('beforeunload', () => { throw new Error('no') })</script>"],
-        @"ask-focus": [read stringByAppendingString:@"<input id=f><script>addEventListener('beforeunload', () => document.getElementById('f').focus())</script>"],
-        @"ask-edit": [read stringByAppendingString:@"<input id=f><script>addEventListener('beforeunload', () => { document.getElementById('f').value = 'kept' })</script>"],
-        @"ask-address": [read stringByAppendingString:@"<script>addEventListener('beforeunload', () => history.replaceState(null, '', '/unload-ask-moved'))</script>"],
-        @"ask-navigate": [read stringByAppendingString:@"<script>addEventListener('beforeunload', () => setTimeout(() => { location.href = '/unload-away' }))</script>"],
-        @"ask-slow": [read stringByAppendingString:@"<script>addEventListener('beforeunload', () => { const t = Date.now(); while (Date.now() - t < 3000); })</script>"],
-        // A quiet handler next to an edited field: the walk still runs.
-        @"ask-walk": [read stringByAppendingString:@"<input id=f><script>document.getElementById('f').value = 'typed';"
-                      "addEventListener('beforeunload', () => {})</script>"],
-        // A frame added while the page is asked has not been heard from yet.
-        @"ask-newframe": [plain stringByAppendingString:@"<script>addEventListener('beforeunload', () => document.body.appendChild(document.createElement('iframe')))</script>"],
-        // An empty frame runs no ledger. Its parent gives it a warning handler.
-        @"ask-blank": [plain stringByAppendingString:@"<iframe></iframe><script>frames[0].addEventListener('beforeunload', e => e.preventDefault());"
-                       "addEventListener('beforeunload', () => {})</script>"],
-        @"ask-frame": [plain stringByAppendingFormat:frame, @"<body onbeforeunload=\"return 1\">frame"],
         @"consent": read,
         // A followed link changes the address, so its click does not count.
         @"link-hash": [plain stringByAppendingString:@"<a id=lk href='#part' style='position:fixed;left:0;top:60px;width:120px;height:40px'>part</a><p id=part>part</p>"],
@@ -151,9 +132,15 @@ static NSString *UnloadSmokeHTML(NSString *address) {
                     "a.onplaying = () => setTimeout(() => a.pause(), 300); a.play()</script>", unloadSilence()],
         @"download": [read stringByAppendingString:@"<a id=slow download>slow</a>"],
         @"beforeunload": [read stringByAppendingString:@"<script>addEventListener('beforeunload', e => { e.preventDefault(); e.returnValue = ''; })</script>"],
-        @"unload": [read stringByAppendingString:@"<script>window.onunload = () => {}; addEventListener('unload', () => {})</script>"],
-        // A handler removed again still marks the page; asking finds none.
+        @"unload": [read stringByAppendingString:@"<script>window.onunload = () => {}</script>"],
+        // A handler removed again still counts: the page cannot clear the mark.
         @"removed": [read stringByAppendingString:@"<script>const f = () => {}; addEventListener('beforeunload', f); removeEventListener('beforeunload', f)</script>"],
+        // Handlers the browser must never run itself: each notes any call, and
+        // a real navigation leaves a mark in sessionStorage.
+        @"bu-trusted": [read stringByAppendingString:@"<script>addEventListener('beforeunload', e => { window.buCalls = (window.buCalls | 0) + 1; if (e.isTrusted) sessionStorage.setItem('bu', 'trusted') })</script>"],
+        @"bu-once": [read stringByAppendingString:@"<script>addEventListener('beforeunload', () => { window.buCalls = (window.buCalls | 0) + 1; sessionStorage.setItem('bu', 'once') }, {once: true})</script>"],
+        @"bu-inline": [read stringByAppendingString:@"<body onbeforeunload=\"window.buCalls = (window.buCalls | 0) + 1; sessionStorage.setItem('bu', 'inline')\">"],
+        @"bu-mutate": [read stringByAppendingString:@"<script>addEventListener('beforeunload', () => { window.buCalls = (window.buCalls | 0) + 1; document.querySelector('article').remove(); localStorage.setItem('bu', 'x'); sessionStorage.setItem('bu', 'mutate') })</script>"],
         @"opener": [read stringByAppendingString:@"<button id=pop style='position:fixed;left:0;top:60px;width:120px;height:40px'"
                     " onclick=\"window.child = window.open('/unload-child')\">pop</button>"],
         @"child": @"<p>child</p>",
@@ -205,6 +192,20 @@ static void unloadTickUntil(BrowserPage *page, NSString *at, int ticks, dispatch
 }
 
 // Whether every kept page is still the same loaded page.
+// No idle check ran a beforeunload handler. TabDataSmoke checks that one
+// still runs on a real navigation.
+static void unloadHandlersIntact(NSArray<NSString *> *names, NSDictionary *opened, dispatch_block_t done) {
+    if (!names.count) { done(); return; }
+    NSString *name = names.firstObject;
+    NSArray *rest = [names subarrayWithRange:NSMakeRange(1, names.count - 1)];
+    BrowserPage *page = opened[name][1];
+    WKWebView *web = (WKWebView *)page.view;
+    if (pages[@(page.load)] != page || ![web isKindOfClass:WKWebView.class]) { unloadFail(199, [name stringByAppendingString:@" handler page gone"]); return; }
+    [web evaluateJavaScript:@"[window.buCalls === undefined, sessionStorage.getItem('bu'), !!document.querySelector('article')]" completionHandler:^(id v, NSError *e) {
+        if (![v isEqual:@[@YES, NSNull.null, @YES]]) { unloadFail(199, [NSString stringWithFormat:@"%@ handler ran during a check: %@ %@", name, v, e]); return; }
+        unloadHandlersIntact(rest, opened, done);
+    }];
+}
 static NSString *unloadReleased(NSArray<NSString *> *kept, NSDictionary *opened) {
     for (NSString *name in kept) {
         BrowserPage *page = opened[name][1];
@@ -543,27 +544,23 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
         },
     };
     NSArray *names = @[@"read", @"hist-a", @"unplayed", @"webaudio", @"typed", @"focus", @"playing", @"played", @"download",
-                       @"beforeunload", @"unload", @"removed", @"opener", @"edited", @"keys", @"canvas", @"body-attr",
+                       @"beforeunload", @"unload", @"removed", @"bu-trusted", @"bu-once", @"bu-inline", @"bu-mutate", @"opener", @"edited", @"keys", @"canvas", @"body-attr",
                        @"frame-click", @"frame-typed", @"frame-back", @"frame-edited", @"frame-attr", @"shadow-frame", @"closed-shadow", @"detached", @"declarative", @"declarative-video",
                        @"consent", @"link-hash", @"arrows", @"session", @"pdf", @"paused", @"js-link", @"pushstate", @"frame-scroll",
-                       @"ask-quiet", @"ask-return", @"ask-value", @"ask-throw", @"ask-focus", @"ask-edit", @"ask-address", @"ask-navigate",
-                       @"ask-slow", @"ask-blank", @"ask-frame", @"ask-walk", @"ask-newframe",
                        @"tabdata", @"tabdata-moved", @"session-same", @"session-cross", @"session-edit", @"session-big", @"session-total"];
     // Released only because their sessionStorage is held for them.
     NSArray *stored = @[@"session", @"tabdata", @"tabdata-moved", @"session-same"];
-    // Released only because the page, asked, would not warn: an unload
-    // handler alone, handler attributes returning nothing, a removed handler.
-    NSArray *asked = @[@"unload", @"body-attr", @"frame-attr", @"removed", @"ask-quiet"];
-    NSArray *kept = @[@"typed", @"focus", @"playing", @"played", @"download", @"beforeunload", @"opener",
-                      @"edited", @"keys", @"canvas", @"frame-click", @"frame-typed", @"frame-back", @"frame-edited",
-                      @"ask-return", @"ask-value", @"ask-throw", @"ask-focus", @"ask-edit", @"ask-address", @"ask-navigate",
-                      @"ask-slow", @"ask-blank", @"ask-frame", @"ask-walk", @"ask-newframe",
-                      @"session-cross", @"session-edit", @"session-big", @"session-total", @"shadow-frame", @"closed-shadow", @"detached", @"declarative", @"declarative-video",
+    NSArray *handlers = @[@"bu-trusted", @"bu-once", @"bu-inline", @"bu-mutate"];
+    NSArray *kept = @[@"typed", @"focus", @"playing", @"played", @"download", @"beforeunload", @"unload", @"removed",
+                      @"bu-trusted", @"bu-once", @"bu-inline", @"bu-mutate", @"opener",
+                      @"edited", @"keys", @"canvas", @"body-attr", @"frame-click", @"frame-typed", @"frame-back", @"frame-edited",
+                      @"frame-attr", @"session-cross", @"session-edit", @"session-big", @"session-total", @"shadow-frame", @"closed-shadow", @"detached", @"declarative", @"declarative-video",
                       @"consent", @"link-hash", @"arrows", @"pdf", @"paused", @"js-link", @"pushstate", @"frame-scroll"];
     NSDictionary<NSString *, NSNumber *> *bits = @{
         @"read": @0, @"unplayed": @0, @"typed": @(UnloadInput), @"focus": @(UnloadFocus), @"playing": @(UnloadMedia),
         @"played": @(UnloadMedia), @"download": @(UnloadTransfer), @"beforeunload": @(UnloadBeforeUnload),
-        @"unload": @0, @"removed": @(UnloadBeforeUnload), @"opener": @(UnloadRelated),
+        @"unload": @(UnloadBeforeUnload), @"removed": @(UnloadBeforeUnload),
+        @"bu-trusted": @(UnloadBeforeUnload), @"bu-once": @(UnloadBeforeUnload), @"bu-inline": @(UnloadBeforeUnload), @"bu-mutate": @(UnloadBeforeUnload), @"opener": @(UnloadRelated),
         @"edited": @(UnloadEdited), @"keys": @(UnloadKeys), @"canvas": @(UnloadInput), @"body-attr": @(UnloadBeforeUnload),
         @"frame-click": @(UnloadFrameClick), @"frame-typed": @(UnloadInput), @"frame-back": @(UnloadInput),
         @"frame-edited": @(UnloadEdited), @"frame-attr": @(UnloadBeforeUnload), @"shadow-frame": @(UnloadMedia), @"closed-shadow": @(UnloadMedia), @"detached": @(UnloadMedia),
@@ -573,11 +570,6 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
         @"session": @0, @"tabdata": @0, @"tabdata-moved": @0, @"session-same": @0, @"session-total": @0,
         @"session-cross": @(UnloadUnrestorable), @"session-edit": @(UnloadEdited), @"session-big": @(UnloadUnrestorable), @"pdf": @(UnloadUnrestorable), @"paused": @(UnloadMedia),
         @"js-link": @(UnloadClick), @"pushstate": @(UnloadClick), @"frame-scroll": @(UnloadUnrestorable),
-        @"ask-quiet": @(UnloadBeforeUnload), @"ask-return": @(UnloadBeforeUnload), @"ask-value": @(UnloadBeforeUnload),
-        @"ask-throw": @(UnloadBeforeUnload), @"ask-focus": @(UnloadBeforeUnload), @"ask-edit": @(UnloadBeforeUnload),
-        @"ask-address": @(UnloadBeforeUnload), @"ask-navigate": @(UnloadBeforeUnload), @"ask-blank": @(UnloadBeforeUnload),
-        @"ask-frame": @(UnloadBeforeUnload), @"ask-walk": @(UnloadEdited | UnloadBeforeUnload),
-        @"ask-newframe": @(UnloadBeforeUnload),
     };
     unloadOpen(shell, names, steps, opened, ^{
         command([@"new\t" stringByAppendingString:shell.wid]);
@@ -612,9 +604,6 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
             if (pages[@(read.load)] != read || pages[@(hist.load)] != hist || pages[@(unplayed.load)] != unplayed) {
                 unloadFail(177, @"untouched page released while offline"); return;
             }
-            // A frame the host never heard from cannot be asked: as if
-            // ask-blank's frame had not said hello, its warning handler is unseen.
-            [UnloadStateFor(opened[@"ask-blank"][1]).frames removeAllObjects];
             // Online, two probes per tick. The history page is shown and
             // hidden again while its probe runs, so it stays.
             unloadTickUntil(hist, @"800", 40, ^{
@@ -624,20 +613,12 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
             unloadIdle(25, ^{
             unloadWait(^BOOL { return !pages[@(read.load)] && !pages[@(unplayed.load)]; }, 5, 150,
                        @"untouched scripted or unplayed-media page kept at normal pressure", ^{
-            unloadWait(^BOOL {
-                for (NSString *name in asked) { BrowserPage *p = opened[name][1]; if (pages[@(p.load)] == p) return NO; }
-                return YES;
-            }, 8, 190, @"page asked without a warning still loaded", ^{
             for (NSString *name in stored) {
                 BrowserPage *p = opened[name][1];
                 if (pages[@(p.load)] == p) { unloadFail(193, [name stringByAppendingString:@" with tab data kept"]); return; }
                 if (!tabData[@(p.tab)].items.count) { unloadFail(193, [name stringByAppendingString:@" released without its tab data"]); return; }
             }
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-            // A page that said to stay keeps running, and is not asked again soon.
-            UnloadState *refused = UnloadStateFor(opened[@"beforeunload"][1]);
-            if (refused.refusals != 1 || refused.askAfter < UnloadNow() + 1700) { unloadFail(191, @"refusal not backed off"); return; }
-            if ([smokeAsks countForObject:@(((BrowserPage *)opened[@"beforeunload"][1]).load)] != 1) { unloadFail(191, @"beforeunload page not asked once"); return; }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
             if (pages[@(hist.load)] != hist) { unloadFail(176, @"page shown and hidden during its probe was released"); return; }
             NSString *lost = unloadReleased(kept, opened);
             if (lost) { unloadFail(151, [lost stringByAppendingString:@" was released"]); return; }
@@ -647,8 +628,6 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
             unloadIdle(25, ^{
             unloadWait(^BOOL { return !pages[@(hist.load)]; }, 5, 150, @"untouched history page kept at normal pressure", ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-                // Probed again ten minutes on, the refusing page was not asked again.
-                if ([smokeAsks countForObject:@(((BrowserPage *)opened[@"beforeunload"][1]).load)] != 1) { unloadFail(191, @"refusing page asked again during its back-off"); return; }
                 command(@"smoke-clock\t0");
                 NSString *lost = unloadReleased(kept, opened);
                 if (lost) { unloadFail(151, [lost stringByAppendingString:@" was released"]); return; }
@@ -755,6 +734,7 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                     command(@"session-quit-save");
                     if (tabData.count || tabDataBytes) { unloadFail(198, @"tab data held after quit"); return; }
                     tabDataLimit = 4 << 20;
+                    unloadHandlersIntact(handlers, opened, ^{
                         TransferCenter *center = TransferCenter.shared;
                         for (TransferRecord *r in center.records.copy)
                             if (r.state == DownloadActive) [center cancel:r];
@@ -777,12 +757,11 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
                              "typed, focused, edited, key, cancelled arrow, click, canvas, frame click, frame typing (also after Back), frame edit, frame body handler, "
                              "playing, recently played, shadow-root and declarative shadow media, downloading, beforeunload, unload, body handler, removed-handler, "
                              "opener, sessionStorage, paused media, scrolled frame, javascript: link, pushState and PDF pages kept; a followed link is not a click; "
-                             "asked pages released when no handler would warn, kept for a returned string, returnValue, preventDefault, a throw, "
-                             "focus, an edit, a moved address, a navigation, a slow handler, a frame added meanwhile, a warning frame, and asked once per back-off; "
-                             "Retry also after Back keeps the saved list, and clearing history forgets it; page script cannot clear any other veto");
+                             "Retry also after Back keeps the saved list, and clearing history forgets it; page script cannot clear a veto; "
+                             "trusted-only, one-shot, inline and mutating beforeunload handlers kept their pages, never ran during checks");
                         done();
                         });
-                });
+                    });
                 });
             });
                     });

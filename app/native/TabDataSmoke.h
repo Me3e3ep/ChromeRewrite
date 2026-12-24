@@ -64,7 +64,19 @@ static NSData *tdPage(NSString *path) {
         body = @"<!doctype html><title>Restored</title><script>const all = [];"
                 "for (let i = 0; i < sessionStorage.length; i++) { const k = sessionStorage.key(i); all.push([k, sessionStorage.getItem(k)]); }"
                 "window.first = all; if (!all.length) sessionStorage.setItem('fresh', '1');</script><p>Restored</p>";
-    else if ([path hasPrefix:@"/td/guard"])
+    else if ([path hasPrefix:@"/td/bu-"]) {
+        // beforeunload handlers that note any call, and leave a mark in
+        // sessionStorage when a real navigation runs them.
+        NSString *kind = [path substringFromIndex:@"/td/bu-".length];
+        NSString *note = [NSString stringWithFormat:@"window.buCalls = (window.buCalls | 0) + 1; sessionStorage.setItem('bu', '%@')", kind];
+        NSDictionary *handlers = @{
+            @"trusted": @"<script>addEventListener('beforeunload', e => { window.buCalls = (window.buCalls | 0) + 1; if (e.isTrusted) sessionStorage.setItem('bu', 'trusted') })</script>",
+            @"once": [NSString stringWithFormat:@"<script>addEventListener('beforeunload', () => { %@ }, {once: true})</script>", note],
+            @"inline": [NSString stringWithFormat:@"<body onbeforeunload=\"%@\">", note],
+            @"mutate": [NSString stringWithFormat:@"<script>addEventListener('beforeunload', () => { %@; document.querySelector('p').remove() })</script>", note],
+        };
+        body = [NSString stringWithFormat:@"<!doctype html><title>Handler</title><p>Handler</p>%@", handlers[kind] ?: @""];
+    } else if ([path hasPrefix:@"/td/guard"])
         body = [NSString stringWithFormat:@"<!doctype html><title>Guard</title><meta name=\"chromerewrite-seed\" content=\"N\"><script>%@</script>",
                 [path hasSuffix:@"full"] ? @"sessionStorage.setItem('x', '1')" : [path hasSuffix:@"own"] ? @"sessionStorage.setItem('k1', 'part')" : @""];
     else
@@ -87,6 +99,32 @@ static BrowserPage *tdOpen(uint64_t tab, NSString *path, NSArray *entries, NSDat
 static BOOL tdLoaded(BrowserPage *page) {
     WKWebView *web = (WKWebView *)page.view;
     return page && !page.tabDataSeeder && page.finished && [web isKindOfClass:WKWebView.class] && !web.loading;
+}
+// Each handler page reports its handler to the probe, which runs none of
+// them: they stay registered and unused, so the test's own event reaches each
+// once, and the one-shot one only once. (WebKit dispatches no beforeunload on
+// navigation here, as the app shows no leave-page panel.)
+static void tdHandlers(NSArray<NSString *> *kinds, dispatch_block_t next) {
+    if (!kinds.count) { next(); return; }
+    NSString *kind = kinds.firstObject;
+    NSArray *rest = [kinds subarrayWithRange:NSMakeRange(1, kinds.count - 1)];
+    BrowserPage *p = tdOpen(++tdNext, [@"/td/bu-" stringByAppendingString:kind], nil, nil);
+    WKWebView *w = (WKWebView *)p.view;
+    unloadWait(^BOOL { return tdLoaded(p); }, 5, 221, @"handler page", ^{
+        UnloadProbe(p, w, ^BOOL { return YES; }, ^(uint32_t bits, double x, double y, NSArray *e, NSString *o) {
+            if (!(bits & UnloadBeforeUnload)) { unloadFail(221, [kind stringByAppendingString:@" handler not reported"]); return; }
+            [w evaluateJavaScript:@"[window.buCalls === undefined, sessionStorage.getItem('bu')]" completionHandler:^(id v, NSError *err) {
+                if (![v isEqual:@[@YES, NSNull.null]]) { unloadFail(221, [NSString stringWithFormat:@"%@ handler ran during the probe: %@", kind, v]); return; }
+                [w evaluateJavaScript:@"for (let n = 0; n < 2; n++) dispatchEvent(new Event('beforeunload', {cancelable: true})); window.buCalls"
+                    completionHandler:^(id calls, NSError *err2) {
+                        NSNumber *want = [kind isEqual:@"once"] ? @1 : @2;
+                        if (![calls isEqual:want]) { unloadFail(221, [NSString stringWithFormat:@"%@ handler not intact after the probe: %@", kind, calls]); return; }
+                        page_close(p.load);
+                        tdHandlers(rest, next);
+                    }];
+            }];
+        });
+    });
 }
 static NSString *tdList(NSArray<WKBackForwardListItem *> *items) {
     NSMutableArray *paths = [NSMutableArray array];
@@ -236,6 +274,10 @@ static void TabDataSmoke(ShellView *shell, dispatch_block_t done) {
                 next();
             });
         },
+        // The idle probe runs no beforeunload handler: each page reports its
+        // handler, which stays registered and unused. (WebKit dispatches no
+        // beforeunload on navigation here, as the app shows no leave-page panel.)
+        ^(dispatch_block_t next) { tdHandlers(@[@"trusted", @"once", @"inline", @"mutate"], next); },
         // A redirect to another site leaves no extra Back entry.
         ^(dispatch_block_t next) {
             uint64_t tab = ++tdNext;
@@ -476,7 +518,7 @@ static void TabDataSmoke(ShellView *shell, dispatch_block_t done) {
     ];
     tdRun(steps, 0, ^{
         if (tabData.count || tabDataBytes) { unloadFail(216, @"tab data left after the stage"); return; }
-        puts("Tab data checks passed: seen by the first script, confirmed before it is dropped, kept with a Back list, no entry left by a redirect, "
+        puts("Tab data checks passed: seen by the first script, confirmed before it is dropped, kept with a Back list, no beforeunload handler run or used up by the probe, no entry left by a redirect, "
              "navigation (Back then reaching the page), Reload, Stop, Back, Forward and close during a restore, a retry after a script error, stall, crash or crash before the script, a crash reported twice, a slow script waited for, "
              "an error page that keeps the data until Reload, the script's document, origin, empty-storage, retry and quota guards, an IPv6 origin, "
              "and Site Info removal for one site");

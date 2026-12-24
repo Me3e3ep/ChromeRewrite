@@ -1082,8 +1082,6 @@ static void webCertify(BrowserPage *page, uint64_t generation, bool simulate, We
 
 // The smoke test checks which pages an idle tick probed as untouched.
 static NSMutableSet<NSNumber *> *smokeProbed;
-// And which pages were asked.
-static NSCountedSet<NSNumber *> *smokeAsks;
 void web_probe(uint64_t load, bool simulate, bool untouched, WebReady ready) {
     BrowserPage *page = pages[@(load)];
     uint64_t generation = page.generation;
@@ -1114,53 +1112,6 @@ void web_probe(uint64_t load, bool simulate, bool untouched, WebReady ready) {
                     if (untouched) UnloadProbe(page, web, ^BOOL { return canProbe(page, generation); }, certify);
                 }];
         }];
-    }
-}
-
-// Ask the page, for a page whose only veto is a beforeunload handler. The
-// coordinator asks once per release attempt, after every other check passed.
-// Each frame's handlers run on a synthetic cancelable event, so no dialog can
-// appear. The page stays if any handler asks for the warning, throws, moves
-// focus or the address, starts a navigation, if a frame cannot be asked, if
-// no answer comes within two seconds, or if a fresh probe afterwards differs
-// in anything but this veto. Then it goes on running, and the next ask waits.
-void web_ask(uint64_t load, bool simulate, uint32_t signals, WebReady ready) {
-    BrowserPage *page = pages[@(load)];
-    uint64_t generation = page.approvedGeneration;
-    if (!page.approved || !canProbe(page, generation)) return;
-    if (@available(macOS 12.0, *)) {
-        UnloadState *state = UnloadStateFor(page);
-        if (state.asking || UnloadNow() < state.askAfter) return;
-        state.asking = YES;
-        if (smoke) [smokeAsks ?: (smokeAsks = [NSCountedSet set]) addObject:@(load)];
-        WKWebView *web = (WKWebView *)page.view;
-        __block BOOL over = NO;
-        void (^no)(void) = ^{
-            if (over) return;
-            over = YES;
-            UnloadRefused(state);
-        };
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), no);
-        BOOL (^valid)(void) = ^BOOL { return !over && canProbe(page, generation); };
-        [web callAsyncJavaScript:@"return globalThis.unloadAsk?.() ?? null" arguments:nil inFrame:nil
-            inContentWorld:UnloadWorld() completionHandler:^(id value, NSError *error) {
-                if (error || !valid() || ![value isKindOfClass:NSArray.class] || [value count] != 2 ||
-                    ![value[0] isEqual:@0] || ![value[1] isKindOfClass:NSNumber.class] ||
-                    [value[1] doubleValue] > state.frames.count) { no(); return; }
-                UnloadAskEachFrame(web, state.frames.allValues, ^(BOOL quiet) {
-                    if (!quiet || !valid()) { no(); return; }
-                    // A navigation or timer a handler started shows up shortly.
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-                        if (!valid() || web.loading) { no(); return; }
-                        UnloadProbe(page, web, valid, ^(uint32_t bits, double x, double y, NSArray *entries, NSString *origin) {
-                            if (!valid() || (bits & ~UnloadBeforeUnload) != (signals & ~UnloadBeforeUnload)) { no(); return; }
-                            over = YES;
-                            state.asking = NO;
-                            webCertify(page, generation, simulate, ready, bits & ~UnloadBeforeUnload, x, y, entries, origin);
-                        });
-                    });
-                });
-            }];
     }
 }
 

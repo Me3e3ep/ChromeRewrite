@@ -103,13 +103,6 @@ impl Signals {
             ReleaseClass::Untouched
         })
     }
-    /// An untouched page whose only veto is a `beforeunload` handler. The
-    /// host may ask the page, as the last step of a release, whether it would
-    /// show the leave-page warning, and release it as untouched if not.
-    pub fn askable(self) -> bool {
-        self.0 & signal::BEFOREUNLOAD != 0
-            && Signals(self.0 & !signal::BEFOREUNLOAD).class() == Some(ReleaseClass::Untouched)
-    }
 }
 
 /// The system memory-pressure level, as reported by a dispatch source.

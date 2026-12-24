@@ -302,30 +302,3 @@ fn forget_clears_untouched_state() {
     policy.forget(&p);
     assert!(!policy.untouched_urgent_due(&p, time(2000)));
 }
-
-#[test]
-fn only_a_lone_beforeunload_veto_is_askable() {
-    use memory::signal::*;
-    assert!(Signals(ANSWERED | BEFOREUNLOAD).askable());
-    // Every other veto still keeps the page without asking.
-    for other in [
-        INPUT,
-        KEYS,
-        FOCUS,
-        EDITED,
-        MEDIA,
-        UNRESTORABLE,
-        CLICK,
-        1 << 20,
-    ] {
-        assert!(
-            !Signals(ANSWERED | BEFOREUNLOAD | other).askable(),
-            "{other:#x}"
-        );
-    }
-    // No answer, no handler, or a passive page: nothing to ask.
-    assert!(!Signals(BEFOREUNLOAD).askable());
-    assert!(!Signals(ANSWERED).askable());
-    assert!(!Signals(ANSWERED | PASSIVE | BEFOREUNLOAD).askable());
-    assert_eq!(Signals(ANSWERED | BEFOREUNLOAD).class(), None);
-}
