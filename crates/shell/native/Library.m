@@ -204,8 +204,30 @@ static BOOL LibraryPlainDelete(NSEvent *event) {
     return !f || f==NSEventModifierFlagCommand;
 }
 
+// Row menus target the clicked row, which need not be the selected one, and
+// carry its item so that a reload while the menu is open cannot retarget it.
+// The builder returns nil where there is no menu, such as a day heading.
+static NSMenu *libraryRowMenu(NSTableView *table, NSEvent *event, NSMenu *(^build)(NSInteger row)) {
+    NSInteger row=[table rowAtPoint:[table convertPoint:event.locationInWindow fromView:nil]];
+    return row>=0 && build ? build(row) : nil;
+}
+static NSMenuItem *libraryRowItem(NSMenu *menu, NSString *title, id target, SEL action, NSDictionary *item) {
+    NSMenuItem *entry=[menu addItemWithTitle:title action:action keyEquivalent:@""];
+    entry.target=target;
+    entry.representedObject=item;
+    return entry;
+}
+static NSPasteboard *libraryPasteboard;   // Tests set a private one; nil is the clipboard.
+static void libraryCopy(NSString *text) {
+    if (![text isKindOfClass:NSString.class] || !text.length) return;
+    NSPasteboard *board=libraryPasteboard ?: NSPasteboard.generalPasteboard;
+    [board clearContents];
+    [board setString:text forType:NSPasteboardTypeString];
+}
+
 @interface LibraryOutline : NSOutlineView
 @property(nonatomic,copy) void (^onDelete)(void);
+@property(nonatomic,copy) NSMenu *(^rowMenu)(NSInteger row);
 @end
 @implementation LibraryOutline
 -(void)keyDown:(NSEvent *)event {
@@ -213,16 +235,27 @@ static BOOL LibraryPlainDelete(NSEvent *event) {
     if ((c==NSDeleteCharacter || c==NSDeleteFunctionKey || c==NSBackspaceCharacter) && LibraryPlainDelete(event) && self.onDelete) self.onDelete();
     else [super keyDown:event];
 }
+-(NSMenu *)menuForEvent:(NSEvent *)event {
+    // AppKit marks the clicked row only for the view's own menu.
+    self.menu=libraryRowMenu(self,event,self.rowMenu);
+    return self.menu ? [super menuForEvent:event] : nil;
+}
 @end
 
 @interface LibraryTable : NSTableView
 @property(nonatomic,copy) void (^onDelete)(void);
+@property(nonatomic,copy) NSMenu *(^rowMenu)(NSInteger row);
 @end
 @implementation LibraryTable
 -(void)keyDown:(NSEvent *)event {
     unichar c=event.charactersIgnoringModifiers.length ? [event.charactersIgnoringModifiers characterAtIndex:0] : 0;
     if ((c==NSDeleteCharacter || c==NSDeleteFunctionKey || c==NSBackspaceCharacter) && LibraryPlainDelete(event) && self.onDelete) self.onDelete();
     else [super keyDown:event];
+}
+-(NSMenu *)menuForEvent:(NSEvent *)event {
+    // AppKit marks the clicked row only for the view's own menu.
+    self.menu=libraryRowMenu(self,event,self.rowMenu);
+    return self.menu ? [super menuForEvent:event] : nil;
 }
 @end
 
@@ -342,6 +375,7 @@ static LibraryManager *manager;
     [self.outline setDraggingSourceOperationMask:NSDragOperationMove forLocal:YES];
     __weak LibraryManager *weak=self;
     self.outline.onDelete=^{ [weak deleteSelection:nil]; };
+    self.outline.rowMenu=^NSMenu *(NSInteger row) { return [weak menuForItem:[weak.outline itemAtRow:row]]; };
     [root addSubview:libraryScroll(self.outline,NSMakeRect(12,34,w-24,h-82))];
     self.status=libraryLabel(@"",NSMakeRect(14,9,w-28,18));
     self.status.textColor=NSColor.secondaryLabelColor;
@@ -477,6 +511,35 @@ static LibraryManager *manager;
 }
 
 // Actions
+-(NSMenu *)menuForItem:(NSDictionary *)item {
+    if (!item) return nil;
+    NSMenu *menu=[NSMenu new];
+    menu.autoenablesItems=NO;
+    if (item[@"url"]) {
+        libraryRowItem(menu,@"Open in New Tab",self,@selector(openRow:),item).enabled=libraryOpener!=nil;
+        [menu addItem:NSMenuItem.separatorItem];
+        libraryRowItem(menu,@"Edit…",self,@selector(editRow:),item);
+        libraryRowItem(menu,@"Copy URL",self,@selector(copyRow:),item);
+    } else libraryRowItem(menu,@"Rename…",self,@selector(editRow:),item);
+    [menu addItem:NSMenuItem.separatorItem];
+    libraryRowItem(menu,@"Delete",self,@selector(deleteRow:),item);
+    return menu;
+}
+-(void)openRow:(NSMenuItem *)sender { if (libraryOpener) libraryOpener(sender.representedObject[@"url"]); }
+-(void)copyRow:(NSMenuItem *)sender { libraryCopy(sender.representedObject[@"url"]); }
+-(void)editRow:(NSMenuItem *)sender { [self editItem:sender.representedObject]; }
+-(void)deleteRow:(NSMenuItem *)sender { [self deleteItem:sender.representedObject]; }
+// Search results list folders without their contents. Editing and deleting
+// need the real node, so that deleting a folder counts what is inside it.
+-(NSDictionary *)nodeFor:(NSDictionary *)item {
+    NSMutableArray *stack=[NSMutableArray arrayWithArray:self.roots ?: @[]];
+    while (item && stack.count) {
+        NSDictionary *n=stack.lastObject; [stack removeLastObject];
+        if ([n[@"id"] isEqual:item[@"id"]]) return n;
+        if (isFolder(n)) [stack addObjectsFromArray:n[@"children"]];
+    }
+    return item;
+}
 -(void)open:(id)sender {
     NSDictionary *item=self.outline.clickedRow>=0 ? [self.outline itemAtRow:self.outline.clickedRow] : self.selection;
     if (!item) return;
@@ -514,8 +577,9 @@ static LibraryManager *manager;
     if (!name.length) return;
     if (!libraryFailed(LibraryRequest(@{@"op":@"add-folder",@"title":name,@"parent":parent ?: NSNull.null}))) [self reload];
 }
--(void)edit:(id)sender {
-    NSDictionary *item=self.selection;
+-(void)edit:(id)sender { [self editItem:self.selection]; }
+-(void)editItem:(NSDictionary *)item {
+    item=[self nodeFor:item];
     if (!item) return;
     NSString *url=item[@"url"];
     NSString *name=[self askName:@"Save" message:isFolder(item) ? @"Edit folder" : @"Edit bookmark" name:nodeTitle(item) url:url ? &url : NULL];
@@ -524,8 +588,9 @@ static LibraryManager *manager;
     if (url) req[@"url"]=url;
     if (!libraryFailed(LibraryRequest(req))) [self reload];
 }
--(void)deleteSelection:(id)sender {
-    NSDictionary *item=self.selection;
+-(void)deleteSelection:(id)sender { [self deleteItem:self.selection]; }
+-(void)deleteItem:(NSDictionary *)item {
+    item=[self nodeFor:item];
     if (!item) return;
     NSUInteger count=0;
     NSMutableArray *stack=[NSMutableArray arrayWithArray:isFolder(item) ? item[@"children"] ?: @[] : @[]];
@@ -565,11 +630,55 @@ NSWindow *LibraryShowManager(void) {
 @property(nonatomic,strong) NSTextField *status;
 @property(nonatomic,strong) NSButton *deleteButton, *siteButton;
 @property(nonatomic,copy) NSArray *entries;
+// `dates` formats the time on a row; day headings share its locale and zone.
 @property(nonatomic,strong) NSDateFormatter *dates;
+// Table rows are the entries plus one heading before each day's first visit.
+// Only the headings' row numbers and titles are kept.
+@property(nonatomic,copy) NSIndexSet *headings;
+@property(nonatomic,copy) NSArray<NSString *> *days;
+@property(nonatomic,strong) NSDate *now;   // Set by tests; nil is the clock.
+@property(nonatomic,strong) id dayObserver;
 @end
 
 static LibraryHistory *history;
 static const NSUInteger HistoryRows=1000;
+static const NSUInteger HistoryScan=5000;   // The most one library reply holds.
+
+// As Delete Site and Chrome's host: search match: a site and its subdomains.
+static BOOL hostWithin(NSString *host, NSString *site) {
+    if (![host isKindOfClass:NSString.class] || !site.length) return NO;
+    return [host isEqual:site] || [host hasSuffix:[@"." stringByAppendingString:site]];
+}
+static NSArray *historyWithin(NSArray *entries, NSString *site) {
+    return [entries objectsAtIndexes:[entries indexesOfObjectsPassingTest:^BOOL(NSDictionary *e, NSUInteger i, BOOL *stop) { return hostWithin(e[@"host"],site); }]];
+}
+// The site in a lone host: term, which More from This Site searches for.
+static NSString *historySite(NSString *query) {
+    query=[query stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].lowercaseString;
+    if (![query hasPrefix:@"host:"] || [query containsString:@" "]) return nil;
+    NSString *site=[query substringFromIndex:5];
+    return site.length ? site : nil;
+}
+// Whether any visit to the site or a subdomain is left. The library matches
+// text anywhere in a title or address, so a small reply is tried first. If
+// even the largest one cannot settle it, the site counts as still visited.
+static BOOL historyHasSite(NSString *site) {
+    for (NSNumber *limit in @[@50,@(HistoryScan)]) {
+        NSArray *entries=LibraryRequest(@{@"op":@"history",@"query":site,@"limit":limit})[@"entries"];
+        if (![entries isKindOfClass:NSArray.class] || historyWithin(entries,site).count) return YES;
+        if (entries.count<limit.unsignedIntegerValue) return NO;
+    }
+    return YES;
+}
+// Each check reads the whole history, so a large delete spreads them over run
+// loop turns to keep the window responsive.
+static void historyForget(NSArray<NSString *> *sites) {
+    if (!sites.count || !libraryHistoryCleared) return;
+    if (!historyHasSite(sites[0])) libraryHistoryCleared(sites[0]);
+    if (sites.count>1) dispatch_async(dispatch_get_main_queue(), ^{
+        historyForget([sites subarrayWithRange:NSMakeRange(1,sites.count-1)]);
+    });
+}
 
 @implementation LibraryHistory
 -(instancetype)init {
@@ -577,9 +686,8 @@ static const NSUInteger HistoryRows=1000;
     self.window=libraryWindow(@"History",NSMakeSize(820,540),@"LibraryHistory");
     self.window.delegate=self;
     self.dates=[NSDateFormatter new];
-    self.dates.dateStyle=NSDateFormatterMediumStyle;
+    self.dates.dateStyle=NSDateFormatterNoStyle;
     self.dates.timeStyle=NSDateFormatterShortStyle;
-    self.dates.doesRelativeDateFormatting=YES;
     NSView *root=self.window.contentView;
     CGFloat w=NSWidth(root.bounds), h=NSHeight(root.bounds);
     self.search=[[NSSearchField alloc] initWithFrame:NSMakeRect(12,h-38,280,26)];
@@ -601,8 +709,8 @@ static const NSUInteger HistoryRows=1000;
         if ([spec[1] isEqual:@"deleteSite:"]) self.siteButton=b;
     }
     self.table=[[LibraryTable alloc] initWithFrame:NSZeroRect];
-    [self.table addTableColumn:libraryColumn(@"time",@"Visited",170)];
-    [self.table addTableColumn:libraryColumn(@"title",@"Title",380)];
+    [self.table addTableColumn:libraryColumn(@"time",@"Time",90)];
+    [self.table addTableColumn:libraryColumn(@"title",@"Title",440)];
     [self.table addTableColumn:libraryColumn(@"host",@"Site",220)];
     self.table.dataSource=self;
     self.table.delegate=self;
@@ -612,6 +720,11 @@ static const NSUInteger HistoryRows=1000;
     self.table.doubleAction=@selector(open:);
     __weak LibraryHistory *weak=self;
     self.table.onDelete=^{ [weak deleteSelected:nil]; };
+    self.table.rowMenu=^NSMenu *(NSInteger row) { return [weak menuForEntry:[weak entryAtRow:row]]; };
+    self.table.floatsGroupRows=NO;   // Headings scroll with their visits, as in Chrome.
+    // The system posts this once at midnight, so "Today" stays right in an open window.
+    self.dayObserver=[NSNotificationCenter.defaultCenter addObserverForName:NSCalendarDayChangedNotification object:nil
+        queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) { [weak reload]; }];
     [root addSubview:libraryScroll(self.table,NSMakeRect(12,34,w-24,h-82))];
     self.status=libraryLabel(@"",NSMakeRect(14,9,w-28,18));
     self.status.textColor=NSColor.secondaryLabelColor;
@@ -620,13 +733,82 @@ static const NSUInteger HistoryRows=1000;
     [self reload];
     return self;
 }
+// Chrome's heading: "Today - Tuesday, December 23, 2025", with the relative
+// word for today and yesterday only. The system supplies words and formats.
+-(void)groupByDay {
+    NSCalendar *calendar=[NSCalendar.currentCalendar copy];
+    calendar.timeZone=self.dates.timeZone;
+    NSDateFormatter *full=[NSDateFormatter new], *relative=[NSDateFormatter new];
+    for (NSDateFormatter *f in @[full,relative]) {
+        f.locale=self.dates.locale;
+        f.timeZone=self.dates.timeZone;
+        f.dateStyle=NSDateFormatterFullStyle;
+        f.timeStyle=NSDateFormatterNoStyle;
+        f.formattingContext=NSFormattingContextBeginningOfSentence;
+    }
+    relative.doesRelativeDateFormatting=YES;
+    NSDate *today=[calendar startOfDayForDate:self.now ?: NSDate.date];
+    NSDate *yesterday=[calendar dateByAddingUnit:NSCalendarUnitDay value:-1 toDate:today options:0];
+    NSMutableIndexSet *headings=[NSMutableIndexSet indexSet];
+    NSMutableArray *days=[NSMutableArray array];
+    NSTimeInterval start=0, end=0;
+    NSUInteger i=0;
+    for (NSDictionary *e in self.entries) {
+        NSTimeInterval time=[e[@"time_us"] doubleValue]/1e6;
+        if (!days.count || time<start || time>=end) {
+            NSDate *day=nil;
+            NSTimeInterval length=0;
+            [calendar rangeOfUnit:NSCalendarUnitDay startDate:&day interval:&length forDate:[NSDate dateWithTimeIntervalSince1970:time]];
+            start=day.timeIntervalSince1970; end=start+length;
+            NSString *title=[full stringFromDate:day];
+            // The relative words come from the real clock, whatever day it is.
+            NSInteger back=[day isEqual:today] ? 0 : [day isEqual:yesterday] ? 1 : -1;
+            if (back>=0) title=[NSString stringWithFormat:@"%@ - %@",
+                [relative stringFromDate:[calendar dateByAddingUnit:NSCalendarUnitDay value:-back toDate:NSDate.date options:0]],title];
+            [headings addIndex:i+days.count];
+            [days addObject:title];
+        }
+        i++;
+    }
+    self.headings=headings;
+    self.days=days;
+}
+// Nil for a day heading or no row.
+-(NSDictionary *)entryAtRow:(NSInteger)row {
+    if (row<0 || [self.headings containsIndex:row]) return nil;
+    NSUInteger i=row-[self.headings countOfIndexesInRange:NSMakeRange(0,row)];
+    return i<self.entries.count ? self.entries[i] : nil;
+}
+-(NSArray<NSDictionary *> *)selectedEntries {
+    NSMutableArray *out=[NSMutableArray array];
+    [self.table.selectedRowIndexes enumerateIndexesUsingBlock:^(NSUInteger row, BOOL *stop) {
+        NSDictionary *e=[self entryAtRow:row];
+        if (e) [out addObject:e];
+    }];
+    return out;
+}
 -(void)reload {
-    NSDictionary *reply=LibraryRequest(@{@"op":@"history",@"query":self.search.stringValue ?: @"",@"limit":@(HistoryRows)});
+    NSString *query=self.search.stringValue ?: @"", *site=historySite(query);
+    NSDictionary *reply=LibraryRequest(@{@"op":@"history",@"query":site ?: query,@"limit":@(site ? HistoryScan : HistoryRows)});
     if (reply[@"error"]) { self.status.stringValue=reply[@"error"]; return; }
-    NSSet *selected=[NSSet setWithArray:[[self.entries objectsAtIndexes:self.table.selectedRowIndexes] valueForKey:@"id"] ?: @[]];
-    self.entries=reply[@"entries"];
+    NSSet *selected=[NSSet setWithArray:[self.selectedEntries valueForKey:@"id"]];
+    NSArray *entries=reply[@"entries"];
+    if (site) {
+        entries=historyWithin(entries,site);
+        if (entries.count>HistoryRows) entries=[entries subarrayWithRange:NSMakeRange(0,HistoryRows)];
+    }
+    self.entries=entries;
+    [self groupByDay];
     [self.table reloadData];
-    NSIndexSet *keep=[self.entries indexesOfObjectsPassingTest:^BOOL(NSDictionary *e, NSUInteger i, BOOL *stop) { return [selected containsObject:e[@"id"]]; }];
+    NSMutableIndexSet *keep=[NSMutableIndexSet indexSet];
+    if (selected.count) {
+        NSUInteger row=0;
+        for (NSDictionary *e in self.entries) {
+            if ([self.headings containsIndex:row]) row++;
+            if ([selected containsObject:e[@"id"]]) [keep addIndex:row];
+            row++;
+        }
+    }
     [self.table selectRowIndexes:keep byExtendingSelection:NO];
     NSUInteger n=self.entries.count;
     if (!n) self.status.stringValue=self.search.stringValue.length ? @"No matching visits." : @"No history.";
@@ -635,42 +817,85 @@ static const NSUInteger HistoryRows=1000;
     [self updateButtons];
 }
 -(void)updateButtons {
-    self.deleteButton.enabled=self.table.selectedRowIndexes.count>0;
-    self.siteButton.enabled=self.table.selectedRowIndexes.count>0;
+    self.deleteButton.enabled=self.siteButton.enabled=self.table.selectedRowIndexes.count>0;
 }
 -(void)controlTextDidChange:(NSNotification *)notification { [self reload]; }
 -(void)tableViewSelectionDidChange:(NSNotification *)notification { [self updateButtons]; }
--(NSInteger)numberOfRowsInTableView:(NSTableView *)view { return self.entries.count; }
+-(NSInteger)numberOfRowsInTableView:(NSTableView *)view { return self.entries.count+self.headings.count; }
+-(BOOL)tableView:(NSTableView *)view isGroupRow:(NSInteger)row { return [self.headings containsIndex:row]; }
+-(BOOL)tableView:(NSTableView *)view shouldSelectRow:(NSInteger)row { return ![self.headings containsIndex:row]; }
 -(NSView *)tableView:(NSTableView *)view viewForTableColumn:(NSTableColumn *)column row:(NSInteger)row {
-    NSDictionary *e=self.entries[row];
+    NSDictionary *e=[self entryAtRow:row];
+    if (!e) {
+        NSUInteger day=[self.headings countOfIndexesInRange:NSMakeRange(0,row)];
+        NSTableCellView *cell=libraryCell(view,@"day",day<self.days.count ? self.days[day] : @"",nil,NO);
+        cell.textField.font=[NSFont boldSystemFontOfSize:NSFont.systemFontSize];
+        return cell;
+    }
     if ([column.identifier isEqual:@"time"]) {
         NSDate *date=[NSDate dateWithTimeIntervalSince1970:[e[@"time_us"] doubleValue]/1e6];
         return libraryCell(view,@"time",[self.dates stringFromDate:date],nil,YES);
     }
     if ([column.identifier isEqual:@"host"]) return libraryCell(view,@"host",e[@"host"],nil,YES);
     NSString *title=[e[@"title"] length] ? e[@"title"] : e[@"url"];
-    return libraryCell(view,@"title",title,[NSImage imageWithSystemSymbolName:@"globe" accessibilityDescription:nil],NO);
-}
--(NSString *)tableView:(NSTableView *)view toolTipForCell:(NSCell *)cell rect:(NSRectPointer)rect tableColumn:(NSTableColumn *)column row:(NSInteger)row mouseLocation:(NSPoint)point {
-    return self.entries[row][@"url"];
+    NSTableCellView *cell=libraryCell(view,@"title",title,[NSImage imageWithSystemSymbolName:@"globe" accessibilityDescription:nil],NO);
+    cell.toolTip=e[@"url"];
+    return cell;
 }
 -(void)open:(id)sender {
-    NSInteger row=self.table.clickedRow;
-    if (row>=0 && libraryOpener) libraryOpener(self.entries[row][@"url"]);
+    NSDictionary *e=[self entryAtRow:self.table.clickedRow];
+    if (e && libraryOpener) libraryOpener(e[@"url"]);
 }
+-(NSMenu *)menuForEntry:(NSDictionary *)entry {
+    if (!entry) return nil;
+    NSMenu *menu=[NSMenu new];
+    menu.autoenablesItems=NO;
+    libraryRowItem(menu,@"Open in New Tab",self,@selector(openRow:),entry).enabled=libraryOpener!=nil;
+    libraryRowItem(menu,@"Copy Link",self,@selector(copyRow:),entry);
+    [menu addItem:NSMenuItem.separatorItem];
+    // Chrome hides this when the list already shows just that site. A local
+    // file has no site.
+    NSString *host=entry[@"host"];
+    if (host.length && ![historySite(self.search.stringValue) isEqual:host])
+        libraryRowItem(menu,@"More from This Site",self,@selector(moreFromSite:),entry);
+    libraryRowItem(menu,@"Remove from History",self,@selector(removeRow:),entry);
+    return menu;
+}
+-(void)openRow:(NSMenuItem *)sender { if (libraryOpener) libraryOpener(sender.representedObject[@"url"]); }
+-(void)copyRow:(NSMenuItem *)sender { libraryCopy(sender.representedObject[@"url"]); }
+-(void)moreFromSite:(NSMenuItem *)sender {
+    self.search.stringValue=[@"host:" stringByAppendingString:sender.representedObject[@"host"]];
+    [self reload];
+    [self.table scrollRowToVisible:0];
+}
+// The clicked visit only, even inside a larger selection, as in Chrome.
+-(void)removeRow:(NSMenuItem *)sender { [self deleteEntries:@[sender.representedObject]]; }
 -(void)deleteSelected:(id)sender {
-    NSArray *ids=[[self.entries objectsAtIndexes:self.table.selectedRowIndexes] valueForKey:@"id"];
-    if (!ids.count) return;
-    if (ids.count>1 && !libraryConfirm([NSString stringWithFormat:@"Delete %lu selected visits?",(unsigned long)ids.count],@"This cannot be undone.",@"Delete")) return;
-    NSDictionary *reply=LibraryRequest(@{@"op":@"history-delete",@"ids":ids});
+    NSArray *entries=self.selectedEntries;
+    if (!entries.count) return;
+    if (entries.count>1 && !libraryConfirm([NSString stringWithFormat:@"Delete %lu selected visits?",(unsigned long)entries.count],@"This cannot be undone.",@"Delete")) return;
+    [self deleteEntries:entries];
+}
+-(void)deleteEntries:(NSArray *)entries {
+    NSDictionary *reply=LibraryRequest(@{@"op":@"history-delete",@"ids":[entries valueForKey:@"id"]});
     if (libraryFailed(reply)) return;
     [self reload];
+    [self forgetSitesOf:entries];
     self.status.stringValue=[NSString stringWithFormat:@"Deleted %@ %@.",reply[@"deleted"],[reply[@"deleted"] integerValue]==1 ? @"visit" : @"visits"];
 }
+// A site whose last visit went leaves no per-site state behind. The host
+// forgets subdomains too, so a site with visited subdomains is kept.
+-(void)forgetSitesOf:(NSArray *)deleted {
+    NSMutableSet *sites=[NSMutableSet setWithArray:[deleted valueForKey:@"host"]];
+    [sites removeObject:@""];
+    // Visits still listed answer for most sites without a request.
+    [sites minusSet:[NSSet setWithArray:[self.entries valueForKey:@"host"]]];
+    historyForget(sites.allObjects);
+}
 -(void)deleteSite:(id)sender {
-    NSInteger row=self.table.selectedRow;
-    if (row<0) return;
-    NSString *host=self.entries[row][@"host"];
+    NSDictionary *entry=[self entryAtRow:self.table.selectedRow];
+    if (!entry) return;
+    NSString *host=entry[@"host"];
     if ([host hasPrefix:@"www."]) host=[host substringFromIndex:4];
     if (!host.length) { libraryNotice(@"This visit has no site to delete."); return; }
     if (!libraryConfirm([NSString stringWithFormat:@"Delete all history from %@?",host],@"Visits to its subdomains are deleted too. This cannot be undone.",@"Delete")) return;
@@ -681,7 +906,10 @@ static const NSUInteger HistoryRows=1000;
     self.status.stringValue=[NSString stringWithFormat:@"Deleted %@ visits from %@.",reply[@"deleted"],host];
 }
 -(void)clearData:(id)sender { LibraryShowClearData(); }
--(void)windowWillClose:(NSNotification *)notification { if (history==self) history=nil; }
+-(void)windowWillClose:(NSNotification *)notification {
+    [NSNotificationCenter.defaultCenter removeObserver:self.dayObserver];
+    if (history==self) history=nil;
+}
 @end
 
 NSWindow *LibraryShowHistory(void) {
