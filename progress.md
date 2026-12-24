@@ -33,6 +33,10 @@ Our goal is to use less memory than Chrome during study sessions while keeping f
 | Google apps and account menu chat | [Account research](research/google-account-profile.md) and navigation tests complete | Live chooser verification requires an authorized test environment. No separate browser sign-in is planned. |
 | ChromeRewrite independent reviews | Reviewed the combined transfers, address history and library UI changes and regression fixes. | See the integration checks below. |
 | Main chat | Coordinates workers and integration | Track review findings, resolve blockers and handle approved merges and pushes to main. |
+| Secondary main chat · Claude orchestrator | The user gave this session permission to merge to main after review. It merges in its own worktree and leaves the main checkout alone. | Run `git fetch` and check this table before merging. The two main chats cannot message each other. |
+| Claude Chrome matching | Merged the history and bookmark windows (`c069fdd`), address bar and new tab page (`19d94a2`) and engine stage one (`76c3da4`). | 136 workspace tests, formatting, Clippy and browser smoke passed on the combined tree. Physical input, input methods and VoiceOver remain unverified. |
+| Claude tab strip · follows Chrome matching | Assigned `Shell.m` tab strip, tab menu, pinned tab display and the known flaky `native_tab_state` test. | Review before merging. |
+| Claude engine stage two · `claude/chrome-engine-be6f70` | Site icons, the Back/Forward list and PDF titles are merged but not connected to the app. The user approved `app/` changes for these. | Waits for `claude/web-unload` to finish with `Browser.m`, `macos.rs` and `services.rs`. Tab mute is left out because WebKit has no public call for it. |
 
 Keep the generic avatar. The research found no supported way to reliably identify the active Google website account from WebKit. A separately authorized browser profile could show a different account. Keep personal data out of previews and logs.
 
