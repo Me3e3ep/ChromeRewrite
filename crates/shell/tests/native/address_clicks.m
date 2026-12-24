@@ -18,6 +18,9 @@
 
 static NSString *const kURL=@"https://example.org/alpha/beta/gamma";
 static NSString *const kNext=@"https://example.net/next/page";
+// How an unfocused field shows them.
+static NSString *const kShortURL=@"example.org/alpha/beta/gamma";
+static NSString *const kShortNext=@"example.net/next/page";
 static NSWindow *window;
 static ShellView *shell;
 static NSUInteger menus;
@@ -124,7 +127,7 @@ int main(void) {
     [window makeKeyAndOrderFront:nil];
     blur();
     assert([shell.address isKindOfClass:AddressField.class]);
-    assert([shell.address.stringValue isEqual:kURL]);
+    assert([shell.address.stringValue isEqual:kShortURL]);
 
     // 1. The first click selects everything, and the selection survives mouse-up
     // and the run loop afterwards.
@@ -155,6 +158,17 @@ int main(void) {
     assert(dragged.length>0 && dragged.length<kURL.length);
     drain();
     assert(NSEqualRanges(selection(),dragged));
+    // It holds the characters that were under the pointer in the short form.
+    NSString *picked=[kURL substringWithRange:dragged];
+    assert([kShortURL containsString:picked] && dragged.location>=8+3 && [[@"example.org/alpha" substringFromIndex:3] containsString:[picked substringToIndex:3]]);
+    // From the very start of a host it takes the hidden scheme too.
+    blur();
+    press(1,150,1);
+    assert(selection().location==0 && selection().length>8+11);
+    // A double-click from unfocused selects the word first pointed at.
+    blur();
+    click(40); press(40,40,2);
+    assert([[kURL substringWithRange:selection()] hasPrefix:@"example"]);
     // Dragging away and releasing exactly at the press point is still a drag:
     // it leaves a caret, not everything selected.
     blur();
@@ -183,7 +197,7 @@ int main(void) {
     [editor() setSelectedRange:NSMakeRange(kURL.length,0)];
     type(@" notes");
     blur();
-    assert([shell.address.stringValue isEqual:kURL]);
+    assert([shell.address.stringValue isEqual:kShortURL]);
     [window makeFirstResponder:shell.address];
     assert([editor().string isEqual:[kURL stringByAppendingString:@" notes"]] && allSelected());
     type(@"newer unsent text");
@@ -196,7 +210,7 @@ int main(void) {
     // 5. A navigation while unfocused re-arms select-all on the next click.
     blur();
     show(@"Next",kNext);
-    assert([shell.address.stringValue isEqual:kNext]);
+    assert([shell.address.stringValue isEqual:kShortNext]);
     click(40);
     assert(allSelected() && [editor().string isEqual:kNext]);
     puts("a URL update while unfocused re-arms select-all");
@@ -253,7 +267,8 @@ int main(void) {
     click(40);
     assert(allSelected());
     type(@"exam");
-    assert([editor().string isEqual:@"exam"]);
+    // The rest of a known host is selected after the typed text.
+    assert([editor().string isEqual:@"example.com"] && NSEqualRanges(selection(),NSMakeRange(4,7)));
     assert(shell.suggestions.count);
     escape();
     assert(!shell.suggestions.count && [editor().string isEqual:@"exam"]);
@@ -266,7 +281,7 @@ int main(void) {
     type(@" draft");
     NSString *draft=editor().string;
     blur();
-    assert([shell.address.stringValue isEqual:kURL]);
+    assert([shell.address.stringValue isEqual:kShortURL]);
     click(40);
     assert([editor().string isEqual:draft] && allSelected());
     type(@"x");
@@ -281,7 +296,7 @@ int main(void) {
     type(@"example.org/file.zip");
     [shell navigate:nil];
     blur();
-    assert(!shell.addressDrafts[@"1"] && [shell.address.stringValue isEqual:kURL]);
+    assert(!shell.addressDrafts[@"1"] && [shell.address.stringValue isEqual:kShortURL]);
     click(40);
     assert([editor().string isEqual:kURL] && allSelected());
     puts("a submitted address does not return as a draft");

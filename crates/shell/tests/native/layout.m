@@ -64,9 +64,9 @@ static void checkToolbar(void) {
                             @"https://maps.google.com",@"https://drive.google.com"];
     [page layoutSubtreeIfNeeded];
     for (NSUInteger i=0;i<destinations.count;i++) {
-        NSButton *link=(NSButton *)[page viewWithTag:100+i];
-        assert(link.image && !link.hidden && link.imagePosition==NSImageAbove);
-        assert(NSContainsRect(page.bounds,link.frame));
+        ShortcutTile *link=(ShortcutTile *)[page viewWithTag:100+i];
+        assert(link.icon && !link.hidden && link.shortcutName.length);
+        assert(NSContainsRect(page.bounds,[link convertRect:link.bounds toView:page]));
         [link performClick:nil];
         NSString *expected=[@"nav\t1\t1\t" stringByAppendingString:encode(destinations[i])];
         assert([lastCommand isEqual:expected]);
@@ -172,8 +172,10 @@ int main(void) {
         for (NSNumber *width in @[@440,@1470]) {
             ShellView *shell=[[ShellView alloc] initWithFrame:NSMakeRect(0,0,width.doubleValue,850)];
             [shell layout];
+            [shell apply:@[@"S",@"1",@"1",[NSString stringWithFormat:@"1|%@|%@||",encode(@"Example"),encode(@"https://example.org/")]]];
+            [shell layout];
             NSView *star=[shell viewWithTag:31];
-            assert(star && !NSIntersectsRect(star.frame,shell.address.frame));
+            assert(star && !star.hidden && !NSIntersectsRect(star.frame,shell.address.frame));
             assert(NSContainsRect(shell.addressPill,star.frame));
             assert(NSMinX([shell viewWithTag:33].frame)-NSMaxX(shell.addressPill)>=10);
             NSButton *groups=(NSButton *)[shell viewWithTag:35];
@@ -383,7 +385,7 @@ int main(void) {
                 if (!v.hidden) assert(NSContainsRect(page.bounds,v.frame));
             }
             NSArray *tiles=page.shortcutDocument.subviews;
-            assert(tiles.count>=2 && page.shortcutScroll.hidden == (page.logoTop<379));
+            assert(tiles.count>=2 && page.shortcutScroll.hidden == (NSMinY(page.searchRect)-16<120));
             assert(!NSIsEmptyRect([tiles[0] frame]) && !NSIntersectsRect([tiles[0] frame],[tiles[1] frame]));
         }
     }

@@ -16,6 +16,8 @@ Drag insertion indices exclude the dragged tab in the same window. The native in
 
 The toolbar Downloads button calls the handler installed with `ShellSetDownloadsHandler` and falls back to opening `~/Downloads`. `DownloadList` renders host-owned `DownloadItem`s with progress, Cancel, Open and Show in Finder, and never deletes files. Set `downloadsActive` on each window while a transfer runs. Run the native test with `clang -fobjc-arc -fblocks -framework AppKit crates/shell/tests/native/downloads.m -o /tmp/shell-downloads && /tmp/shell-downloads`.
 
+`Omnibox.h` holds the rules for shortening and completing addresses, and `AddressField.h` the field and its editor. Read a committed address from the snapshot or `fullURL`, not from `stringValue`, which holds the short form while the field is unfocused. Time typing and memory with `cargo test -p shell --test native native_address_bench -- --ignored --nocapture`.
+
 Address suggestions use the current window's in-memory search submissions and
 the app's local recent visits and bookmarks. Search submissions are bounded to
 20 entries and disappear with the window. The app currently has no history

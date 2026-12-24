@@ -104,6 +104,10 @@ Bare public domains with a known suffix try HTTPS first. A bare host without cre
 
 Type `?` to force a search. Ordinary words and phrases go to Google. The address bar treats `user:password@host` as a sensitive address and uses HTTPS when the scheme is omitted. Explicit HTTP is unencrypted. Avoid putting passwords in URLs.
 
+While you are not editing it, the address bar leaves out `https://`, a trivial `www.` and a lone trailing slash, so `https://www.github.com/` reads `github.com`. Clicking it, ⌘L and copying use the whole address. Unlike Chrome, it never shortens an address with `http://`, a user name or password, a port, or a punycode or non-ASCII host.
+
+As you type at the end of the text, the rest of a recently visited or bookmarked `https` host appears selected, then the rest of its path once you type past the host. The first suggestion always names what Return opens. Deleting, pasting, Undo, input-method composition and typing before the end never complete anything. `crates/shell/tests/native/address_display.m` checks this with synthetic hosts, along with the suggestion rows, new tab page and bookmarks bar in Light and Dark at 440, 640 and 1100 points. Real input methods and VoiceOver need a manual check.
+
 HTTP pages show a grey "Not secure" chip, and certificate errors show a red one. The Find bar shows Chrome's "n/m" match count, matching letters as WebKit does, and each tab keeps its own Find bar. The text it counts is kept for at most 2 seconds and is dropped when Find closes.
 
 The list of known top-level domains in `crates/shell/native/KnownTLDs.h` comes from the Public Suffix List, which is under the Mozilla Public License 2.0. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for its version and terms.

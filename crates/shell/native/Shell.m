@@ -31,6 +31,7 @@ static void emit(NSArray *a) {
 #import "SiteIcons.h"
 #import "Theme.h"
 #import "TypedInput.h"
+#import "Omnibox.h"
 static ShellDownloadsHandler downloadsHandler;
 void ShellSetDownloadsHandler(ShellDownloadsHandler handler) { downloadsHandler=handler; }
 static NSColor *shade(CGFloat r, CGFloat g, CGFloat b) {
@@ -113,6 +114,7 @@ static NSImage *siteIcon(NSURL *url) {
     });
     return icons[host];
 }
+#import "BookmarkCell.h"
 @interface BookmarkButton : NSButton
 @property(nonatomic,strong) id payload;
 @end
@@ -606,7 +608,7 @@ static NSString *const ShortcutsChanged=@"ShellShortcutsChanged";
     return MIN(h-36,MAX(176,h*0.804));
 }
 -(NSRect)searchRect {
-    CGFloat w=self.bounds.size.width, width=MIN(746,MAX(80,w-48));
+    CGFloat w=self.bounds.size.width, width=ShellSearchBoxWidth(w);
     return NSMakeRect((w-width)/2,MAX(4,self.logoTop-176),width,56);
 }
 -(void)drawRect:(NSRect)dirty {
@@ -630,13 +632,12 @@ static NSString *const ShortcutsChanged=@"ShellShortcutsChanged";
 -(void)layout {
     [super layout];
     NSRect pill=self.searchRect;
-    CGFloat top=self.logoTop, w=self.bounds.size.width;
+    CGFloat w=self.bounds.size.width;
     for (NSView *v in self.subviews) {
         if (v.tag==5) v.hidden=![(NSTextField *)[self viewWithTag:1] stringValue].length;
-        if (v.tag==1) v.frame=NSMakeRect(NSMinX(pill)+52,NSMinY(pill)+16,MAX(1,NSWidth(pill)-96),24);
+        if (v.tag==1) v.frame=NSMakeRect(NSMinX(pill)+52,NSMinY(pill)+15,MAX(1,NSWidth(pill)-96),24);
         if (v.tag==5) v.frame=NSMakeRect(NSMaxX(pill)-38,NSMidY(pill)-12,24,24);
         if (v.tag==3) v.frame=NSMakeRect(w-210,self.bounds.size.height-44,56,28);
-        if (v.tag>=100) v.hidden=top<480;
         if (v.tag==4) v.frame=NSMakeRect(w-153,self.bounds.size.height-44,54,28);
         if (v.tag==6) v.frame=NSMakeRect(w-94,self.bounds.size.height-46,32,32);
         if (v.tag==7) v.frame=NSMakeRect(w-56,self.bounds.size.height-48,36,36);
@@ -813,8 +814,9 @@ static NSString *shortcutURL(NSString *input) {
     self.renderedShortcuts=items;
     for (NSUInteger i=0;i<=items.count;i++) {
         BOOL add=i==items.count;
+        if (add) [self addServiceTiles];
         ShortcutTile *tile=[[ShortcutTile alloc] initWithFrame:NSZeroRect];
-        tile.bordered=NO; tile.title=@""; tile.tag=add ? -1 : (NSInteger)i;
+        tile.tag=add ? -1 : (NSInteger)i;
         tile.addTile=add;
         if (!add) tile.shortcutItem=items[i];
         NSString *name=add ? @"Add shortcut" : items[i][@"name"];
@@ -835,33 +837,41 @@ static NSString *shortcutURL(NSString *input) {
     }
     [self setNeedsLayout:YES];
 }
+// Tiles for Google's own services sit between the user's and Add shortcut.
+-(void)addServiceTiles {
+    NSArray *services=@[@[@"Gmail",@"https://mail.google.com"],@[@"YouTube",@"https://www.youtube.com"],@[@"Maps",@"https://maps.google.com"],@[@"Drive",@"https://drive.google.com"]];
+    NSArray *icons=serviceIcons();
+    for (NSUInteger i=0;i<MIN(services.count,icons.count);i++) {
+        ShortcutTile *tile=[[ShortcutTile alloc] initWithFrame:NSZeroRect];
+        tile.tag=100+i; tile.icon=icons[i];
+        tile.shortcutName=services[i][0]; tile.accessibilityLabel=services[i][0]; tile.identifier=services[i][1];
+        tile.target=self; tile.action=@selector(serviceLink:);
+        [self.shortcutDocument addSubview:tile];
+    }
+}
+// One centred row while the tiles fit, as Chrome's single-row layout, wrapping
+// into further centred rows when they do not.
 -(void)layoutShortcuts {
-    CGFloat w=NSWidth(self.bounds), top=self.logoTop;
-    NSUInteger count=[self shortcutItems].count+1;
-    NSUInteger columns=MAX(1,MIN(8,(NSInteger)floor((w-24)/96)));
-    CGFloat cell=MIN(96,MAX(1,(w-12)/columns));
+    CGFloat w=NSWidth(self.bounds), top=NSMinY(self.searchRect)-16;
+    NSUInteger count=0;
+    for (NSView *v in self.shortcutDocument.subviews) if ([v isKindOfClass:ShortcutTile.class]) count++;
+    NSUInteger columns=MIN(MIN(10,MAX(3,(NSUInteger)floor(MAX(0,w-24)/ShortcutTileSize))),MAX(1,count));
+    CGFloat cell=MIN(ShortcutTileSize,MAX(1,floor((w-12)/columns)));
     NSUInteger rows=(count+columns-1)/columns;
-    CGFloat full=rows*84+(self.removedShortcut ? 30 : 0);
-    CGFloat height=MIN(full,MIN(176,MAX(84,top-400)));
-    CGFloat gridTop=top-300;
-    self.shortcutScroll.hidden=top<379;
-    self.shortcutScroll.frame=NSMakeRect((w-columns*cell)/2,gridTop-height,columns*cell,height);
+    CGFloat full=rows*ShortcutTileSize+(self.removedShortcut ? 30 : 0);
+    // Rows that do not fit scroll. With no room for one, the grid hides.
+    CGFloat height=MIN(full,MAX(ShortcutTileSize,top-8));
+    self.shortcutScroll.hidden=top<ShortcutTileSize+8;
+    self.shortcutScroll.frame=NSMakeRect(round((w-columns*cell)/2),top-height,columns*cell,height);
     self.shortcutDocument.frame=NSMakeRect(0,0,columns*cell,full);
     NSUInteger i=0;
     for (NSView *v in self.shortcutDocument.subviews) {
         if ([v isKindOfClass:ShortcutTile.class]) {
             ShortcutTile *tile=(ShortcutTile *)v;
             NSUInteger row=i/columns, col=i%columns, inRow=MIN(columns,count-row*columns);
-            tile.frame=NSMakeRect((columns-inRow)*cell/2+col*cell,row*84,cell,84);
-            tile.menuButton.frame=NSMakeRect(cell-24,2,22,22); i++;
-        } else v.frame=NSMakeRect(0,rows*84,columns*cell,30);
-    }
-    CGFloat serviceTop=gridTop-height-12;
-    for (NSView *v in self.subviews) if (v.tag>=100) {
-        NSUInteger n=v.tag-100, cols=MAX(1,MIN(4,(NSInteger)floor((w-24)/96)));
-        NSUInteger row=n/cols, col=n%cols;
-        v.frame=NSMakeRect((w-cols*96)/2+col*96,serviceTop-76-row*80,96,76);
-        v.hidden=top<480 || NSMinY(v.frame)<0;
+            tile.frame=NSMakeRect((columns-inRow)*cell/2+col*cell,row*ShortcutTileSize,cell,ShortcutTileSize);
+            tile.menuButton.frame=NSMakeRect(cell-26,4,22,22); i++;
+        } else v.frame=NSMakeRect(0,rows*ShortcutTileSize,columns*cell,30);
     }
 }
 -(instancetype)initWithFrame:(NSRect)frame {
@@ -872,7 +882,8 @@ static NSString *shortcutURL(NSString *input) {
         self.shortcutDefaults=defaults;
         NSTextField *field=[NSTextField new]; field.tag=1;
         field.textColor=ThemeColor(ThemeOmniboxText); field.bordered=NO; field.drawsBackground=NO;
-        field.placeholderAttributedString=[[NSAttributedString alloc] initWithString:@"Ask Google" attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:16],NSForegroundColorAttributeName:ThemeColor(ThemePlaceholder)}];
+        field.placeholderAttributedString=[[NSAttributedString alloc] initWithString:@"Search Google or type a URL" attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:16],NSForegroundColorAttributeName:ThemeColor(ThemePlaceholder)}];
+        field.usesSingleLineMode=YES; field.lineBreakMode=NSLineBreakByTruncatingTail;
         field.font=[NSFont systemFontOfSize:16];
         field.delegate=(id<NSTextFieldDelegate>)self;
         field.target=self; field.action=@selector(submit:); [self addSubview:field];
@@ -919,15 +930,6 @@ static NSString *shortcutURL(NSString *input) {
             }];
             button.image.cacheMode=NSImageCacheNever;
             button.imagePosition=NSImageOnly; [self addSubview:button];
-        }
-        NSArray *services=@[@[@"Gmail",@"https://mail.google.com"],@[@"YouTube",@"https://www.youtube.com"],@[@"Maps",@"https://maps.google.com"],@[@"Drive",@"https://drive.google.com"]];
-        NSArray *icons=serviceIcons();
-        for (NSUInteger i=0;i<MIN(services.count,icons.count);i++) {
-            NSButton *b=[NSButton buttonWithTitle:services[i][0] target:self action:@selector(serviceLink:)];
-            b.image=icons[i]; b.imagePosition=NSImageAbove; b.imageScaling=NSImageScaleNone;
-            b.font=[NSFont systemFontOfSize:13]; b.accessibilityLabel=b.title;
-            b.tag=100+i; b.identifier=services[i][1]; b.bordered=NO; b.contentTintColor=ThemeColor(ThemeTitleActive);
-            [self addSubview:b];
         }
         [self rebuildShortcuts];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(shortcutsChanged:) name:ShortcutsChanged object:nil];
@@ -1028,6 +1030,7 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
 #import "TabSearch.h"
 #import "Dropdown.h"
 #import "AddressField.h"
+#import "SuggestionRow.h"
 @class StripDrag;
 @interface ShellView ()
 @property(nonatomic,weak) ToolbarDropdown *activeDropdown;
@@ -1054,6 +1057,11 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
 @property(nonatomic,copy) NSArray *suggestions;
 @property(nonatomic,strong) NSMutableArray<NSString *> *sessionSearches;
 @property(nonatomic) NSInteger suggestionIndex;
+// The rest of the first suggestion, selected inline while that row is chosen.
+@property(nonatomic,copy) NSString *suggestionRest;
+// What the user typed while an arrow-selected suggestion fills the field, as
+// Chrome's temporary text does. nil when the field holds the user's own text.
+@property(nonatomic,copy) NSString *replacedInput;
 @property(nonatomic,strong) NSButton *plus, *tabSearch;
 @property(nonatomic,copy) NSString *lastVisibleSelection;
 @property(nonatomic) NSRect previousSelection;
@@ -1066,6 +1074,7 @@ static CGFloat chipWidth(NSString *name, CGFloat available) {
 // A live tab or group drag in this strip, and the render that ends one.
 @property(nonatomic,strong) StripDrag *stripDrag;
 @property(nonatomic,strong) StripDrag *stripSettling;
+@property(nonatomic,readonly) AddressField *addressField;
 -(void)rebuild;
 -(void)updateChipVisibility:(NSNotification *)note;
 @end
@@ -1368,18 +1377,9 @@ static NSColor *securityDangerColor(void) {
     // The label depends on the pill width, so it follows window resizes.
     if ((self.securityLevel!=ShellSecurityNone) && (self.siteButton.title.length>0)!=self.siteChipLabeled) [self updateSiteChip];
     self.siteButton.frame=self.siteChipFrame;
-    CGFloat textHeight=ceil(self.address.intrinsicContentSize.height);
-    NSRect pill=self.addressPill;
-    NSRect star=NSMakeRect(NSMaxX(pill)-38,NSMidY(pill)-14,28,28);
-    CGFloat left=NSMaxX(self.siteChipFrame)+8;
-    self.address.frame=NSMakeRect(left,round(NSMidY(pill)-textHeight/2),MAX(1,NSMinX(star)-8-left),textHeight);
-    NSString *hint=NSWidth(self.address.frame)<210 ? @"Search or type" : @"Search Google or type a URL";
-    if (![self.address.placeholderAttributedString.string isEqual:hint])
-        self.address.placeholderAttributedString=[[NSAttributedString alloc] initWithString:hint attributes:@{
-            NSFontAttributeName:[NSFont systemFontOfSize:15],NSForegroundColorAttributeName:ThemeColor(ThemePlaceholder)}];
+    [self layoutAddress];
     for (NSButton *button in self.subviews) if ([button isKindOfClass:NSButton.class] && button.tag >= 21 && button.tag <= 23)
         button.frame=NSMakeRect(7+(button.tag-21)*36,h-77,32,28);
-    [self viewWithTag:31].frame=star;
     [self viewWithTag:33].frame=self.downloadsFrame;
     [self viewWithTag:35].frame=NSMakeRect(6,h-117,28,28);
     [self viewWithTag:32].frame=NSMakeRect(w-86,h-77,28,28);
@@ -1390,7 +1390,21 @@ static NSColor *securityDangerColor(void) {
     // The find bar hangs below the toolbar, whose height follows the bookmarks bar.
     if (self.findBar) [self.findBar setFrameOrigin:NSMakePoint(NSMinX(self.findBar.frame),NSMaxY(self.content.frame)-NSHeight(self.findBar.frame)-4)];
     [self rebuild];
-    if (self.suggestionPanel) [self addSubview:self.suggestionPanel positioned:NSWindowAbove relativeTo:nil];
+    if (self.suggestionPanel) [self drawSuggestions];
+}
+// The address takes the star's place while the star is hidden.
+-(void)layoutAddress {
+    CGFloat textHeight=ceil(self.address.intrinsicContentSize.height);
+    NSRect pill=self.addressPill;
+    NSView *star=[self viewWithTag:31];
+    star.frame=NSMakeRect(NSMaxX(pill)-38,NSMidY(pill)-14,28,28);
+    CGFloat left=NSMaxX(self.siteChipFrame)+8, right=star.hidden ? NSMaxX(pill)-14 : NSMinX(star.frame)-8;
+    NSRect frame=NSMakeRect(left,round(NSMidY(pill)-textHeight/2),MAX(1,right-left),textHeight);
+    if (!NSEqualRects(frame,self.address.frame)) self.address.frame=frame;
+    NSString *hint=NSWidth(frame)<210 ? @"Search or type" : @"Search Google or type a URL";
+    if (![self.address.placeholderAttributedString.string isEqual:hint])
+        self.address.placeholderAttributedString=[[NSAttributedString alloc] initWithString:hint attributes:@{
+            NSFontAttributeName:[NSFont systemFontOfSize:15],NSForegroundColorAttributeName:ThemeColor(ThemePlaceholder)}];
 }
 -(void)dismissHover {
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(showHover:) object:nil];
@@ -1562,7 +1576,7 @@ static NSArray *groupMenuFields(NSArray *tabs) {
     for (NSArray *t in self.tabs) if ([t[0] isEqual:old]) previousURL=t[2];
     if (!self.addressDrafts) self.addressDrafts=[NSMutableDictionary dictionary];
     if (old.length && ![old isEqual:p[2]] && self.address.currentEditor)
-        self.addressDrafts[old]=@{@"text":self.address.stringValue,@"url":previousURL};
+        [self keepDraft:self.typedAddress forTab:old url:previousURL];
     if (old.length && ![old isEqual:p[2]]) [self noteAddressFocusForTab:old];
     self.wid=p[1]; self.selected=p[2];
     NSMutableArray *tabs=[NSMutableArray array];
@@ -1602,11 +1616,15 @@ static NSArray *groupMenuFields(NSArray *tabs) {
         if (![previousURL isEqual:url] && [old isEqual:self.selected])
             [self.addressDrafts removeObjectForKey:self.selected];
         BOOL blank=!url.length || [url isEqual:@"about:blank"];
-        self.address.stringValue=self.addressDrafts[self.selected][@"text"] ?: (blank ? @"" : url);
+        NSString *draft=self.addressDrafts[self.selected][@"text"], *committed=blank ? @"" : url;
+        self.replacedInput=nil;
+        if (!draft && !self.address.currentEditor) [self.addressField showURL:committed];
+        else self.address.stringValue=draft ?: committed;
         if (self.address.currentEditor) ((NSText *)self.address.currentEditor).string=self.address.stringValue;
         if (editing) [editing setSelectedRange:NSMakeRange(0,editing.string.length)];
         else if (self.address.currentEditor) self.addressInputInProgress=[self addressDraftIsInput];
         if (!self.address.currentEditor) [self styleAddress];
+        [self updateStarVisibility];
         if (blank && ![old isEqual:self.selected] && self.window.isKeyWindow) {
             [self.window makeFirstResponder:self.address];
             [self.address selectText:nil];
@@ -1766,37 +1784,45 @@ static NSArray *groupMenuFields(NSArray *tabs) {
     BOOL bar=self.bookmarksBarVisible;
     [self viewWithTag:10].hidden=!bar; [self viewWithTag:35].hidden=!bar;
     if (!bar) { if (self.dropdown.anchor.tag==35) [self.dropdown removeFromSuperview]; return; }
-    CGFloat x=58, y=self.bounds.size.height-115;
-    CGFloat limit=MAX(x,self.bounds.size.width-140);
+    // The first button starts one gap after the divider.
+    CGFloat x=45+BookmarkGap, y=self.bounds.size.height-115;
+    CGFloat limit=MAX(x,self.bounds.size.width-137-BookmarkGap);
     NSMutableArray<NSDictionary *> *nodes=[NSMutableArray array];
+    for (NSDictionary *node in self.bookmarkNodes)
+        if ([node isKindOfClass:NSDictionary.class] && [node[@"title"] isKindOfClass:NSString.class]) [nodes addObject:node];
+    // Titles past the end of the bar are never measured.
+    NSFont *font=[NSFont systemFontOfSize:13];
     NSMutableArray<NSNumber *> *widths=[NSMutableArray array];
-    for (NSDictionary *node in self.bookmarkNodes) {
-        if (![node isKindOfClass:NSDictionary.class] || ![node[@"title"] isKindOfClass:NSString.class]) continue;
-        [nodes addObject:node];
-        CGFloat width=MIN(180,ceil([node[@"title"] sizeWithAttributes:@{NSFontAttributeName:[NSFont systemFontOfSize:13]}].width)+36);
+    CGFloat end=x;
+    for (NSDictionary *node in nodes) {
+        CGFloat width=bookmarkWidth(node[@"title"],[node[@"children"] isKindOfClass:NSArray.class],font);
         [widths addObject:@(width)];
+        end+=MIN(BookmarkMaxWidth,width);
+        if (end>limit) break;
+        end+=BookmarkGap;
     }
-    CGFloat total=x;
-    for (NSNumber *width in widths) total+=width.doubleValue+8;
-    BOOL overflow=total>limit;
-    if (overflow) limit-=32;
+    if (end>limit) limit-=32;
     NSUInteger index=0;
     for (;index<nodes.count && index<1000;index++) {
         NSDictionary *node=nodes[index];
-        CGFloat width=widths[index].doubleValue;
+        CGFloat full=widths[index].doubleValue, width=MIN(BookmarkMaxWidth,full);
         if (x+width>limit) break;
         BookmarkButton *button=[BookmarkButton new];
+        BookmarkCell *cell=[BookmarkCell new];
+        cell.lineBreakMode=NSLineBreakByTruncatingTail; cell.usesSingleLineMode=YES;
+        button.cell=cell;
         button.title=node[@"title"]; button.target=self; button.action=@selector(bookmarkClicked:);
         button.tag=1000+index; button.payload=node;
         button.bordered=NO; button.contentTintColor=ThemeColor(ThemeBookmarkText);
-        button.font=[NSFont systemFontOfSize:13]; button.alignment=NSTextAlignmentLeft;
+        button.font=font; button.alignment=NSTextAlignmentLeft;
+        if (full>width) button.toolTip=node[@"title"];
         if ([node[@"children"] isKindOfClass:NSArray.class]) {
             button.image=bookmarkFolderIcon();
             button.imagePosition=NSImageLeft;
         }
         button.frame=NSMakeRect(x,y,width,24);
         [self addSubview:button positioned:NSWindowBelow relativeTo:self.dropdown ?: [self viewWithTag:10]];
-        x+=width+8;
+        x+=width+BookmarkGap;
     }
     if (index<nodes.count) {
         BookmarkButton *more=[BookmarkButton new];
@@ -1847,6 +1873,38 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     star.image=[NSImage imageWithSystemSymbolName:saved ? @"star.fill" : @"star" accessibilityDescription:saved ? @"Edit bookmark" : @"Bookmark this tab"];
     star.toolTip=saved ? @"Edit bookmark for this tab" : @"Bookmark this tab";
     star.contentTintColor=ThemeColor(saved ? ThemeAccent : ThemeIcon);
+    [self updateStarVisibility];
+}
+// Chrome hides page actions once input is in progress (LocationBarView::
+// ShouldHidePageActionIcons), and has no star without a page to bookmark.
+-(void)updateStarVisibility {
+    NSView *star=[self viewWithTag:31];
+    BOOL draft=!self.address.currentEditor && self.addressDrafts[self.selected ?: @""] && !self.addressField.fullURL;
+    BOOL hidden=!self.committedAddress.length || self.addressInputInProgress || draft;
+    if (star.hidden==hidden) return;
+    star.hidden=hidden;
+    [self layoutAddress];
+}
+-(void)setAddressInputInProgress:(BOOL)typing {
+    if (typing==_addressInputInProgress) return;
+    _addressInputInProgress=typing;
+    [self updateStarVisibility];
+}
+-(AddressField *)addressField { return (AddressField *)self.address; }
+// The selected tab's whole address, or empty for a blank tab.
+-(NSString *)committedAddress {
+    for (NSArray *tab in self.tabs) if ([tab[0] isEqual:self.selected]) return [tab[2] isEqual:@"about:blank"] ? @"" : tab[2];
+    return @"";
+}
+// The user's own text: no inline completion or arrow-selected suggestion.
+-(NSString *)typedAddress {
+    return self.replacedInput ?: self.addressField.fullURL ?: self.addressField.editor.typedText ?: self.address.stringValue;
+}
+// An address left as it was is not a draft, so the field can shorten it.
+-(void)keepDraft:(NSString *)text forTab:(NSString *)tab url:(NSString *)url {
+    if (!self.addressDrafts) self.addressDrafts=[NSMutableDictionary dictionary];
+    if ([text isEqual:[url isEqual:@"about:blank"] ? @"" : url]) [self.addressDrafts removeObjectForKey:tab];
+    else self.addressDrafts[tab]=@{@"text":text,@"url":url};
 }
 -(void)forgetSearches {
     [self.sessionSearches removeAllObjects];
@@ -1915,85 +1973,148 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     else emit(@[@"bookmark",self.wid]);
 }
 -(void)newTab:(id)sender { emit(@[@"new",self.wid]); }
-// Suggestions live only while editing. The first row always submits the typed value.
+// Suggestions live only while editing. The first row is what Return opens: the
+// typed value, or the address its inline completion names.
 -(void)hideSuggestions {
+    [self.addressField.editor dropCompletion];
     [self.suggestionPanel removeFromSuperview];
     self.suggestionPanel=nil;
     self.suggestions=@[];
     self.suggestionIndex=0;
-}
--(void)collectBookmarks:(NSArray *)nodes into:(NSMutableArray *)rows {
-    for (NSDictionary *node in nodes) {
-        if ([node[@"children"] isKindOfClass:NSArray.class]) [self collectBookmarks:node[@"children"] into:rows];
-        else if ([node[@"url"] isKindOfClass:NSString.class]) [rows addObject:@{@"url":node[@"url"],@"title":node[@"title"] ?: @"",@"kind":@"bookmark"}];
-    }
+    self.suggestionRest=nil;
 }
 -(void)drawSuggestions {
-    [self.suggestionPanel removeFromSuperview];
-    if (!self.suggestions.count) return;
-    CGFloat width=NSWidth(self.addressPill);
-    CGFloat height=12+32*self.suggestions.count;
-    CGFloat top=NSMinY(self.addressPill)-4;
+    if (!self.suggestions.count) { [self.suggestionPanel removeFromSuperview]; self.suggestionPanel=nil; return; }
+    NSRect pill=self.addressPill;
+    CGFloat width=NSWidth(pill), height=12+SuggestionRowHeight*self.suggestions.count, top=NSMinY(pill)-4;
     if (top-height<0) height=MIN(height,top);
-    ThemeFillView *panel=[[ThemeFillView alloc] initWithFrame:NSMakeRect(NSMinX(self.addressPill),top-height,width,height)];
-    panel.wantsLayer=YES;
-    panel.fill=ThemePopup; panel.edge=YES;
-    panel.layer.cornerRadius=12;
-    panel.layer.masksToBounds=YES;
-    self.suggestionPanel=panel;
-    for (NSUInteger i=0;i<self.suggestions.count;i++) {
-        NSDictionary *row=self.suggestions[i];
-        NSButton *button=[NSButton buttonWithTitle:@"" target:self action:@selector(suggestionClicked:)];
-        button.bordered=NO;
-        button.tag=i;
-        button.refusesFirstResponder=YES;
-        button.wantsLayer=YES;
-        button.layer.cornerRadius=7;
-        if ((NSInteger)i==self.suggestionIndex) button.layer.backgroundColor=ThemeCGColor(ThemePressed,self);
-        NSString *kind=row[@"kind"];
-        NSString *symbol=[kind isEqual:@"search"] ? @"magnifyingglass" : [kind isEqual:@"bookmark"] ? @"star" : @"clock";
-        button.image=[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:kind];
-        button.imagePosition=NSImageLeft;
-        button.contentTintColor=ThemeColor(ThemePopupSecondary);
-        button.alignment=NSTextAlignmentLeft;
-        NSString *label=[@"  " stringByAppendingString:row[@"label"]];
-        NSMutableAttributedString *title=[[NSMutableAttributedString alloc] initWithString:label attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:14],NSForegroundColorAttributeName:ThemeColor(ThemePopupText)}];
-        NSRange match=[label rangeOfString:self.address.stringValue options:NSCaseInsensitiveSearch];
-        if (match.location!=NSNotFound && match.length) [title addAttribute:NSFontAttributeName value:[NSFont boldSystemFontOfSize:14] range:match];
-        button.attributedTitle=title;
-        button.frame=NSMakeRect(6,height-6-32*(i+1),MAX(1,width-12),32);
-        [panel addSubview:button];
+    ThemeFillView *panel=(ThemeFillView *)self.suggestionPanel;
+    if (!panel) {
+        panel=[[ThemeFillView alloc] initWithFrame:NSZeroRect];
+        panel.wantsLayer=YES;
+        panel.fill=ThemePopup; panel.edge=YES;
+        panel.layer.cornerRadius=12;
+        panel.layer.masksToBounds=YES;
+        self.suggestionPanel=panel;
     }
-    [self addSubview:panel];
+    panel.frame=NSMakeRect(NSMinX(pill),top-height,width,height);
+    NSString *typed=[self.typedAddress stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSArray<SuggestionRow *> *rows=(NSArray<SuggestionRow *> *)[panel.subviews copy];
+    for (NSUInteger i=self.suggestions.count;i<rows.count;i++) [rows[i] removeFromSuperview];
+    for (NSUInteger i=0;i<self.suggestions.count;i++) {
+        SuggestionRow *row=i<rows.count ? rows[i] : nil;
+        if (!row) {
+            row=[SuggestionRow new];
+            row.bordered=NO; row.title=@""; row.tag=i; row.refusesFirstResponder=YES;
+            row.target=self; row.action=@selector(suggestionClicked:);
+            [panel addSubview:row];
+        }
+        row.frame=NSMakeRect(6,height-6-SuggestionRowHeight*(i+1),MAX(1,width-12),SuggestionRowHeight);
+        // Icons sit under the site button's and text under the address. The
+        // text field cell insets its text by two points.
+        row.iconCenter=NSMinX(self.siteChipFrame)+12-NSMinX(pill)-6;
+        row.textLeft=NSMinX(self.address.frame)+2-NSMinX(pill)-6;
+        row.current=(NSInteger)i==self.suggestionIndex;
+        [row showItem:self.suggestions[i] typed:typed font:self.address.font];
+    }
+    if (panel.superview!=self || self.subviews.lastObject!=panel) [self addSubview:panel positioned:NSWindowAbove relativeTo:nil];
 }
--(void)updateSuggestions {
-    NSString *query=[self.address.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+-(void)updateSuggestions { [self updateSuggestionsCompleting:NO]; }
+// Calls back for each bookmark, depth first, until it returns NO.
+static BOOL eachBookmark(NSArray *nodes, BOOL (^visit)(NSDictionary *)) {
+    for (NSDictionary *node in nodes) {
+        if ([node[@"children"] isKindOfClass:NSArray.class]) { if (!eachBookmark(node[@"children"],visit)) return NO; }
+        else if ([node[@"url"] isKindOfClass:NSString.class] && !visit(node)) return NO;
+    }
+    return YES;
+}
+// One pass over the history and bookmarks already in memory. Stored addresses
+// are searched in place, and only the few rows shown build new strings.
+-(void)updateSuggestionsCompleting:(BOOL)completing {
+    NSString *input=self.typedAddress;
+    NSString *query=[input stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!query.length || !self.address.currentEditor) { [self hideSuggestions]; return; }
+    // Only text without surrounding spaces can grow into an address.
+    completing=completing && query.length==input.length && ![query hasPrefix:@"?"];
     // Classified as Return would load it (TypedInput.h), so "user:pass@host"
     // is never offered as a search.
     BOOL url=ShellClassifyInput(query,NULL,NULL)!=ShellInputSearch;
-    NSMutableArray *rows=[NSMutableArray arrayWithObject:@{@"url":query,@"kind":url ? @"history" : @"search",@"label":url ? query : [query stringByAppendingString:@" – Google Search"]}];
+    NSMutableArray<NSDictionary *> *rows=[NSMutableArray array];
+    NSMutableArray<NSDictionary *> *pages=[NSMutableArray array];
     for (NSString *search in self.sessionSearches) {
-        if (rows.count>=6) break;
+        if (rows.count>=5) break;
         if (![search isEqual:query] && [search rangeOfString:query options:NSCaseInsensitiveSearch].location!=NSNotFound)
-            [rows addObject:@{@"url":search,@"kind":@"search",@"label":[search stringByAppendingString:@" – Google Search"]}];
+            [rows addObject:@{@"url":search,@"kind":@"search",@"past":@YES}];
     }
-    NSMutableArray *local=[NSMutableArray array];
-    for (NSDictionary *entry in self.recentPages) [local addObject:@{@"url":entry[@"url"] ?: @"",@"title":entry[@"title"] ?: @"",@"kind":@"history"}];
-    [self collectBookmarks:self.bookmarkNodes into:local];
+    NSUInteger room=6-1-rows.count;
+    __block NSString *rest=nil, *destination=nil;
+    __block BOOL searching=completing;
+    __block NSDictionary *named=nil;
+    NSString *typedKey=url ? ShellAddressKey(query) : nil;
+    const ShellTypedLead lead=ShellLead(query);
     NSMutableSet *seen=[NSMutableSet set];
-    for (NSDictionary *entry in local) {
-        if (rows.count>=6) break;
-        NSString *address=entry[@"url"], *title=entry[@"title"];
-        if (!address.length || [seen containsObject:address]) continue;
-        if ([address rangeOfString:query options:NSCaseInsensitiveSearch].location==NSNotFound &&
-            [title rangeOfString:query options:NSCaseInsensitiveSearch].location==NSNotFound) continue;
-        [seen addObject:address];
-        [rows addObject:@{@"url":address,@"kind":entry[@"kind"],@"label":title.length ? [NSString stringWithFormat:@"%@ — %@",title,address] : address}];
-        if (rows.count>=6) break;
+    // Returns NO once the rows are full and no completion is wanted.
+    BOOL (^visit)(NSString *,NSString *,NSString *)=^BOOL(NSString *address, NSString *title, NSString *kind) {
+        const NSStringCompareOptions options=NSCaseInsensitiveSearch|NSLiteralSearch;
+        NSUInteger start=ShellMatchStart(address,lead);
+        NSUInteger at=[address rangeOfString:query options:options range:NSMakeRange(start,address.length-start)].location;
+        if (searching && at==start) {
+            NSString *target=nil, *found=ShellInlineCompletion(query,address,&target);
+            // An empty rest means the typed text already names a known address.
+            if (found) { searching=NO; if (found.length) { rest=found; destination=target; } }
+        }
+        // One spare, in case the first row turns out to be one of these.
+        if (pages.count>room) return searching;
+        if (at==NSNotFound && [title rangeOfString:query options:options].location==NSNotFound) return YES;
+        NSString *key=ShellAddressKey(address);
+        if ([seen containsObject:key]) return YES;
+        [seen addObject:key];
+        NSDictionary *page=@{@"url":address,@"title":title,@"kind":kind};
+        if ([key isEqual:typedKey]) named=page; else [pages addObject:page];
+        return YES;
+    };
+    BOOL more=YES;
+    for (NSDictionary *entry in self.recentPages) {
+        NSString *address=entry[@"url"] ?: @"";
+        if (address.length && !(more=visit(address,entry[@"title"] ?: @"",@"history"))) break;
     }
+    if (more) eachBookmark(self.bookmarkNodes,^BOOL(NSDictionary *node) {
+        return visit(node[@"url"],[node[@"title"] isKindOfClass:NSString.class] ? node[@"title"] : @"",@"bookmark");
+    });
+    NSMutableDictionary *first=[@{@"url":query,@"kind":url ? @"history" : @"search"} mutableCopy];
+    if (rest) {
+        first=[@{@"url":destination,@"kind":@"history"} mutableCopy];
+        // The field may leave out a "www." that Return opens, so this row
+        // keeps it, and the scheme too once the user types one.
+        first[@"address"]=[query containsString:@"://"] ? destination : ShellURLWithoutScheme(destination);
+        NSString *key=ShellAddressKey(destination);
+        for (NSDictionary *page in pages) if ([ShellAddressKey(page[@"url"]) isEqual:key]) { named=page; [pages removeObject:page]; break; }
+    }
+    // A known page lends the first row its title and star.
+    if (named) { first[@"title"]=named[@"title"]; first[@"kind"]=named[@"kind"]; }
+    if (pages.count>room) [pages removeObjectsInRange:NSMakeRange(room,pages.count-room)];
+    [rows insertObject:first atIndex:0];
+    [rows addObjectsFromArray:pages];
     self.suggestions=rows;
     self.suggestionIndex=0;
+    self.suggestionRest=rest;
+    [self.addressField.editor showCompletion:rest];
+    [self drawSuggestions];
+}
+// Fills the field with the chosen row, so what Return opens is always in it.
+// The first row brings back the typed text and its completion.
+-(void)chooseSuggestion:(NSInteger)index {
+    AddressEditor *editor=self.addressField.editor;
+    NSString *typed=self.typedAddress;
+    self.suggestionIndex=index;
+    if (index) {
+        self.replacedInput=typed;
+        [editor replaceText:self.suggestions[index][@"url"]];
+    } else {
+        self.replacedInput=nil;
+        [editor replaceText:typed];
+        [editor showCompletion:self.suggestionRest];
+    }
     [self drawSuggestions];
 }
 -(void)acceptSuggestion {
@@ -2011,8 +2132,11 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
 -(void)controlTextDidChange:(NSNotification *)n {
     if (n.object==self.findField) [self runFind:0];
     else if (n.object==self.address) {
+        AddressEditor *editor=self.addressField.editor;
+        if (editor.replacing) return;
+        self.replacedInput=nil;
         self.addressInputInProgress=YES; self.submittedAddress=nil;
-        [self updateSuggestions];
+        [self updateSuggestionsCompleting:editor.typedAtEnd];
     }
 }
 -(BOOL)control:(NSControl *)control textView:(NSTextView *)view doCommandBySelector:(SEL)selector {
@@ -2021,11 +2145,15 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
         if (selector==@selector(insertNewline:)) { [self runFind:(NSApp.currentEvent.modifierFlags & NSEventModifierFlagShift) ? -1 : 1]; return YES; }
     }
     if (control==self.address && selector==@selector(cancelOperation:)) {
-        if (self.suggestions.count) { [self hideSuggestions]; return YES; }
+        if (self.suggestions.count) {
+            // Back to exactly what was typed, so Return acts on that.
+            if (self.replacedInput) [self.addressField.editor replaceText:self.replacedInput];
+            self.replacedInput=nil;
+            [self hideSuggestions];
+            return YES;
+        }
         [self.addressDrafts removeObjectForKey:self.selected ?: @""];
-        NSString *committed=@"";
-        for (NSArray *tab in self.tabs) if ([tab[0] isEqual:self.selected]) committed=tab[2];
-        if ([committed isEqual:@"about:blank"]) committed=@"";
+        NSString *committed=self.committedAddress;
         self.address.stringValue=committed;
         NSText *editor=self.address.currentEditor;
         if (editor) { editor.string=committed; [editor setSelectedRange:NSMakeRange(committed.length,0)]; }
@@ -2035,11 +2163,10 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     if (!self.suggestions.count) return NO;
     if (selector==@selector(moveDown:) || selector==@selector(moveUp:)) {
         NSInteger count=self.suggestions.count;
-        self.suggestionIndex=(self.suggestionIndex+(selector==@selector(moveDown:) ? 1 : count-1))%count;
-        [self drawSuggestions]; return YES;
+        [self chooseSuggestion:(self.suggestionIndex+(selector==@selector(moveDown:) ? 1 : count-1))%count];
+        return YES;
     }
     if (selector==@selector(insertNewline:)) { [self acceptSuggestion]; return YES; }
-    if (selector==@selector(cancelOperation:)) { [self hideSuggestions]; return YES; }
     return NO;
 }
 -(void)navigate:(id)sender {
@@ -2061,23 +2188,11 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     NSView *page=self.content.subviews.firstObject;
     if (page) [self.window makeFirstResponder:page];
 }
+// Styles text set directly. A committed address is styled as it is shown.
 -(void)styleAddress {
-    if (self.address.currentEditor) return;
+    if (self.address.currentEditor || self.addressField.fullURL) return;
     NSString *value=self.address.stringValue;
-    NSDictionary *base=@{NSFontAttributeName:self.address.font ?: [NSFont systemFontOfSize:15],
-                         NSForegroundColorAttributeName:ThemeColor(ThemeOmniboxText)};
-    NSMutableAttributedString *styled=[[NSMutableAttributedString alloc] initWithString:value attributes:base];
-    NSURLComponents *parts=[NSURLComponents componentsWithString:value];
-    if ([parts.string isEqual:value] && [@[@"http",@"https"] containsObject:parts.scheme.lowercaseString ?: @""] && parts.host.length) {
-        NSRange host=parts.rangeOfHost;
-        // Only emphasize an exact host range in the original text.
-        if (host.location!=NSNotFound && NSMaxRange(host)<=value.length &&
-            [[value substringWithRange:host] caseInsensitiveCompare:parts.host]==NSOrderedSame) {
-            [styled addAttribute:NSForegroundColorAttributeName value:ThemeColor(ThemeOmniboxDim) range:NSMakeRange(0,value.length)];
-            [styled addAttribute:NSForegroundColorAttributeName value:ThemeColor(ThemeOmniboxText) range:host];
-        }
-    }
-    self.address.attributedStringValue=styled;
+    self.address.attributedStringValue=ShellStyledAddress(value,value,self.address.font);
 }
 -(void)controlTextDidBeginEditing:(NSNotification *)n {
     if (n.object!=self.address) return;
@@ -2087,6 +2202,8 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
         // Focus restores the draft first (addressFieldDidFocus:).
         NSString *draft=self.addressDrafts[self.selected][@"text"];
         if (draft && ![editor.string isEqual:draft]) { self.address.stringValue=draft; editor.string=draft; }
+        editor.typingAttributes=@{NSFontAttributeName:self.address.font ?: [NSFont systemFontOfSize:15],
+                                  NSForegroundColorAttributeName:ThemeColor(ThemeOmniboxText)};
         [editor.textStorage setAttributes:@{NSFontAttributeName:self.address.font ?: [NSFont systemFontOfSize:15],
                                              NSForegroundColorAttributeName:ThemeColor(ThemeOmniboxText)}
                                    range:NSMakeRange(0,editor.textStorage.length)];
@@ -2104,19 +2221,18 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     [editor setSelectedRange:NSMakeRange(0,editor.string.length)];
     self.addressInputInProgress=[self addressDraftIsInput];
     self.submittedAddress=nil;
+    self.replacedInput=nil;
+    [self updateStarVisibility];
 }
 // YES when the selected tab has a draft that differs from its address.
 -(BOOL)addressDraftIsInput {
-    NSString *draft=self.addressDrafts[self.selected][@"text"], *url=@"";
-    for (NSArray *tab in self.tabs) if ([tab[0] isEqual:self.selected]) url=tab[2];
-    return draft && ![draft isEqual:[url isEqual:@"about:blank"] ? @"" : url];
+    NSString *draft=self.addressDrafts[self.selected][@"text"];
+    return draft && ![draft isEqual:self.committedAddress];
 }
 -(void)restoreCommittedAddressIfUnfocused {
     if (self.address.currentEditor) return;
-    NSString *url=@"";
-    for (NSArray *tab in self.tabs) if ([tab[0] isEqual:self.selected]) url=tab[2];
-    self.address.stringValue=[url isEqual:@"about:blank"] ? @"" : url;
-    [self styleAddress];
+    [self.addressField showURL:self.committedAddress];
+    [self updateStarVisibility];
 }
 -(void)controlTextDidEndEditing:(NSNotification *)n {
     if (n.object!=self.address) return;
@@ -2125,13 +2241,9 @@ static BOOL containsURL(NSArray *nodes, NSString *url) {
     for (NSArray *tab in self.tabs) if ([tab[0] isEqual:self.selected]) committed=tab[2];
     if (self.submittedAddress && [self.address.stringValue isEqual:self.submittedAddress]) {
         [self.addressDrafts removeObjectForKey:self.selected ?: @""];
-    } else if (![committed isEqual:@"about:blank"] && self.selected.length) {
-        if (!self.addressDrafts) self.addressDrafts=[NSMutableDictionary dictionary];
-        self.addressDrafts[self.selected]=@{@"text":self.address.stringValue,@"url":committed};
-    } else if (self.selected.length) {
-        self.addressDrafts[self.selected]=@{@"text":self.address.stringValue,@"url":committed};
-    }
+    } else if (self.selected.length) [self keepDraft:self.typedAddress forTab:self.selected url:committed];
     self.submittedAddress=nil;
+    self.replacedInput=nil;
     [self hideSuggestions];
     __weak ShellView *weakSelf=self;
     dispatch_async(dispatch_get_main_queue(), ^{
