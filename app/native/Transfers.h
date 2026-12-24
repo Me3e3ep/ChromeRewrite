@@ -332,6 +332,8 @@ static BOOL TransferDecideResponse(BrowserPage *page, WKNavigationResponse *resp
 // response policy should replace this method and call TransferDecideResponse first.
 - (void)webView:(WKWebView *)web decidePolicyForNavigationResponse:(WKNavigationResponse *)response
   decisionHandler:(void (^)(WKNavigationResponsePolicy))decide {
+    // Kept until the document commits. See shownTitle.
+    if (response.forMainFrame) self.pendingPDFTitle = PageTitleForResponse(response.response) ?: @"";
     if (!TransferDecideResponse(self, response, decide)) decide(WKNavigationResponsePolicyAllow);
 }
 - (void)webView:(WKWebView *)web navigationAction:(WKNavigationAction *)action didBecomeDownload:(WKDownload *)download {

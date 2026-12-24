@@ -1,10 +1,11 @@
 //! AppKit owns the main loop. All callbacks arrive on the main thread.
 //! The native adapter copies borrowed strings and queues completions to avoid reentry.
 use crate::services::{web_candidate, Services};
+use blocking::{Decision, RequestContext, RequestFilter, ResourceKind};
 use contracts::{Activity, Command, Effect, LoadId, PageKey, PageRequest, SaveResult, TabId};
 use engine::{Backend, Engine};
 use recovery::{DraftIdentity, NavigationState, ReadingPosition};
-use shell::{parse_command, parse_page_control, render_line_with, PageControl};
+use shell::{parse_command, parse_history_jump, parse_page_control, render_line_with, PageControl};
 use std::{
     cell::RefCell,
     ffi::{c_char, CStr, CString},
@@ -47,13 +48,14 @@ unsafe extern "C" {
         rules: *const c_char,
         youtube: *const c_char,
         passive: *const c_char,
+        blocked: extern "C" fn(*const c_char, *const c_char) -> bool,
     ) -> i32;
     fn update_menus(json: *const c_char);
     fn library_set_bridge(call: LibraryCall);
     fn user_notice(message: *const c_char);
     fn page_open(tab: u64, load: u64, url: *const c_char);
     fn page_navigate(tab: u64, from: u64, to: u64, url: *const c_char);
-    fn web_invalidate_history();
+    fn web_invalidate_history(since: f64, site: *const c_char, addresses: *const c_char);
     fn web_stage_history(tab: u64, url: *const c_char, bytes: *const u8, length: usize);
     fn page_activity(load: u64) -> u32;
     fn web_probe(load: u64, simulate: bool, ready: WebReady);
@@ -67,9 +69,57 @@ unsafe extern "C" {
     fn pdf_restore(load: u64, pos: *const ReadingPosition);
     fn page_close(load: u64);
     fn page_control(load: u64, action: i32);
+    fn page_jump(load: u64, entry: u64);
     fn present_window(snapshot: *const c_char, load: u64);
     fn dismiss_window(id: u64);
     fn offer_restore(windows: u32, tabs: u32);
+}
+
+/// What a history request deleted: since when (Unix seconds), one site, or
+/// newline-separated addresses. A request that does not say covers everything.
+fn deleted_history(req: &serde_json::Value) -> (f64, Option<CString>, Option<CString>) {
+    let text = |value: &str| CString::new(value).ok();
+    let (mut since, mut site, mut addresses) = (f64::NEG_INFINITY, None, None);
+    match req["op"].as_str() {
+        Some("history-delete-range") => {
+            if let Some(start) = req["start_us"].as_i64() {
+                since = start as f64 / 1e6;
+            }
+        }
+        Some("history-delete-site") => site = req["host"].as_str().and_then(text),
+        _ => {
+            addresses = req["urls"].as_array().and_then(|urls| {
+                let urls: Option<Vec<_>> = urls.iter().map(|url| url.as_str()).collect();
+                text(&urls?.join("\n"))
+            })
+        }
+    }
+    (since, site, addresses)
+}
+
+/// Hide what a history request deleted from the Back and Forward menus.
+fn forget_entries(req: &serde_json::Value) {
+    let (since, site, addresses) = deleted_history(req);
+    let raw = |value: &Option<CString>| value.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+    unsafe { web_invalidate_history(since, raw(&site), raw(&addresses)) };
+}
+
+/// Whether the filter list blocks a site icon. Called on any thread, so it
+/// reads its own copy of the fixed rules and never the coordinator.
+extern "C" fn icon_blocked(url: *const c_char, page: *const c_char) -> bool {
+    static RULES: std::sync::OnceLock<blocking::RuleSet> = std::sync::OnceLock::new();
+    let (Some(url), Some(page)) = (unsafe { native_text(url) }, unsafe { native_text(page) })
+    else {
+        return true;
+    };
+    RULES
+        .get_or_init(crate::services::starter_rules)
+        .decide(RequestContext {
+            top_origin: &page,
+            url: &url,
+            kind: ResourceKind::Image,
+        })
+        == Decision::Block
 }
 
 fn activity(key: &PageKey) -> Activity {
@@ -441,7 +491,7 @@ impl Browser {
                     for (_, state) in self.web.values_mut() {
                         crate::services::forget_navigation_history(state);
                     }
-                    unsafe { web_invalidate_history() };
+                    forget_entries(&req);
                 }
                 if reply["changed"] == true {
                     self.menus();
@@ -717,7 +767,15 @@ extern "C" fn command(input: *const c_char) {
             );
             return;
         };
-        if let Some((w, id, action)) = parse_page_control(&line) {
+        if let Some((w, id, entry)) = parse_history_jump(&line) {
+            if let Some(tab) = app.tabs.window(w).and_then(|win| {
+                win.tabs
+                    .iter()
+                    .find(|t| t.id == id && win.selected == Some(id))
+            }) {
+                unsafe { page_jump(tab.load.0, entry) };
+            }
+        } else if let Some((w, id, action)) = parse_page_control(&line) {
             if let Some(tab) = app.tabs.window(w).and_then(|win| {
                 win.tabs
                     .iter()
@@ -855,6 +913,7 @@ pub fn run() {
             rules.as_ptr(),
             youtube.as_ptr(),
             passive.as_ptr(),
+            icon_blocked,
         )
     };
     if status != 0 {
@@ -864,8 +923,50 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{draft_request, native_text};
+    use super::{deleted_history, draft_request, icon_blocked, native_text};
     use std::ffi::c_char;
+
+    #[test]
+    fn deleted_history_leaves_the_back_and_forward_menus() {
+        let all = f64::NEG_INFINITY;
+        let text = |value: &std::ffi::CStr| Some(value.to_owned());
+        let deleted = |json: &str| deleted_history(&serde_json::from_str(json).unwrap());
+        assert_eq!(
+            deleted(r#"{"op":"history-delete-range","start_us":1500000}"#),
+            (1.5, None, None)
+        );
+        assert_eq!(
+            deleted(r#"{"op":"history-delete-range"}"#),
+            (all, None, None)
+        );
+        assert_eq!(
+            deleted(r#"{"op":"history-delete-site","host":"a.test"}"#),
+            (all, text(c"a.test"), None)
+        );
+        assert_eq!(
+            deleted(
+                r#"{"op":"history-delete","ids":[1,2],"urls":["https://a.test/","https://b.test/"]}"#
+            ),
+            (all, None, text(c"https://a.test/\nhttps://b.test/"))
+        );
+        // Without usable addresses every entry goes, never too few.
+        for unclear in [
+            r#"{"op":"history-delete","ids":[1]}"#,
+            r#"{"op":"history-delete","urls":[1]}"#,
+        ] {
+            assert_eq!(deleted(unclear), (all, None, None));
+        }
+    }
+
+    #[test]
+    fn the_filter_list_covers_site_icons() {
+        let page = c"https://example.test/";
+        let blocked = |url: &std::ffi::CStr| icon_blocked(url.as_ptr(), page.as_ptr());
+        assert!(blocked(c"https://ad.doubleclick.net/favicon.ico"));
+        assert!(!blocked(c"https://example.test/favicon.ico"));
+        assert!(!blocked(c"https://notdoubleclick.net/favicon.ico"));
+        assert!(icon_blocked(std::ptr::null(), page.as_ptr()));
+    }
 
     #[test]
     fn native_text_accepts_null_and_invalid_utf8() {

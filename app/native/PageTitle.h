@@ -74,6 +74,16 @@ static NSString *PageTitleForPDF(NSURL *url, NSString *disposition) {
     return name.length ? PageTitleShorten(name, PageTitleMaxLength) : nil;
 }
 
+// The same for a main-frame response; nil if it is not a PDF. suggestedFilename
+// is never empty, so it counts only when the server sent a name.
+static NSString *PageTitleForResponse(NSURLResponse *response) {
+    if (![response.MIMEType.lowercaseString isEqual:@"application/pdf"]) return nil;
+    NSString *header = [response isKindOfClass:NSHTTPURLResponse.class] ?
+        [(NSHTTPURLResponse *)response valueForHTTPHeaderField:@"Content-Disposition"] : nil;
+    BOOL named = [header rangeOfString:@"filename" options:NSCaseInsensitiveSearch].location != NSNotFound && header;
+    return PageTitleForPDF(response.URL, named ? response.suggestedFilename : nil);
+}
+
 // An address as a title, as Chrome's NavigationEntry::GetTitleForDisplay
 // formats it: no user name or password, no "http://" and no bare trailing slash.
 static NSString *PageTitleForAddress(NSURL *url) {

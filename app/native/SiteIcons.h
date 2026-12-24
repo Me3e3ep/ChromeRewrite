@@ -57,6 +57,7 @@ static NSNotificationName const SiteIconsDidChange = @"ChromeRewriteSiteIconsDid
 // The browser's filter list. Called on any thread.
 static bool (*siteIconBlocked)(const char *url, const char *page);
 static WKContentWorld *siteIconWorld;
+static BOOL siteIconsEnabled;  // Nothing is fetched before SiteIconsConfigure.
 
 #ifdef SITE_ICONS_TESTING
 // Only the test fixture defines this macro, so no build of the browser has these.
@@ -750,6 +751,7 @@ static NSArray<NSString *> *SiteIconCandidates(NSURL *page, NSArray *declared) {
 // the app already uses on every page: a new one costs each page process about
 // 0.4 MB. nil means WebKit's default client world.
 static void SiteIconsConfigure(NSString *directory, bool (*blocked)(const char *, const char *), WKContentWorld *world) {
+    siteIconsEnabled = YES;
     siteIconWorld = world;
     siteIconDirectory = directory.copy;
     siteIconBlocked = blocked;
@@ -772,7 +774,7 @@ static void SiteIconsRequest(NSURL *page, NSArray *declared) {
 static void SiteIconsPageFinished(WKWebView *web) {
     NSURL *page = web.URL;
     NSString *scheme = page.scheme.lowercaseString;
-    if (!page.host.length || !([scheme isEqual:@"http"] || [scheme isEqual:@"https"])) return;
+    if (!siteIconsEnabled || !page.host.length || !([scheme isEqual:@"http"] || [scheme isEqual:@"https"])) return;
     uint64_t epoch = siteIconEpoch;
     __weak WKWebView *weak = web;
     [web evaluateJavaScript:
