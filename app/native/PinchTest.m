@@ -212,6 +212,8 @@ static void checkUnload(BrowserPage *page, BrowserPage *other) {
     show(other);
     page.unsafeNavigation = NO;
     page.address = web.URL.absoluteString;
+    // canProbe also needs the network, which only the app's monitor reports.
+    networkDown = NO;
     assert(web.magnification > 1 && !canProbe(page, page.generation));
     web.magnification = 1;
     spin(0.2);

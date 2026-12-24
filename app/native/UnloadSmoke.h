@@ -629,7 +629,6 @@ static void UnloadSmoke(ShellView *shell, dispatch_block_t done) {
         @"js-link": @(UnloadClick), @"pushstate": @(UnloadClick), @"frame-scroll": @(UnloadUnrestorable),
     };
     unloadOpen(shell, names, steps, opened, ^{
-    
         command([@"new\t" stringByAppendingString:shell.wid]);
         NSString *blank = shell.selected;
         BrowserPage *read = opened[@"read"][1];
