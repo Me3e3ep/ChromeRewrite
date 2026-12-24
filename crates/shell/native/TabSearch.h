@@ -94,7 +94,7 @@
 }
 @end
 @interface SearchRow : NSButton
-@property(nonatomic,copy) NSString *tabID;
+@property(nonatomic,copy) NSString *tabID, *address;
 @property(nonatomic) BOOL highlightedRow;
 @property(nonatomic,strong) NSImageView *icon;
 @property(nonatomic,strong) NSTextField *caption, *hostLabel;
@@ -152,6 +152,7 @@
 @property(nonatomic,strong) SearchClose *close;
 -(void)closeTab:(id)sender;
 -(void)refresh;
+-(void)refreshIcons;
 -(void)show:(NSView *)anchor;
 -(void)pick:(SearchRow *)row;
 -(void)hoverRow:(SearchRow *)row;
@@ -250,7 +251,7 @@ static NSTextField *searchLabel(NSString *value, CGFloat size, NSColor *color, B
         row.bordered=NO; row.title=@""; row.target=self; row.action=@selector(pick:);
         row.tabID=tab[0]; row.accessibilityLabel=title;
         row.icon=[[NSImageView alloc] initWithFrame:NSMakeRect(12,14,20,20)];
-        row.icon.image=siteIcon(url) ?: [NSImage imageWithSystemSymbolName:@"globe" accessibilityDescription:nil];
+        row.address=tab[2]; row.icon.image=ShellSiteIcon(row.address);
         row.icon.imageScaling=NSImageScaleProportionallyUpOrDown;
         [row addSubview:row.icon];
         row.caption=searchLabel(title,13,ThemeColor(ThemePopupText),YES);
@@ -350,6 +351,9 @@ static NSTextField *searchLabel(NSString *value, CGFloat size, NSColor *color, B
 -(void)hoverRow:(SearchRow *)row {
     NSUInteger i=[self.rows indexOfObjectIdenticalTo:row];
     if (i!=NSNotFound && self.index!=(NSInteger)i) { self.index=i; [self updateSelection]; }
+}
+-(void)refreshIcons {
+    for (SearchRow *row in self.rows) row.icon.image=ShellSiteIcon(row.address);
 }
 -(void)pick:(SearchRow *)row {
     for (NSArray *tab in self.shell.tabs) if ([tab[0] isEqual:row.tabID]) {

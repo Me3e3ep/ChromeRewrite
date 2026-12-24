@@ -274,7 +274,7 @@ static void checkSizes(void) {
             @{@"title":titles[2],@"children":@[]},@{@"title":titles[3],@"url":@"https://example.org/3"}];
         show(@"1",@"https://www.example.org/research/plan",nil); blur(); [shell setNeedsLayout:YES]; [shell layoutSubtreeIfNeeded];
 
-        // Bookmarks: one gap throughout, icon room for the folder only.
+        // Bookmarks: one gap throughout, icon room for each.
         CGFloat edge=0; NSUInteger shown=0;
         for (NSUInteger i=0;i<titles.count;i++) {
             NSButton *button=nil;
@@ -286,8 +286,8 @@ static void checkSizes(void) {
             assert(edge<=size.doubleValue-137 && NSWidth(button.frame)<=150);
             BookmarkCell *cell=button.cell;
             BOOL folder=i==2;
-            assert(NSMinX([cell titleRectForBounds:button.bounds])==(folder ? 28 : 6));
-            assert((button.image!=nil)==folder && cell.lineBreakMode==NSLineBreakByTruncatingTail);
+            assert(NSMinX([cell titleRectForBounds:button.bounds])==28);
+            assert(button.image.size.width==(folder ? 24 : ShellSiteIcon(nil).size.width) && cell.lineBreakMode==NSLineBreakByTruncatingTail);
             CGFloat need=ceil(cell.attributedTitle.size.width), room=NSWidth([cell titleRectForBounds:button.bounds]);
             assert(i==1 ? need>room && [button.toolTip isEqual:titles[1]] : need<=room && !button.toolTip);
         }
