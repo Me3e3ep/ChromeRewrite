@@ -385,7 +385,7 @@ int main(void) {
                 if (!v.hidden) assert(NSContainsRect(page.bounds,v.frame));
             }
             NSArray *tiles=page.shortcutDocument.subviews;
-            assert(tiles.count>=2 && page.shortcutScroll.hidden == (NSMinY(page.searchRect)-16<120));
+            assert(tiles.count>=2 && page.shortcutScroll.hidden == (NSMinY(page.searchRect)-NewTabTilesGap<120));
             assert(!NSIsEmptyRect([tiles[0] frame]) && !NSIntersectsRect([tiles[0] frame],[tiles[1] frame]));
         }
     }

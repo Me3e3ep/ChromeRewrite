@@ -593,8 +593,14 @@ static NSString *const ShortcutsChanged=@"ShellShortcutsChanged";
 @property(nonatomic,copy) NSDictionary *removedShortcut;
 @property(nonatomic,copy) NSArray *renderedShortcuts, *undoSnapshot;
 @property(nonatomic) NSUInteger removedIndex;
+@property(nonatomic,strong) NewTabLogo *logo;
+@property(nonatomic,strong) NewTabSearchBox *searchBox;
 @end
 @implementation NewTabView
+-(BOOL)isOpaque { return YES; }
+-(BOOL)wantsUpdateLayer { return YES; }
+-(void)updateLayer { self.layer.backgroundColor=ThemeCGColor(ThemeToolbar,self); }
+-(void)viewDidChangeEffectiveAppearance { [super viewDidChangeEffectiveAppearance]; self.needsDisplay=YES; }
 -(void)viewDidMoveToSuperview {
     [super viewDidMoveToSuperview];
     self.shell=nil;
@@ -603,47 +609,38 @@ static NSString *const ShortcutsChanged=@"ShellShortcutsChanged";
     }
     [self setNeedsLayout:YES];
 }
--(CGFloat)logoTop {
-    CGFloat h=self.bounds.size.height;
-    return MIN(h-36,MAX(176,h*0.804));
-}
 -(NSRect)searchRect {
-    CGFloat w=self.bounds.size.width, width=ShellSearchBoxWidth(w);
-    return NSMakeRect((w-width)/2,MAX(4,self.logoTop-176),width,56);
-}
--(void)drawRect:(NSRect)dirty {
-    [surface() setFill]; NSRectFill(NSIntersectionRect(dirty,self.bounds));
-    CGFloat top=[self logoTop], w=self.bounds.size.width;
-    NSString *logo=@"Google";
-    NSDictionary *a=@{NSFontAttributeName:[NSFont systemFontOfSize:88 weight:NSFontWeightRegular],NSForegroundColorAttributeName:ThemeColor(ThemeTitleActive)};
-    NSSize size=[logo sizeWithAttributes:a];
-    if (top-82>NSMaxY(self.searchRect)) [logo drawAtPoint:NSMakePoint((w-size.width)/2,top-82) withAttributes:a];
-    [ThemeColor(ThemeNewTabSearch) setFill];
-    NSRect pill=self.searchRect;
-    [[NSBezierPath bezierPathWithRoundedRect:pill xRadius:28 yRadius:28] fill];
-    [ThemeColor(ThemeIcon) setStroke];
-    CGFloat x=NSMinX(pill), y=NSMinY(pill);
-    NSBezierPath *magnifier=[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(x+24,y+22,12,12)];
-    magnifier.lineWidth=2; [magnifier stroke];
-    NSBezierPath *handle=[NSBezierPath bezierPath]; [handle moveToPoint:NSMakePoint(x+35,y+23)];
-    [handle lineToPoint:NSMakePoint(x+41,y+17)]; handle.lineWidth=2; [handle stroke];
-
+    CGFloat w=NSWidth(self.bounds), h=NSHeight(self.bounds), width=ShellSearchBoxWidth(w);
+    return NSMakeRect(round((w-width)/2),h-newTabRows(h,ShortcutTileSize).boxTop-NewTabBoxHeight,width,NewTabBoxHeight);
 }
 -(void)layout {
     [super layout];
     NSRect pill=self.searchRect;
-    CGFloat w=self.bounds.size.width;
-    for (NSView *v in self.subviews) {
-        if (v.tag==5) v.hidden=![(NSTextField *)[self viewWithTag:1] stringValue].length;
-        if (v.tag==1) v.frame=NSMakeRect(NSMinX(pill)+52,NSMinY(pill)+15,MAX(1,NSWidth(pill)-96),24);
-        if (v.tag==5) v.frame=NSMakeRect(NSMaxX(pill)-38,NSMidY(pill)-12,24,24);
-        if (v.tag==3) v.frame=NSMakeRect(w-210,self.bounds.size.height-44,56,28);
-        if (v.tag==4) v.frame=NSMakeRect(w-153,self.bounds.size.height-44,54,28);
-        if (v.tag==6) v.frame=NSMakeRect(w-94,self.bounds.size.height-46,32,32);
-        if (v.tag==7) v.frame=NSMakeRect(w-56,self.bounds.size.height-48,36,36);
+    CGFloat w=NSWidth(self.bounds), h=NSHeight(self.bounds);
+    NewTabRows rows=newTabRows(h,ShortcutTileSize);
+    CGFloat logo=MIN(WordmarkWidth,MAX(1,w-48)), logoHeight=logo*WordmarkHeight/WordmarkWidth;
+    self.logo.hidden=!rows.showsLogo;
+    self.logo.frame=NSMakeRect(round((w-logo)/2),h-rows.logoTop-WordmarkHeight,logo,logoHeight);
+    self.searchBox.frame=pill;
+    // Center the capitals, not the line box, on the magnifier.
+    NSTextField *field=[self viewWithTag:1];
+    CGFloat line=ceil(field.intrinsicContentSize.height);
+    field.frame=NSMakeRect(NSMinX(pill)+48,NSMinY(pill),MAX(1,NSWidth(pill)-96),line);
+    CGFloat baseline=NSMidY(pill)-field.font.capHeight/2;
+    [field setFrameOrigin:NSMakePoint(NSMinX(pill)+48,round(2*(baseline+field.firstBaselineOffsetFromTop-line))/2)];
+    // The bar across the top, from the right: account, apps, Images, Gmail.
+    CGFloat middle=h-28, x=w-10;
+    for (NSNumber *tag in @[@7,@6,@4,@3]) {
+        NSButton *button=[self viewWithTag:tag.integerValue];
+        BOOL icon=tag.integerValue>=6;
+        CGFloat width=icon ? 40 : ceil(button.attributedTitle.size.width)+8, height=icon ? 40 : 24;
+        button.frame=NSMakeRect(x-width,middle-height/2,width,height);
+        x-=width+(tag.integerValue==7 ? 4 : tag.integerValue==6 ? 11 : 7);
     }
+    NSButton *clear=[self viewWithTag:5];
+    clear.hidden=!field.stringValue.length;
+    clear.frame=NSMakeRect(NSMaxX(pill)-44,NSMidY(pill)-18,36,36);
     [self layoutShortcuts];
-    [self setNeedsDisplay:YES];
 }
 -(void)controlTextDidChange:(NSNotification *)notification {
     NSTextField *field=notification.object;
@@ -823,9 +820,9 @@ static NSString *shortcutURL(NSString *input) {
         tile.shortcutName=name; tile.accessibilityLabel=name;
         tile.target=self; tile.action=add ? @selector(addShortcut:) : @selector(openShortcut:);
         if (!add) {
-            NSButton *menu=[NSButton buttonWithTitle:@"⋯" target:self action:@selector(shortcutMenu:)];
-            menu.tag=i; menu.bordered=NO; menu.alphaValue=0.55;
-            menu.contentTintColor=ThemeColor(ThemeIcon);
+            ShortcutMenuButton *menu=[ShortcutMenuButton buttonWithTitle:@"" target:self action:@selector(shortcutMenu:)];
+            menu.tag=i; menu.bordered=NO; menu.round=YES; menu.alphaValue=0;
+            menu.image=newTabDots(20,1,3,3.4,5); menu.imagePosition=NSImageOnly;
             menu.accessibilityLabel=[NSString stringWithFormat:@"Options for %@",name];
             menu.toolTip=@"Shortcut options"; tile.menuButton=menu; [tile addSubview:menu];
         }
@@ -852,7 +849,7 @@ static NSString *shortcutURL(NSString *input) {
 // One centred row while the tiles fit, as Chrome's single-row layout, wrapping
 // into further centred rows when they do not.
 -(void)layoutShortcuts {
-    CGFloat w=NSWidth(self.bounds), top=NSMinY(self.searchRect)-16;
+    CGFloat w=NSWidth(self.bounds), top=NSMinY(self.searchRect)-NewTabTilesGap;
     NSUInteger count=0;
     for (NSView *v in self.shortcutDocument.subviews) if ([v isKindOfClass:ShortcutTile.class]) count++;
     NSUInteger columns=MIN(MIN(10,MAX(3,(NSUInteger)floor(MAX(0,w-24)/ShortcutTileSize))),MAX(1,count));
@@ -870,7 +867,7 @@ static NSString *shortcutURL(NSString *input) {
             ShortcutTile *tile=(ShortcutTile *)v;
             NSUInteger row=i/columns, col=i%columns, inRow=MIN(columns,count-row*columns);
             tile.frame=NSMakeRect((columns-inRow)*cell/2+col*cell,row*ShortcutTileSize,cell,ShortcutTileSize);
-            tile.menuButton.frame=NSMakeRect(cell-26,4,22,22); i++;
+            tile.menuButton.frame=NSMakeRect(cell-30,4,28,28); i++;
         } else v.frame=NSMakeRect(0,rows*ShortcutTileSize,columns*cell,30);
     }
 }
@@ -880,16 +877,34 @@ static NSString *shortcutURL(NSString *input) {
 -(instancetype)initWithFrame:(NSRect)frame shortcutDefaults:(NSUserDefaults *)defaults {
     if ((self=[super initWithFrame:frame])) {
         self.shortcutDefaults=defaults;
-        NSTextField *field=[NSTextField new]; field.tag=1;
-        field.textColor=ThemeColor(ThemeOmniboxText); field.bordered=NO; field.drawsBackground=NO;
-        field.placeholderAttributedString=[[NSAttributedString alloc] initWithString:@"Search Google or type a URL" attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:16],NSForegroundColorAttributeName:ThemeColor(ThemePlaceholder)}];
-        field.usesSingleLineMode=YES; field.lineBreakMode=NSLineBreakByTruncatingTail;
+        self.wantsLayer=YES;
+        self.logo=[NewTabLogo new]; [self addSubview:self.logo];
+        self.searchBox=[[NewTabSearchBox alloc] initWithFrame:NSZeroRect]; [self addSubview:self.searchBox];
+        NewTabField *field=[NewTabField new]; field.tag=1;
+        // The caret and selection must show on a box that is white in Dark too.
+        field.appearance=[NSAppearance appearanceNamed:NSAppearanceNameAqua];
+        field.textColor=ThemeColor(ThemeNewTabText); field.bordered=NO; field.drawsBackground=NO;
+        field.focusRingType=NSFocusRingTypeNone;
         field.font=[NSFont systemFontOfSize:16];
+        field.hint=[[NSAttributedString alloc] initWithString:@"Search Google or type a URL" attributes:@{NSFontAttributeName:field.font,NSForegroundColorAttributeName:ThemeColor(ThemeNewTabHint)}];
+        field.accessibilityLabel=field.hint.string;
+        field.usesSingleLineMode=YES; field.lineBreakMode=NSLineBreakByTruncatingTail;
         field.delegate=(id<NSTextFieldDelegate>)self;
         field.target=self; field.action=@selector(submit:); [self addSubview:field];
-        NSButton *clear=[NSButton buttonWithTitle:@"×" target:self action:@selector(clearSearch:)];
-        clear.tag=5; clear.bordered=NO; clear.contentTintColor=ThemeColor(ThemeIcon);
-        clear.toolTip=@"Clear search"; clear.hidden=YES; [self addSubview:clear];
+        self.searchBox.field=field;
+        NewTabButton *clear=[NewTabButton buttonWithTitle:@"" target:self action:@selector(clearSearch:)];
+        clear.appearance=field.appearance;
+        clear.tag=5; clear.bordered=NO; clear.round=YES;
+        clear.image=[NSImage imageWithSize:NSMakeSize(20,20) flipped:NO drawingHandler:^BOOL(NSRect rect) {
+            [ThemeColor(ThemeNewTabHint) setStroke];
+            NSBezierPath *cross=[NSBezierPath bezierPath]; cross.lineWidth=1.8;
+            [cross moveToPoint:NSMakePoint(5,5)]; [cross lineToPoint:NSMakePoint(15,15)];
+            [cross moveToPoint:NSMakePoint(5,15)]; [cross lineToPoint:NSMakePoint(15,5)];
+            [cross stroke]; return YES;
+        }];
+        clear.image.cacheMode=NSImageCacheNever; clear.imagePosition=NSImageOnly;
+        clear.toolTip=@"Clear search"; clear.accessibilityLabel=clear.toolTip;
+        clear.hidden=YES; [self addSubview:clear];
         self.shortcutScroll=[[NSScrollView alloc] initWithFrame:NSZeroRect];
         self.shortcutScroll.hasVerticalScroller=YES;
         self.shortcutScroll.scrollerStyle=NSScrollerStyleOverlay;
@@ -898,34 +913,27 @@ static NSString *shortcutURL(NSString *input) {
         self.shortcutScroll.documentView=self.shortcutDocument;
         [self addSubview:self.shortcutScroll];
         for (NSString *name in @[@"Gmail",@"Images"]) {
-            NSButton *link=[NSButton buttonWithTitle:name target:self action:@selector(link:)];
+            NewTabButton *link=[NewTabButton buttonWithTitle:name target:self action:@selector(link:)];
             link.tag=[name isEqual:@"Gmail"] ? 3 : 4;
-            link.bordered=NO; link.contentTintColor=ThemeColor(ThemeTitleActive);
-            link.font=[NSFont systemFontOfSize:13]; [self addSubview:link];
+            link.bordered=NO; [link setLinkTitle:name]; [self addSubview:link];
         }
         for (NSNumber *kind in @[@6,@7]) {
             BOOL account=kind.intValue==7;
-            NSButton *button=[NSButton buttonWithTitle:@"" target:self action:account ? @selector(googleAccount:) : @selector(googleApps:)];
-            button.tag=kind.intValue; button.bordered=NO;
+            NewTabButton *button=[NewTabButton buttonWithTitle:@"" target:self action:account ? @selector(googleAccount:) : @selector(googleApps:)];
+            button.tag=kind.intValue; button.bordered=NO; button.round=YES;
             button.toolTip=account ? @"Google Account" : @"Google apps";
             button.accessibilityLabel=button.toolTip;
-            button.image=[NSImage imageWithSize:NSMakeSize(32,32) flipped:NO drawingHandler:^BOOL(NSRect rect) {
-                if (account) {
-                    [ThemeColor(ThemeTile) setFill];
-                    NSBezierPath *circle=[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(1,1,30,30)];
-                    [circle fill]; [ThemeColor(ThemeToolbarSeparator) setStroke]; circle.lineWidth=1; [circle stroke];
-                    [ThemeColor(ThemeIcon) setFill];
-                    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(12,17,8,8)] fill];
-                    NSBezierPath *body=[NSBezierPath bezierPath];
-                    [body moveToPoint:NSMakePoint(7,9)];
-                    [body curveToPoint:NSMakePoint(25,9) controlPoint1:NSMakePoint(9,19) controlPoint2:NSMakePoint(23,19)];
-                    [body curveToPoint:NSMakePoint(7,9) controlPoint1:NSMakePoint(20,4) controlPoint2:NSMakePoint(12,4)];
-                    [body fill];
-                } else {
-                    [ThemeColor(ThemeIcon) setFill];
-                    for (int x=0;x<3;x++) for (int y=0;y<3;y++)
-                        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(6+8*x,6+8*y,4,4)] fill];
-                }
+            button.image=!account ? newTabDots(24,3,3,4,6) : [NSImage imageWithSize:NSMakeSize(32,32) flipped:NO drawingHandler:^BOOL(NSRect rect) {
+                [ThemeColor(ThemeTile) setFill];
+                NSBezierPath *circle=[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(1,1,30,30)];
+                [circle fill]; [ThemeColor(ThemeToolbarSeparator) setStroke]; circle.lineWidth=1; [circle stroke];
+                [ThemeColor(ThemeNewTabIcon) setFill];
+                [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(12,17,8,8)] fill];
+                NSBezierPath *body=[NSBezierPath bezierPath];
+                [body moveToPoint:NSMakePoint(7,9)];
+                [body curveToPoint:NSMakePoint(25,9) controlPoint1:NSMakePoint(9,19) controlPoint2:NSMakePoint(23,19)];
+                [body curveToPoint:NSMakePoint(7,9) controlPoint1:NSMakePoint(20,4) controlPoint2:NSMakePoint(12,4)];
+                [body fill];
                 return YES;
             }];
             button.image.cacheMode=NSImageCacheNever;
