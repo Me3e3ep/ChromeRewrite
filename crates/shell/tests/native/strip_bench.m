@@ -1,7 +1,7 @@
 // Tab strip update cost with many tabs and groups. Synthetic titles and
 // example.org addresses only. Run with `cargo test -p shell --test native
 // native_strip_bench -- --ignored --nocapture`, or build by hand:
-// xcrun clang -fobjc-arc -fblocks -framework AppKit crates/shell/tests/native/strip_bench.m -o target/strip-bench
+// xcrun clang -fobjc-arc -fblocks -framework AppKit -framework QuartzCore crates/shell/tests/native/strip_bench.m -o target/strip-bench
 #define SHELL_EMBEDDED
 #import "../../native/Shell.m"
 #import <QuartzCore/QuartzCore.h>

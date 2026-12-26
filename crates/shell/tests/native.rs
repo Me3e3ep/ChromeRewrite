@@ -625,6 +625,7 @@ fn native_strip_bench() {
     let exe = dir.join("strip-bench");
     assert!(std::process::Command::new("xcrun")
         .args(["clang", "-fobjc-arc", "-fblocks", "-framework", "AppKit"])
+        .args(["-framework", "QuartzCore"])
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/native/strip_bench.m"
