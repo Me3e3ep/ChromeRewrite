@@ -260,7 +260,7 @@ static void expectSurfaces(Surfaces *s, BOOL dark, BOOL invalidated) {
         // Counted since the switch. displayIfNeeded repaints only views
         // that were marked, so a stale view shows up here as zero.
         [s.window displayIfNeeded];
-        for (NSString *name in @[@"ShellView",@"TabButton",@"GroupButton",@"TabThrobber",@"NewTabView",@"ErrorPage"]) {
+        for (NSString *name in @[@"ShellView",@"TabButton",@"GroupButton",@"TabThrobber",@"NewTabLogo",@"ErrorPage"]) {
             if ([draws countForObject:name]==0) { fprintf(stderr,"%s did not redraw\n",name.UTF8String); assert(0); }
         }
     }
@@ -378,7 +378,7 @@ int main(void) {
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     previewDir=NSProcessInfo.processInfo.environment[@"SHELL_PREVIEW_DIR"];
     draws=[NSCountedSet new];
-    for (Class cls in @[ShellView.class,TabButton.class,GroupButton.class,TabThrobber.class,NewTabView.class,ErrorPage.class]) countDraws(cls);
+    for (Class cls in @[ShellView.class,TabButton.class,GroupButton.class,TabThrobber.class,NewTabLogo.class,ErrorPage.class]) countDraws(cls);
     // Stands in for the user defaults; the app passes NSUserDefaults.
     NSMutableDictionary *defaults=[NSMutableDictionary dictionary];
     ShellAppearanceSetStore(defaults);
@@ -428,7 +428,7 @@ int main(void) {
         [s.window displayIfNeeded];
         [draws removeAllObjects];
         [s.window displayIfNeeded];
-        assert(![draws containsObject:@"NewTabView"] && ![draws containsObject:@"ErrorPage"] && ![draws containsObject:@"GroupButton"]);
+        assert(![draws containsObject:@"NewTabLogo"] && ![draws containsObject:@"ErrorPage"] && ![draws containsObject:@"GroupButton"]);
         [draws removeAllObjects];
         NSMenu *m=appearanceMenu();
         [m performActionForItemAtIndex:[m indexOfItemWithTag:mode]];

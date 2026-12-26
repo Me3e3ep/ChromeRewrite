@@ -63,6 +63,9 @@ static NSString *errorDetail(NSString *code, NSString *host, NSError *error) {
     ShellView *shell = (ShellView *)self.window.contentView;
     if ([shell isKindOfClass:ShellView.class]) [shell historySwipeWithEvent:e];
 }
+// A pinch must not magnify the page hidden underneath.
+- (void)magnifyWithEvent:(NSEvent *)e {}
+- (void)smartMagnifyWithEvent:(NSEvent *)e {}
 // Follows the window's appearance, like the new-tab page and Chrome's error page.
 - (void)drawRect:(NSRect)dirty {
     [ThemeColor(ThemeToolbar) setFill];

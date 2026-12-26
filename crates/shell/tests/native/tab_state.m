@@ -15,6 +15,16 @@ static BOOL reduced;
 @implementation NSWorkspace (TabStateMotion)
 -(BOOL)tabStateReducedMotion { return reduced; }
 @end
+// The arc is a few pixels long for part of every cycle, so checking it at
+// whatever moment the test gets there passes or fails with the machine's
+// load. Pixel checks draw it at a chosen time instead.
+static NSTimeInterval spun;
+@interface TabThrobber (TabStateClock)
+-(NSTimeInterval)tabStateElapsed;
+@end
+@implementation TabThrobber (TabStateClock)
+-(NSTimeInterval)tabStateElapsed { return spun; }
+@end
 static void spin(double seconds) { [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:seconds]]; }
 static NSString *tab(int id, NSString *title, NSString *state) {
     NSString *line=[NSString stringWithFormat:@"%d|%@|%@||||0",id,encode(title),encode([NSString stringWithFormat:@"https://site%d.example.test/",id])];
@@ -66,6 +76,21 @@ static void clickAt(TabButton *b, NSPoint local) {
     @autoreleasepool { [b mouseDown:mouse(NSEventTypeLeftMouseDown)]; }
 }
 
+// Whether other apps' windows cover this one is up to the desktop, so the test
+// says when the window counts as visible and announces it as AppKit does.
+@interface OcclusionWindow : NSWindow
+@property(nonatomic) BOOL covered, real;
+@end
+@implementation OcclusionWindow
+-(NSWindowOcclusionState)occlusionState {
+    return self.real ? super.occlusionState : self.covered ? 0 : NSWindowOcclusionStateVisible;
+}
+-(void)setCovered:(BOOL)covered {
+    _covered=covered;
+    [NSNotificationCenter.defaultCenter postNotificationName:NSWindowDidChangeOcclusionStateNotification object:self];
+}
+@end
+
 int main(void) {
  @autoreleasepool {
     [NSApplication sharedApplication];
@@ -85,7 +110,7 @@ int main(void) {
     }
     assert(fabs(easeFastOutSlowIn(0))<1e-6 && fabs(easeFastOutSlowIn(1)-1)<1e-6 && easeFastOutSlowIn(0.5)>0.7);
 
-    NSWindow *window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,1100,400) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
+    OcclusionWindow *window=[[OcclusionWindow alloc] initWithContentRect:NSMakeRect(0,0,1100,400) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
     window.releasedWhenClosed=NO;
     // The pixel checks below use the dark palette (Theme.h), whatever the
     // system appearance is.
@@ -172,33 +197,75 @@ int main(void) {
     assert(notes.unloaded && !notes.throbber);
     assert([notes.accessibilityLabel isEqual:@"Timer 2, unloaded to save memory"]);
     assert(problems.audible && [problems.accessibilityLabel isEqual:@"Problems, playing audio"]);
-    // Four tabs at a 440-point window width leave 69 points per tab.
-    // Check both the close threshold and the first width with room for audio.
-    TabButton *compact=[[TabButton alloc] initWithFrame:NSMakeRect(0,0,69,34)];
-    compact.audible=YES;
-    for (NSInteger width=48; width<=100; ++width) {
-        [compact setFrameSize:NSMakeSize(width,34)];
-        assert(NSIsEmptyRect(compact.closeCircle)==(width<68));
-        assert(NSIsEmptyRect(compact.audioRect)==(width<88));
-        if (width>=88) {
-            assert(NSMinX(compact.audioRect)>=NSMaxX(compact.iconRect)+4);
-            assert(NSMaxX(compact.audioRect)==NSMinX(compact.closeCircle)-4);
+    // Every width a tab can have, as Chromium's Tab::UpdateIconVisibility
+    // orders the parts. Inactive: the close button goes first, then the
+    // favicon; the speaker stays. Active: the close button stays, then the
+    // speaker, then the favicon. Parts never overlap or leave the tab.
+    TabButton *compact=[[TabButton alloc] initWithFrame:NSMakeRect(0,0,232,34)];
+    for (int kind=0;kind<4;kind++) {
+        BOOL active=kind&1, audible=kind&2;
+        compact.active=active; compact.audible=audible;
+        for (NSInteger width=StripInactiveMinimum;width<=StripTabWidth;width++) {
+            [compact setFrameSize:NSMakeSize(width,34)];
+            NSRect icon=compact.iconRect, audio=compact.audioRect, close=compact.closeCircle;
+            BOOL hasIcon=!NSIsEmptyRect(icon), hasAudio=!NSIsEmptyRect(audio), hasClose=!NSIsEmptyRect(close);
+            assert(hasClose==(active || width>=90));
+            if (!active) {
+                assert(hasAudio==audible);
+                assert(hasIcon==(!audible || width>=(width>=90 ? 88 : 68)));
+            } else {
+                assert(hasAudio==(audible && width>=68));
+                assert(hasIcon==(width>=(audible ? 88 : 68)));
+            }
+            if (hasIcon+hasAudio+hasClose==1 && !compact.parts.titleRight) {
+                NSRect only=hasIcon ? icon : hasAudio ? audio : close;
+                assert(NSMidX(only)==width/2.0);
+            } else {
+                assert(!hasIcon || NSMinX(icon)==19);
+                if (hasIcon && hasAudio) assert(NSMinX(audio)>=NSMaxX(icon)+4);
+                if (hasAudio && hasClose) assert(NSMaxX(audio)==NSMinX(close)-4);
+                if (hasClose) assert(NSMaxX(close)==width-13);
+                TabParts parts=compact.parts;
+                if (parts.titleRight) assert(parts.titleRight-parts.titleLeft>=14 && parts.titleLeft>=NSMaxX(icon));
+            }
         }
     }
     // The speaker sits 4 points left of the close button, inside the tab.
     NSRect audio=problems.audioRect;
     assert(NSWidth(audio)==16 && NSMaxX(audio)==NSMinX(problems.closeCircle)-4);
     spin(0.3);
-    // The timer runs exactly while the window is on screen.
-    assert(!!throbberTimer==!!(window.occlusionState & NSWindowOcclusionStateVisible));
-    rep=render(reading);
-    NSRect icon=reading.iconRect;
-    BOOL (^blue)(NSColor *)=^BOOL(NSColor *c) { return c.blueComponent>0.75 && c.redComponent<0.7; };
-    assert(pixels(rep,reading,icon,blue)>10);
-    // The arc moves between frames.
+    // The timer runs while the window is on screen.
+    assert(throbberTimer);
     TabThrobber *throbber=reading.throbber;
-    NSBitmapImageRep *a=render(throbber); spin(0.25); NSBitmapImageRep *b=render(throbber);
-    assert(![[a representationUsingType:NSBitmapImageFileTypePNG properties:@{}] isEqual:[b representationUsingType:NSBitmapImageFileTypePNG properties:@{}]]);
+    NSRect icon=reading.iconRect;
+    // Real time moves the arc on.
+    NSTimeInterval early=throbber.elapsed;
+    assert(early>0);
+    spin(0.05);
+    assert(throbber.elapsed>=early+0.04);
+    Method clock=class_getInstanceMethod(TabThrobber.class,@selector(elapsed));
+    Method fixed=class_getInstanceMethod(TabThrobber.class,@selector(tabStateElapsed));
+    method_exchangeImplementations(clock,fixed);
+    NSBitmapImageRep *(^frame)(NSTimeInterval)=^NSBitmapImageRep *(NSTimeInterval t) {
+        spun=t; [throbber setNeedsDisplay:YES]; return render(reading);
+    };
+    // Any pixel the arc touches, including its soft edges. On a display at 1x
+    // almost all of a 2-point stroke is soft edge.
+    BOOL (^inked)(NSColor *)=^BOOL(NSColor *c) { return c.alphaComponent>0.3 && c.blueComponent>c.redComponent+0.15; };
+    // The arc is fully drawn out at the end of the first phase and at its
+    // shortest a phase later.
+    const NSTimeInterval phase=2.0/3.0;
+    NSUInteger full=pixels(frame(phase),reading,icon,inked), least=pixels(frame(2*phase-0.001),reading,icon,inked);
+    assert(full>150 && least>0 && least<full/2);
+    // It is somewhere else, or another length, in each frame of a cycle.
+    NSMutableSet *drawn=[NSMutableSet set];
+    for (int i=0;i<8;i++) {
+        rep=frame(i*phase/4);
+        assert(pixels(rep,reading,icon,inked)>0);
+        [drawn addObject:[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}]];
+    }
+    assert(drawn.count==8);
+    frame(phase);
     // The discard ring draws outside the shrunken favicon.
     rep=render(notes);
     BOOL (^gray)(NSColor *)=^BOOL(NSColor *c) { return c.brightnessComponent>0.45 && fabs(c.redComponent-c.blueComponent)<0.1; };
@@ -207,6 +274,7 @@ int main(void) {
     rep=render(problems);
     assert(pixels(rep,problems,audio,^BOOL(NSColor *c) { return c.brightnessComponent>0.7; })>6);
     save(shell,@"tab-states.png");
+    method_exchangeImplementations(clock,fixed);
 
     [shell apply:@[@"S",@"1",@"3",tab(3,@"Lecture",@"r"),tab(1,@"Reading",@"r"),tab(2,@"Timer 2",@"r"),tab(4,@"Problems",@"r")]];
     assert(!reading.loading && !reading.throbber && !throbber.superview);
@@ -218,7 +286,7 @@ int main(void) {
     reduced=YES;
     [shell apply:@[@"S",@"1",@"3",tab(3,@"Lecture",@"r"),tab(1,@"Reading",@"l"),tab(2,@"Timer 2",@"r"),tab(4,@"Problems",@"r")]];
     assert(reading.throbber && !throbberTimer);
-    assert(pixels(render(reading),reading,reading.iconRect,blue)>10);
+    assert(pixels(render(reading),reading,reading.iconRect,inked)>150);
     reduced=NO;
 
     // Closing a tab keeps the remaining buttons.
@@ -226,14 +294,17 @@ int main(void) {
     NSArray<TabButton *> *after=tabButtons(shell);
     assert(after.count==3 && after[0]==first[2] && after[1]==first[0] && after[2]==first[3]);
 
-    // Narrow tabs hide inactive close buttons below the minimum width.
+    // Narrow tabs hide inactive close buttons below the minimum width. The
+    // selected tab stays wide enough for its own.
     NSMutableArray *many=[NSMutableArray arrayWithObjects:@"S",@"1",@"1",nil];
     for (int i=1;i<=40;i++) [many addObject:tab(i,[NSString stringWithFormat:@"Page %d",i],i==2 ? @"l" : i==3 ? @"u" : i==4 ? @"ra" : @"r")];
     [shell apply:many];
     [shell layoutSubtreeIfNeeded];
     for (TabButton *b in tabButtons(shell)) {
         assert(NSWidth(b.frame)<TabCloseMinimumWidth);
-        assert(NSIsEmptyRect(b.closeRect) && NSIsEmptyRect(b.audioRect));
+        assert(NSIsEmptyRect(b.closeRect)==!b.active);
+        assert(NSIsEmptyRect(b.audioRect)==!b.audible);
+        assert(NSWidth(b.frame)>=(b.active ? StripActiveMinimum : StripInactiveMinimum));
     }
     assert(NSEqualRects(button(shell,@"2").throbber.frame,button(shell,@"2").iconRect));
     spin(0.4);
@@ -269,19 +340,18 @@ int main(void) {
     // The throbber timer stops while no visible window shows a throbber and
     // resumes when the window returns.
     assert(button(shell,@"5").throbber);
-    [window orderFront:nil]; spin(0.3);
-    if (window.occlusionState & NSWindowOcclusionStateVisible) {
-        fprintf(stderr,"throbber timer: checked pause and resume through window visibility\n");
-        assert(throbberTimer);
-        [window orderOut:nil]; spin(0.5);
-        assert(!(window.occlusionState & NSWindowOcclusionStateVisible) && !throbberTimer);
-        [window orderFront:nil]; spin(0.5);
-        assert(throbberTimer);
-    } else {
-        // Without window server visibility no timer may run at all.
-        fprintf(stderr,"throbber timer: window not visible to the window server, checked it stays off\n");
-        assert(!throbberTimer);
-    }
+    assert(throbberTimer);
+    window.covered=YES;
+    assert(!throbberTimer);
+    window.covered=NO;
+    assert(throbberTimer);
+    // The same with the state AppKit reports for a window that is ordered out.
+    window.real=YES;
+    [window orderOut:nil]; spin(0.5);
+    assert(!(window.occlusionState & NSWindowOcclusionStateVisible) && !throbberTimer);
+    [window orderFront:nil]; spin(0.5);
+    assert(!!throbberTimer==!!(window.occlusionState & NSWindowOcclusionStateVisible));
+    window.real=NO; window.covered=NO;
 
     // Moving a tab to another window creates its button there, owned by that
     // window, and leaves the source window's other buttons in place.

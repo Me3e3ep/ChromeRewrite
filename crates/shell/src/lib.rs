@@ -77,12 +77,16 @@ pub fn render_line_with(w: &WindowSnapshot, activity: impl Fn(&TabSnapshot) -> A
     fields.join("\t")
 }
 
-/// One state letter, then `a` when the page plays audio. `l` loading, `r`
-/// ready, `f` failed, `u` unloaded. An unloaded tab has no page, so it never
-/// shows loading or audio even if stale activity says otherwise.
+/// One state letter, then flags in any order: `a` when the page plays audio,
+/// `p` when the tab is pinned. `l` loading, `r` ready, `f` failed, `u`
+/// unloaded. An unloaded tab has no page, so it never shows loading or audio
+/// even if stale activity says otherwise. Flags go here because the native
+/// parser drops a tab whose field count it does not know, while it ignores
+/// letters it does not know.
 fn tab_state(t: &TabSnapshot, a: &Activity) -> String {
+    let pin = if t.pinned { "p" } else { "" };
     let state = match t.state {
-        PageState::Unloaded => return "u".into(),
+        PageState::Unloaded => return format!("u{pin}"),
         PageState::Loading => 'l',
         _ if a.loading => 'l',
         PageState::Failed(_) => 'f',
@@ -92,7 +96,7 @@ fn tab_state(t: &TabSnapshot, a: &Activity) -> String {
     if a.playing {
         code.push('a');
     }
-    code
+    code + pin
 }
 fn unhex(s: &str) -> Option<String> {
     if !s.len().is_multiple_of(2) || !s.is_ascii() {
@@ -160,6 +164,8 @@ pub fn parse_command(line: &str) -> Option<Command> {
             GroupId(p.get(2)?.parse().ok()?),
             p.get(3)?.parse().ok()?,
         )),
+        "pin" => Some(Command::SetPinned(w()?, t()?, true)),
+        "unpin" => Some(Command::SetPinned(w()?, t()?, false)),
         "nav" => Some(Command::Navigate(t()?, unhex(p.get(3)?)?)),
         // open <opener tab> <hex url> <bg|fg|win>
         "open" => Some(Command::OpenLink(
@@ -185,6 +191,21 @@ pub enum PageControl {
     Reload,
     /// ⇧⌘R: reload without validating cached responses.
     ReloadIgnoringCache,
+}
+
+/// `go <window> <tab> <entry>`: jump to one entry of the Back/Forward list.
+/// The native side numbers entries when it lists them and refuses a number
+/// that is no longer in the tab's list or whose history was cleared.
+pub fn parse_history_jump(line: &str) -> Option<(WindowId, TabId, u64)> {
+    let fields: Vec<_> = line.trim_end().split('\t').collect();
+    let ["go", window, tab, entry] = fields.as_slice() else {
+        return None;
+    };
+    Some((
+        WindowId(window.parse().ok()?),
+        TabId(tab.parse().ok()?),
+        entry.parse().ok()?,
+    ))
 }
 
 pub fn parse_page_control(line: &str) -> Option<(WindowId, TabId, PageControl)> {

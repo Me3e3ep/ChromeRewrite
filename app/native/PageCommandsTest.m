@@ -669,6 +669,60 @@ static void checkKeys(NSWindow *w, ShellView *shell, BrowserPage *a) {
     waitUntil(@"⌘0 resets",^BOOL{ return fabs(web.pageZoom-1.0)<.001; });
     assert(shell.zoomPercent==100);
     puts("Zoom keys from page focus passed");
+
+    // A long results page, with focus in the page, in its search field and in
+    // the address bar: the keys zoom, reflow the page and type nothing.
+    NSMutableString *html=[@"<!doctype html><title>Results</title><style>body{margin:0;font:16px sans-serif}</style>"
+        "<input id=q value=trees><button id=b>b</button>" mutableCopy];
+    for (int i=0;i<200;i++) [html appendFormat:@"<h3>Synthetic result %d</h3><p>A longer line of result text that wraps as the page gets narrower, "
+        "so that a new zoom level has to change its layout and height.</p>",i];
+    a.finished=NO;
+    [web loadSimulatedRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"https://a.example/search"]] responseHTMLString:html];
+    waitUntil(@"results page",^BOOL{ return a.finished && !web.loading; });
+    id (^js)(NSString *)=^id(NSString *source) {
+        __block id value=nil; __block BOOL done=NO;
+        [web evaluateJavaScript:source completionHandler:^(id v, NSError *e){ assert(!e); value=v; done=YES; }];
+        waitUntil(source,^BOOL{ return done; });
+        return value;
+    };
+    NSString *address=@"";
+    for (NSString *focus in @[@"page",@"field",@"address bar"]) {
+        if ([focus isEqual:@"address bar"]) {
+            [w makeFirstResponder:shell.address];
+            assert(shell.address.currentEditor);
+            address=[shell.address.currentEditor.string copy];
+        } else {
+            [w makeFirstResponder:web];
+            js([focus isEqual:@"field"] ? @"q.focus()" : @"b.focus()");
+        }
+        double width=[js(@"document.documentElement.clientWidth") doubleValue], height=[js(@"document.body.scrollHeight") doubleValue];
+        for (NSNumber *level in @[@1.1,@1.25,@1.5]) {
+            key(w,24,@"=",@"=",cmd);
+            waitUntil([@"⌘= from the " stringByAppendingString:focus],^BOOL{ return fabs(web.pageZoom-level.doubleValue)<.001; });
+        }
+        waitUntil(@"zoomed layout",^BOOL{ return fabs([js(@"document.documentElement.clientWidth") doubleValue]-width/1.5)<3; });
+        assert([js(@"document.body.scrollHeight") doubleValue]>height+100 && shell.zoomPercent==150);
+        key(w,27,@"-",@"-",cmd);
+        waitUntil([@"⌘− from the " stringByAppendingString:focus],^BOOL{ return fabs(web.pageZoom-1.25)<.001; });
+        key(w,29,@"0",@"0",cmd);
+        waitUntil([@"⌘0 from the " stringByAppendingString:focus],^BOOL{ return fabs(web.pageZoom-1.0)<.001; });
+        assert([js(@"q.value") isEqual:@"trees"]);
+        if ([focus isEqual:@"address bar"]) assert([shell.address.currentEditor.string isEqual:address]);
+    }
+    // The View menu's own items, as a click sends them.
+    [w makeFirstResponder:web];
+    NSMenu *view=[NSApp.mainMenu itemWithTitle:@"View"].submenu;
+    for (NSArray *step in @[@[@"Zoom In",@1.1],@[@"Actual Size",@1.0],@[@"Zoom Out",@0.9],@[@"Actual Size",@1.0]]) {
+        [view update];
+        [view performActionForItemAtIndex:[view indexOfItemWithTitle:step[0]]];
+        waitUntil(step[0],^BOOL{ return fabs(web.pageZoom-[step[1] doubleValue])<.001; });
+    }
+    // ⌘0 returns a pinched page to its normal size as well.
+    web.magnification=2;
+    waitUntil(@"pinched",^BOOL{ return fabs(web.magnification-2)<.001; });
+    key(w,29,@"0",@"0",cmd);
+    waitUntil(@"⌘0 resets the pinch",^BOOL{ return fabs(web.magnification-1)<.001 && web.pageZoom==1; });
+    puts("Zoom keys and menu items passed on a results page from page, field and address bar focus");
 }
 
 int main(void) {

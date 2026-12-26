@@ -49,7 +49,10 @@ static void check(ShellView *s,NSView *page) {
     [s setNavigationBack:YES forward:YES loading:YES reload:YES];
     click([s viewWithTag:23],@"stop");
     [s setNavigationBack:YES forward:YES loading:NO reload:YES];
-    click([s viewWithTag:31],@"bookmark");
+    // The star shows only for a page that can be bookmarked.
+    BOOL blank=!s.committedAddress.length;
+    assert([s viewWithTag:31].hidden==blank);
+    if(!blank) click([s viewWithTag:31],@"bookmark");
     click([s viewWithTag:33],@"downloads");
     click(s.siteButton,@"info");
     click(((QAHome *)page).shortcutDocument.subviews.lastObject,@"Add shortcut");

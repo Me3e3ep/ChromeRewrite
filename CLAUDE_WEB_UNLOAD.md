@@ -2,7 +2,11 @@
 
 The main chat pushed the six approved feature branches in [5c89828](https://github.com/Me3e3ep/ChromeRewrite/commit/5c89828bb338d60f8beeda25521a0e774fa2b3b9). The seventh branch, [claude/web-unload at 22afd38](https://github.com/Me3e3ep/ChromeRewrite/commit/22afd380113ca98b9f0f81e1726b7ab870e7baa0), is held for the six issues below. File references and line numbers refer to that reviewed revision. These findings came from code review. Reproduce them with disposable local fixtures before claiming a fix.
 
-## Assignment
+## Status — shelved
+
+This is a historical review, not an active assignment. The follow-up revision `952f8c4` is also shelved. Do not resume or merge without a new request. If reauthorized, first compare the current branch with this checklist. The later review also reported cross-origin tab data loss and changes to built-in functions on every site. Preserve the protections already shipped in v0.1.5.
+
+## Workflow if reauthorized
 
 Read AGENTS.md and progress.md, then run `git fetch origin` and check your worktree. The existing owner should continue in the assigned `claude/web-unload` worktree. Preserve any newer work. Merge the latest `origin/main` into your own branch and resolve conflicts there. If you are a different session, coordinate with the owner through the user before editing. Keep one integration owner because the fixes overlap in Browser.m and Unload.h. Leave main, progress.md, the Desktop app and releases to the main chat.
 

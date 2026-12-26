@@ -50,6 +50,8 @@ pub struct TabSnapshot {
     pub url: String,
     pub title: String,
     pub group: Option<GroupId>,
+    /// Pinned tabs come first in their window and belong to no group.
+    pub pinned: bool,
     pub state: PageState,
     pub revision: Revision,
 }
@@ -99,6 +101,9 @@ pub enum Command {
     /// Open a URL from the page in `TabId` (the opener). New tabs follow
     /// Chrome's opener order and join the opener's group.
     OpenLink(TabId, String, Disposition),
+    /// Pin a tab after the last pinned one, leaving its group, or unpin it
+    /// to the first place after the pinned tabs.
+    SetPinned(WindowId, TabId, bool),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PageRequest {

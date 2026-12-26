@@ -165,6 +165,7 @@ fn interrupted_write_and_window_navigation_roundtrip() {
             url: "https://example.test".into(),
             title: "Example".into(),
             group: None,
+            pinned: false,
             state: PageState::Ready,
             revision: Revision(3),
         }],
@@ -418,6 +419,7 @@ fn clearing_navigation_preserves_other_recovery_data() {
             url: "https://example.test".into(),
             title: "Example".into(),
             group: None,
+            pinned: false,
             state: PageState::Ready,
             revision: Revision(3),
         }],
@@ -602,4 +604,46 @@ fn files_written_before_the_cap_still_load_and_evict_first() {
         .filter(|n| store.reading(&reading_url(*n)).unwrap().is_some())
         .count();
     assert_eq!(kept, MAX_READING_ENTRIES - 1);
+}
+
+#[test]
+fn pins_are_saved_and_older_sessions_still_open() {
+    use aes_gcm::{
+        aead::{Aead, KeyInit, Payload},
+        Aes256Gcm, Nonce,
+    };
+    let tmp = Temp::new();
+    // As written before tabs could be pinned.
+    let plain = serde_json::to_vec(&serde_json::json!({
+        "windows": [{
+            "id": 1, "selected": 3, "groups": [[9, "Study", "blue"]], "collapsed": [9],
+            "tabs": [
+                {"id": 2, "load": 4, "url": "https://example.test/a", "title": "A", "group": 9,
+                 "state": 3, "failure": null, "revision": 0},
+                {"id": 3, "load": 5, "url": "https://example.test/b", "title": "B", "group": null,
+                 "state": 3, "failure": null, "revision": 0},
+            ],
+        }],
+        "pages": {},
+    }))
+    .unwrap();
+    let nonce = [3u8; 12];
+    let cipher = Aes256Gcm::new_from_slice(&[7; 32]).unwrap();
+    let payload = Payload {
+        msg: &plain,
+        aad: b"CRF1",
+    };
+    let sealed = cipher.encrypt(Nonce::from_slice(&nonce), payload).unwrap();
+    fs::write(tmp.file(), [b"CRF1".as_slice(), &nonce, &sealed].concat()).unwrap();
+    let mut store = RecoveryStore::new(tmp.file(), Keys(Some(7)));
+    let mut windows = store.restore_windows().unwrap();
+    assert_eq!(windows[0].tabs.len(), 2);
+    assert!(windows[0].tabs.iter().all(|t| !t.pinned));
+    assert_eq!(windows[0].tabs[0].group, Some(contracts::GroupId(9)));
+
+    windows[0].tabs.swap(0, 1);
+    windows[0].tabs[0].pinned = true;
+    store.save_windows(&windows).unwrap();
+    let store = RecoveryStore::new(tmp.file(), Keys(Some(7)));
+    assert_eq!(store.restore_windows().unwrap(), windows);
 }

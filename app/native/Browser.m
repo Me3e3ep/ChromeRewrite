@@ -6,12 +6,15 @@
 
 #include <sys/stat.h>
 #import "SiteInfo.h"
+#import "SiteIcons.h"
+#import "HistoryList.h"
 #import "TabMove.h"
 #import "ErrorPage.h"
 #import "Library.h"
 #import "MainMenu.h"
 #import "QuitGuard.h"
 #import "TypedInput.h"
+#import "UserAgent.h"
 
 // Mirror recovery::ReadingPosition.
 typedef struct {
@@ -91,14 +94,23 @@ void user_notice(const char *message) {
 @property BOOL parkedAutoScales;
 @property(nonatomic, strong) NSNumber *passiveDocument;
 @property(nonatomic, copy) NSString *backupChat, *backupAccount, *lastBackup;
-@property BOOL saving, finished, unsafeNavigation, pendingUnsafe, committed, approved;
+@property BOOL saving, finished, unsafeNavigation, pendingUnsafe, actionUnsafe, committed, approved;
+// Closing the view drops its session storage for every origin it showed, and a
+// page can read only its own. visitedOthers is set for good once there is more
+// than the first origin.
+@property(nonatomic, copy) NSString *storageOrigin;
+@property BOOL visitedOthers;
+// The file name of a web PDF, shown while it has no title of its own.
+@property(nonatomic, copy) NSString *pdfTitle, *pendingPDFTitle;
 @property(nonatomic, strong) ErrorPage *errorPage;
 @property uint64_t probe, approvedGeneration;
 - (void)stopBackup;
 @property(nonatomic,strong) NSPopover *sitePopup;
 @property BOOL playbackSuspended;
 @property BOOL checkedPosition, playing, streaming, checkingMedia, checkingResponse;
-@property BOOL observingLoading, recheckMedia;
+@property BOOL observingLoading, recheckMedia, observingFullscreen;
+// WebKit's stand-in for a full screen view. See Fullscreen.h.
+@property(nonatomic, strong) NSView *fullscreenPlaceholder;
 @property(nonatomic, strong) NSView *view;
 @property(nonatomic, copy) NSString *address;
 // HTTPS-Upgrades (TypedInput.h): the http address a typed https upgrade
@@ -126,9 +138,13 @@ static NSMutableDictionary<NSNumber *, BrowserPage *> *pages;
 static NSMutableDictionary<NSString *, NSWindow *> *windows;
 static void checkSmoke(BrowserPage *page, NSString *title);
 static BOOL ignoredFailure(NSError *error);
+static BOOL loopbackFixture(NSString *text);
+static void forgetSite(NSString *site);
+#import "Fullscreen.h"
 #import "Transfers.h"
 #import "PageCommands.h"
 #import "Links.h"
+#import "SignInPolicy.h"
 
 @implementation BrowserPage
 - (void)popoverDidClose:(NSNotification *)note {
@@ -144,6 +160,7 @@ static BOOL ignoredFailure(NSError *error);
     [self stopBackup];
     if (![self.view isKindOfClass:WKWebView.class]) return;
     WKWebView *web = (WKWebView *)self.view;
+    FullscreenDetach(self, web);
     [self hideError];
     [web removeObserver:self forKeyPath:@"title"];
     [web removeObserver:self forKeyPath:@"URL"];
@@ -162,7 +179,9 @@ static BOOL ignoredFailure(NSError *error);
         if (web == self.view) scheduleRefresh();
         return;
     }
+    if (context == FullscreenContext) { FullscreenChanged(self, web); return; }
     if ([keyPath isEqual:@"URL"]) {
+        SignInNoticeUpdate(web);
         [self.sitePopup close];
         self.generation++;
         [self stopBackup];
@@ -211,6 +230,24 @@ static BOOL ignoredFailure(NSError *error);
 - (void)webView:(WKWebView *)web didReceiveServerRedirectForProvisionalNavigation:(WKNavigation *)navigation {
     if (navigation == self.fallbackNavigation) [self dropFallback];
 }
+- (NSString *)shownTitle {
+    WKWebView *web = (WKWebView *)self.view;
+    return web.title.length ? web.title : self.pdfTitle ?: web.URL.host ?: @"New Tab";
+}
+- (void)sawOrigin:(NSURL *)url {
+    NSString *scheme = url.scheme.lowercaseString;
+    NSNumber *port = url.port ?: [scheme isEqual:@"https"] ? @443 : [scheme isEqual:@"http"] ? @80 : @0;
+    NSString *origin = [NSString stringWithFormat:@"%@://%@:%@", scheme, url.host.lowercaseString, port];
+    if (!self.storageOrigin) self.storageOrigin = origin;
+    else if (![origin isEqual:self.storageOrigin]) self.visitedOthers = YES;
+}
+// Called once per navigation, after its first action was allowed. Redirects
+// bring further actions, such as the GET after a POST, and do not count: a
+// navigation that starts as a GET stays one.
+- (void)webView:(WKWebView *)web didStartProvisionalNavigation:(WKNavigation *)navigation {
+    self.pendingUnsafe = self.actionUnsafe;
+    self.pendingPDFTitle = nil;
+}
 - (void)webView:(WKWebView *)web didCommitNavigation:(WKNavigation *)navigation {
     [self dropFallback];
     [self forgetDowngrade];
@@ -226,17 +263,28 @@ static BOOL ignoredFailure(NSError *error);
     self.unsafeNavigation = self.pendingUnsafe;
     self.pendingUnsafe = NO;
     self.committed = YES;
+    [self sawOrigin:web.URL];
+    // A page kept by WebKit for Back sends no response, so its address decides.
+    // An empty name means the response was not a PDF.
+    NSString *name = self.pendingPDFTitle;
+    if (!name && [web.URL.pathExtension.lowercaseString isEqual:@"pdf"]) name = PageTitleForPDF(web.URL, nil);
+    self.pdfTitle = name.length ? name : nil;
+    self.pendingPDFTitle = nil;
+    HistoryListVisited(web);
     [self hideError];
     [self stopBackup];
     self.playing = self.streaming = NO;
     self.address = web.URL.absoluteString ?: self.address;
     PageCommandsDidCommit(self, web);
-    [self publish:web.URL.host ?: @"Loading…" failed:NO];
+    [self publish:self.pdfTitle ?: web.URL.host ?: @"Loading…" failed:NO];
 }
 - (void)webView:(WKWebView *)web didFinishNavigation:(WKNavigation *)navigation {
     self.finished = YES;
     self.address = web.URL.absoluteString ?: self.address;
-    [self publish:web.title.length ? web.title : (web.URL.host ?: @"New Tab") failed:NO visit:YES];
+    HistoryListVisited(web);
+    // The smoke test's made-up sites must not reach the network.
+    if (!smoke || loopbackFixture(web.URL.absoluteString)) SiteIconsPageFinished(web);
+    [self publish:self.shownTitle failed:NO visit:YES];
 }
 // Cancellation, a policy decision and a plug-in taking over are not load errors.
 static BOOL ignoredFailure(NSError *error) {
@@ -287,6 +335,7 @@ static BOOL ignoredFailure(NSError *error) {
 - (void)showError:(ErrorPage *)overlay {
     if (![self.view isKindOfClass:WKWebView.class]) return;
     WKWebView *web = (WKWebView *)self.view;
+    FullscreenLeave(self);
     [self hideError];
     [self.sitePopup close];
     [self stopBackup];
@@ -329,7 +378,7 @@ static BOOL ignoredFailure(NSError *error) {
     [self hideError];
     self.generation++;
     self.address = web.URL.absoluteString;
-    [self publish:web.title.length ? web.title : (web.URL.host ?: @"New Tab") failed:NO];
+    [self publish:self.shownTitle failed:NO];
     return YES;
 }
 - (void)fail:(NSString *)message {
@@ -340,8 +389,10 @@ static BOOL ignoredFailure(NSError *error) {
 - (void)webView:(WKWebView *)web decidePolicyForNavigationAction:(WKNavigationAction *)action
   decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
     // The document this navigation commits starts with its own safety. See didCommit.
-    if (action.targetFrame.mainFrame) self.pendingUnsafe = ![action.request.HTTPMethod isEqual:@"GET"] ||
+    if (action.targetFrame.mainFrame) self.actionUnsafe = ![action.request.HTTPMethod isEqual:@"GET"] ||
         action.request.HTTPBody || action.request.HTTPBodyStream || action.shouldPerformDownload;
+    // A frame has storage of its own. about: frames share their parent's.
+    else if (action.targetFrame && LinkWebURL(action.request.URL)) [self sawOrigin:action.request.URL];
 
     self.generation++;
     if (!action.targetFrame.mainFrame || ![action.request.HTTPMethod isEqual:@"GET"] ||
@@ -349,6 +400,7 @@ static BOOL ignoredFailure(NSError *error) {
         self.finished) self.unsafeNavigation = YES;
     if (TransferDecideAction(self, action, decide)) return;
     if (LinkDecideAction(self, action, decide)) return;
+    if (SignInAllowsAction(action)) { decide(WKNavigationActionPolicyAllow); return; }
     NSString *scheme = action.request.URL.scheme.lowercaseString;
     BOOL ok = [@[@"http", @"https", @"about"] containsObject:scheme];
     if (ok && !action.targetFrame) {
@@ -384,12 +436,19 @@ static BOOL loopbackFixture(NSString *text) {
 // Session history staged by the coordinator for the next open of a tab.
 static NSMutableDictionary<NSNumber *, NSArray *> *stagedHistory;
 // Existing WebKit views retain their live Back/Forward lists. Never serialize
-// them again after a history clear, even after a later navigation.
-void web_invalidate_history(void) {
+// them again after a history clear, even after a later navigation. The Back and
+// Forward menus stop listing what was cleared: `site` and its subdomains, the
+// newline-separated `addresses`, or everything since `since` (Unix seconds).
+void web_invalidate_history(double since, const char *site, const char *addresses) {
     [stagedHistory removeAllObjects];
     for (BrowserPage *page in pages.allValues) {
         page.historyCleared = YES;
         page.approved = NO;
+        if (![page.view isKindOfClass:WKWebView.class]) continue;
+        WKWebView *web = (WKWebView *)page.view;
+        if (site) HistoryListClearSite(web, @(site));
+        else if (addresses) HistoryListClearAddresses(web, [@(addresses) componentsSeparatedByString:@"\n"]);
+        else HistoryListClearSince(web, isfinite(since) ? [NSDate dateWithTimeIntervalSince1970:since] : nil);
     }
 }
 void web_stage_history(uint64_t tab, const char *url, const uint8_t *bytes, size_t length) {
@@ -475,6 +534,7 @@ void page_open(uint64_t tab, uint64_t load, const char *raw) {
     WKWebViewConfiguration *config = linkPending;
     if (!config) {
         config = [WKWebViewConfiguration new];
+        config.applicationNameForUserAgent = BrowserUserAgentName();
         if (smoke) config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
         [config.userContentController addUserScript:passiveScript];
         installTabMove(config.userContentController);
@@ -486,12 +546,15 @@ void page_open(uint64_t tab, uint64_t load, const char *raw) {
     // Adopted children share the opener's controller, which normally has the
     // hint already. installMediaHint skips a controller it has seen.
     installMediaHint(config.userContentController);
+    FullscreenAllow(config);
     WKWebView *web = [[BrowserWebView alloc] initWithFrame:NSMakeRect(0,0,800,600) configuration:config];
     // Two-finger swipes go Back and Forward with WebKit's sliding preview. WebKit
     // follows Swipe between pages and natural scrolling, begins only once the
     // page cannot scroll further sideways, and navigates through the same
     // back/forward list and delegate callbacks as goBack and goForward.
     web.allowsBackForwardNavigationGestures = YES;
+    // Pinch and two-finger double-tap zoom (PageCommands.h).
+    web.allowsMagnification = YES;
     web.navigationDelegate = page;
     TransferAttach(page, web);
     page.view = web;
@@ -502,6 +565,12 @@ void page_open(uint64_t tab, uint64_t load, const char *raw) {
     [web addObserver:page forKeyPath:@"loading" options:0 context:PageLoadingContext];
     page.observingLoading = YES;
     loadingObservers++;
+    FullscreenAttach(page, web);
+    // A window.open child starts with a copy of its opener's session storage.
+    if (linkPending) {
+        page.storageOrigin = linkPendingOpener.storageOrigin;
+        page.visitedOthers = linkPendingOpener.visitedOthers;
+    }
     // WebKit loads the window.open request into the view it receives.
     if (LinkAdopt(page, web)) return;
     if (restoreHistory(page, web, text)) return;
@@ -643,8 +712,10 @@ static NSData *sessionHistory(WKWebView *web) API_AVAILABLE(macos(12.0)) {
 static BOOL canProbe(BrowserPage *page, uint64_t generation) {
     if (!page || page.historyCleared || pages[@(page.load)] != page || page.generation != generation ||
         ![page.view isKindOfClass:WKWebView.class] || page.view.superview || page.errorPage ||
-        page.unsafeNavigation || !page.finished || page.saving || page.backupChat ||
-        page_activity(page.load) || LinkRelated(page)) return NO;
+        page.unsafeNavigation || page.visitedOthers || !page.finished || page.saving || page.backupChat ||
+        page_activity(page.load) || LinkRelated(page) || FullscreenProtects(page)) return NO;
+    // Reloading would lose the pinch and the sideways position.
+    if (PagePinched(page)) return NO;
     WKWebView *web = (WKWebView *)page.view;
     return [web.URL.absoluteString isEqual:page.address] && [web.URL.scheme isEqual:@"https"];
 }
@@ -748,7 +819,7 @@ void pdf_restore(uint64_t load, const ReadingPosition *pos) {
 void page_close(uint64_t load) {
     NSView *view = pages[@(load)].view;
     [pages[@(load)] detachWebView];
-    [view removeFromSuperview];
+    if (!FullscreenOwnsView(view)) [view removeFromSuperview];
     [pages removeObjectForKey:@(load)];
 }
 
@@ -772,6 +843,7 @@ void page_navigate(uint64_t tab, uint64_t from, uint64_t to, const char *raw) {
     page.generation++;
     page.finished = page.approved = NO;
     [page.sitePopup close];
+    FullscreenLeave(page);
     [page stopBackup];
     [page hideError];
     page.address = url.absoluteString;
@@ -794,10 +866,30 @@ void page_control(uint64_t load, int action) {
         if (action == 0 || action == 2) { [page retryError]; return; }
         if (action < 0 && [page backFromError]) return;
     }
+    if (action == 2) SiteIconsRetry(web.URL);
     if (action == 2) [web reloadFromOrigin];
     else if (action == 0) [web reload];
     else if (action < 0 && web.canGoBack) [web goBack];
     else if (action > 0 && web.canGoForward) [web goForward];
+}
+
+// An entry of the Back/Forward menu. Behind an error page the first Back entry
+// is the page still committed below it.
+void page_jump(uint64_t load, uint64_t entry) {
+    BrowserPage *page = pages[@(load)];
+    if (![page.view isKindOfClass:WKWebView.class]) return;
+    WKWebView *web = (WKWebView *)page.view;
+    WKBackForwardListItem *item = HistoryListFind(web, entry);
+    if (item && item == web.backForwardList.currentItem) [page backFromError];
+    else if (item) HistoryListJump(web, entry);
+}
+static NSArray<NSDictionary *> *historyEntries(BrowserPage *page, BOOL forward) {
+    if (![page.view isKindOfClass:WKWebView.class]) return @[];
+    NSMutableArray *entries = [NSMutableArray array];
+    BOOL covered = page.errorPage.beforeCommit && page.committed;
+    for (HistoryEntry *entry in HistoryListEntries((WKWebView *)page.view, forward, covered))
+        [entries addObject:@{@"identifier":@(entry.identifier), @"title":entry.title, @"address":entry.address}];
+    return entries;
 }
 
 // Observe only the selected view. Replacing this object retires all observations
@@ -832,7 +924,7 @@ static void bindNavigation(ShellView *shell, BrowserPage *page) {
     if ([view isKindOfClass:WKWebView.class] && ((NavigationObserver *)shell.navigationObserver).web==view) {
         [(NavigationObserver *)shell.navigationObserver refresh]; return;
     }
-    shell.navigationObserver=nil; shell.stopNavigation=nil;
+    shell.navigationObserver=nil; shell.stopNavigation=nil; shell.historyEntries=nil;
     if (![view isKindOfClass:WKWebView.class]) {
         [shell setNavigationBack:NO forward:NO loading:NO reload:NO]; return;
     }
@@ -846,6 +938,8 @@ static void bindNavigation(ShellView *shell, BrowserPage *page) {
     shell.stopNavigation=^{
         if (weakShell.navigationObserver==weakObserver) [weakWeb stopLoading];
     };
+    __weak BrowserPage *weakPage=page;
+    shell.historyEntries=^NSArray *(BOOL forward) { return historyEntries(weakPage,forward); };
     for (NSString *key in @[@"canGoBack",@"canGoForward",@"loading",@"URL"])
         [web addObserver:observer forKeyPath:key options:0 context:(__bridge void *)observer];
     [observer refresh];
@@ -909,6 +1003,7 @@ void present_window(const char *snapshot, uint64_t load) {
     ShellView *shell = (ShellView *)w.contentView;
     shell.bookmarkNodes = bookmarkTree ?: @[];
     shell.recentPages = recentPages ?: @[];
+    FullscreenWillPresent(shell, pages[@(load)], created);
     if (![shell.selected isEqual:parts[2]]) {
         for (BrowserPage *old in pages.allValues)
             if (old.view.superview==shell.content) [old.sitePopup close];
@@ -922,11 +1017,11 @@ void present_window(const char *snapshot, uint64_t load) {
     [shell apply:parts];
     [shell layoutSubtreeIfNeeded];
     BrowserPage *page = pages[@(load)];
-    NSView *view = page.view;
+    NSView *view = FullscreenStandIn(page);
     // Retain the search binding only for the selected view.
     if (shell.content.subviews.firstObject!=view) {
         [shell closeFind];
-        bindFind(shell,view);
+        bindFind(shell,page.view);
         // A same-page refresh must keep the in-progress swipe overlay.
         for (NSView *old in shell.content.subviews.copy)
             if (old != view) [old removeFromSuperview];
@@ -961,6 +1056,7 @@ void present_window(const char *snapshot, uint64_t load) {
 void dismiss_window(uint64_t wid) {
     NSString *key = @(wid).stringValue;
     NSWindow *w = windows[key];
+    FullscreenLeaveShell((ShellView *)w.contentView);
     w.delegate = nil;
     [windows removeObjectForKey:key];
     [w close];
@@ -1355,11 +1451,11 @@ static void checkMediaHints(BrowserPage *page, void (^next)(void)) {
 }
 
 // Every live web view has exactly one loading observer and nothing else does.
-// Every live WebKit page accepts history swipes.
+// Every live WebKit page accepts history swipes, pinches and page full screen.
 static BOOL everyWebViewSwipes(void) {
     for (BrowserPage *page in pages.allValues)
-        if ([page.view isKindOfClass:WKWebView.class] && !((WKWebView *)page.view).allowsBackForwardNavigationGestures) return NO;
-    return YES;
+        if (PageWebView(page) && !(PageWebView(page).allowsBackForwardNavigationGestures && PageWebView(page).allowsMagnification)) return NO;
+    return FullscreenEverywhere();
 }
 static BOOL checkLoadingObservers(void) {
     NSUInteger web = 0;
@@ -1715,6 +1811,13 @@ static void checkPDF(ShellView *shell, NSView *original) {
     });
 }
 
+// Every way to clear history or site data ends here. nil means every site.
+static void forgetIcons(NSString *site) {
+    if (!SiteIconsForget(site)) user_notice("Some saved site icons could not be removed. Try clearing again.");
+}
+static void forgetSite(NSString *site) { PageZoomForget(site); forgetIcons(site); }
+static NSImage *iconForShell(NSString *address) { return SiteIconForAddress(address); }
+
 @interface BrowserHost : NSObject <NSApplicationDelegate,NSWindowDelegate,NSMenuDelegate,WKNavigationDelegate,ShellMenuHost,ShellPageCommands>
 @property(nonatomic, strong) WKWebView *fixture;
 @property(nonatomic, strong) QuitGuard *quitGuard;
@@ -1745,11 +1848,13 @@ static void checkPDF(ShellView *shell, NSView *original) {
     historyMenu.delegate = self;
     LibrarySetOpener(^(NSString *url) { openFromLibrary(url); });
     LibrarySetWebsiteDataClearer(^(BOOL cookies, BOOL cache, NSDate *since, void (^done)(void)) {
+        forgetIcons(nil);
         // Tests never touch the persistent store.
         ClearSiteData(smoke ? WKWebsiteDataStore.nonPersistentDataStore : WKWebsiteDataStore.defaultDataStore,
                       siteDataTypes(cookies, cache), since, done);
     });
-    LibrarySetHistoryCleared(^(NSString *site) { PageZoomForget(site); });
+    LibrarySetHistoryCleared(^(NSString *site) { forgetSite(site); });
+    siteDataRemoved = forgetIcons;
     command(@"menus");
     // Offers to restore the windows saved at the last quit, or opens a window.
     command(smoke ? @"window" : @"launch");
@@ -1847,6 +1952,7 @@ static void checkPDF(ShellView *shell, NSView *original) {
 - (void)applicationWillTerminate:(NSNotification *)note {
     command(@"save-positions");
     command(@"session-quit-save");
+    FullscreenLeaveAll();
 }
 - (BOOL)warnBeforeQuitting {
     if (smoke) return self.smokeQuitWarning;
@@ -1904,6 +2010,7 @@ static void checkPDF(ShellView *shell, NSView *original) {
         NSMenuItem *item = [menu addItemWithTitle:title action:@selector(openRecent:) keyEquivalent:@""];
         item.target = self;
         item.representedObject = entry[@"url"];
+        item.image = ShellSiteIcon(entry[@"url"]);
         item.toolTip = entry[@"url"];
     }
 }
@@ -1953,6 +2060,7 @@ static void checkPDF(ShellView *shell, NSView *original) {
 }
 - (void)windowWillClose:(NSNotification *)note {
     ShellView *shell = (ShellView *)[note.object contentView];
+    FullscreenLeaveShell(shell);
     [windows removeObjectForKey:shell.wid];
     command([@"closewindow\t" stringByAppendingString:shell.wid]);
 }
@@ -1962,7 +2070,7 @@ static void checkPDF(ShellView *shell, NSView *original) {
 }
 @end
 
-int browser_run(ShellCommandSink sink, PageReport callback, bool (*refresh)(void), DraftAction draft, bool test, const char *rules, const char *youtube, const char *passive) {
+int browser_run(ShellCommandSink sink, PageReport callback, bool (*refresh)(void), DraftAction draft, bool test, const char *rules, const char *youtube, const char *passive, bool (*blocked)(const char *url, const char *page)) {
     @autoreleasepool {
         smoke = test;
         passiveScript = [[WKUserScript alloc] initWithSource:@(passive)
@@ -1974,6 +2082,14 @@ int browser_run(ShellCommandSink sink, PageReport callback, bool (*refresh)(void
         sendCommand = sink;
         report = callback;
         refreshTabs = refresh;
+        SiteIconsConfigure(smoke ? nil : [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/ChromeRewrite"],
+                           blocked, mediaHintWorld());
+        ShellSetSiteIconSource(iconForShell);
+        [NSNotificationCenter.defaultCenter addObserverForName:SiteIconsDidChange object:nil queue:nil
+            usingBlock:^(NSNotification *note) {
+                ShellSiteIconsChanged(note.userInfo[@"host"]);
+                LibrarySiteIconsChanged();
+            }];
         draftAction = draft;
         pages = [NSMutableDictionary dictionary];
         windows = [NSMutableDictionary dictionary];

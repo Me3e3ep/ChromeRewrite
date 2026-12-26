@@ -39,6 +39,16 @@ void ShellSetShowsBookmarksBar(BOOL show);
 // saves its frame; other windows are only placed.
 void ShellPlaceNewWindow(NSWindow *window);
 
+// Real site icons (16 points) for tabs, bookmarks, history and suggestions. The
+// source answers from memory with a page's icon, its site's, or nil, and must
+// never load anything. Without an icon the shell shows a bundled one or a globe.
+typedef NSImage *(*ShellSiteIconSource)(NSString *address);
+void ShellSetSiteIconSource(ShellSiteIconSource source);
+// Call when the icons of a host changed, or of any host if nil.
+void ShellSiteIconsChanged(NSString *host);
+// The icon to show for an address, never nil. The globe is a template image.
+NSImage *ShellSiteIcon(NSString *address);
+
 @interface ShellView : NSView <NSTextFieldDelegate>
 // Bookmark nodes are dictionaries with title, url, and optional children arrays.
 @property(nonatomic,copy) NSArray *bookmarkNodes;
@@ -61,6 +71,9 @@ void ShellPlaceNewWindow(NSWindow *window);
 @property(nonatomic,readonly) ShellSecurityLevel securityLevel;
 @property(nonatomic,strong) id navigationObserver;
 @property(nonatomic,copy) void (^stopNavigation)(void);
+// The pages the Back or Forward menu lists, nearest first. Each has identifier
+// (a number), title and address. Choosing one sends go, window, tab, identifier.
+@property(nonatomic,copy) NSArray<NSDictionary *> *(^historyEntries)(BOOL forward);
 @property(nonatomic) BOOL navigationLoading;
 -(void)setNavigationBack:(BOOL)back forward:(BOOL)forward loading:(BOOL)loading reload:(BOOL)reload;
 @property(nonatomic,copy) void (^showSiteInfo)(ShellView *shell);
@@ -81,6 +94,10 @@ void ShellPlaceNewWindow(NSWindow *window);
 -(void)forgetSearches;
 -(void)searchTabs:(id)sender;
 -(void)groupCurrentTab:(id)sender;
+@end
+
+@interface ShellView (HistoryMenu)
+-(NSMenu *)historyMenuForward:(BOOL)forward;
 @end
 
 // Two-finger history swipes for native page surfaces. See Swipe.h.

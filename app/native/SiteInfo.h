@@ -209,12 +209,16 @@ static void SiteOutlines(NSView *root, NSAppearance *appearance) {
     [alert addButtonWithTitle:@"Remove"]; [alert addButtonWithTitle:@"Cancel"];
     return [alert runModal]==NSAlertFirstButtonReturn;
 }
+// Called for each site whose records are removed, so the host can forget what
+// it keeps for the site itself.
+static void (*siteDataRemoved)(NSString *site);
 - (void)removeData:(id)sender {
     NSArray *records=self.matchedRecords;
     NSString *url=self.matchedURL, *panel=self.matchedPanel;
     if (!records.count || ![self matchesURL:url panel:panel]) return;
     if (![self confirmRemoval:records] || ![self matchesURL:url panel:panel]) return;
     WKWebsiteDataStore *store=self.web.configuration.websiteDataStore;
+    if (siteDataRemoved) for (WKWebsiteDataRecord *record in records) siteDataRemoved(record.displayName);
     __weak SiteInfo *weakSelf=self;
     [store removeDataOfTypes:WKWebsiteDataStore.allWebsiteDataTypes forDataRecords:records completionHandler:^{
         if ([weakSelf matchesURL:url panel:panel]) [weakSelf data:nil];

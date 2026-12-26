@@ -332,6 +332,8 @@ static BOOL TransferDecideResponse(BrowserPage *page, WKNavigationResponse *resp
 // response policy should replace this method and call TransferDecideResponse first.
 - (void)webView:(WKWebView *)web decidePolicyForNavigationResponse:(WKNavigationResponse *)response
   decisionHandler:(void (^)(WKNavigationResponsePolicy))decide {
+    // Kept until the document commits. See shownTitle.
+    if (response.forMainFrame) self.pendingPDFTitle = PageTitleForResponse(response.response) ?: @"";
     if (!TransferDecideResponse(self, response, decide)) decide(WKNavigationResponsePolicyAllow);
 }
 - (void)webView:(WKWebView *)web navigationAction:(WKNavigationAction *)action didBecomeDownload:(WKDownload *)download {
@@ -351,6 +353,8 @@ static BOOL TransferDecideResponse(BrowserPage *page, WKNavigationResponse *resp
         done(files.count ? files : nil);
     };
     if (smoke) { picked(transferTestFiles); return; }
+    // A sheet on WebKit's full screen window would outlive that window.
+    FullscreenLeave(self);
     NSOpenPanel *panel = [NSOpenPanel openPanel];
     panel.canChooseFiles = YES;
     panel.canChooseDirectories = parameters.allowsDirectories;
@@ -371,6 +375,7 @@ static BOOL TransferDecideResponse(BrowserPage *page, WKNavigationResponse *resp
     NSMutableDictionary *known = [TransferCenter.shared.capture objectForKey:self];
     if (known[key]) { decide([known[key] integerValue]); return; }
     if (smoke || !web.window || !origin.host.length) { decide(WKPermissionDecisionDeny); return; }
+    FullscreenLeave(self);
     NSString *device = type == WKMediaCaptureTypeCamera ? @"camera" :
         type == WKMediaCaptureTypeMicrophone ? @"microphone" : @"camera and microphone";
     NSAlert *alert = [NSAlert new];

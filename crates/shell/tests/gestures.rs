@@ -13,6 +13,7 @@ fn window(id: u64) -> WindowSnapshot {
                 title: format!("Tab {n}"),
                 url: String::new(),
                 group: None,
+                pinned: false,
                 state: PageState::Ready,
                 revision: Revision(0),
             })
@@ -159,4 +160,49 @@ fn link_openings_parse_each_disposition() {
     assert_eq!(parse_command(&format!("open\tx\t{url}\tbg")), None);
     assert_eq!(parse_command("open\t7\tzz\tbg"), None);
     assert_eq!(parse_command("open\t7"), None);
+}
+
+#[test]
+fn pins_travel_in_the_state_letters() {
+    use shell::{render_line_with, Activity};
+    let mut w = window(1);
+    w.tabs[0].pinned = true;
+    w.tabs[1].pinned = true;
+    w.tabs[1].state = PageState::Unloaded;
+    let playing = Activity {
+        playing: true,
+        ..Default::default()
+    };
+    let line = render_line_with(&w, |_| playing.clone());
+    let tabs: Vec<Vec<&str>> = line
+        .split('\t')
+        .skip(3)
+        .map(|t| t.split('|').collect())
+        .collect();
+    // The native parser drops tabs with a field count it does not know.
+    assert!(tabs.iter().all(|t| t.len() == 8));
+    assert_eq!((tabs[0][7], tabs[1][7], tabs[2][7]), ("rap", "up", "ra"));
+    let set = |pinned| Some(Command::SetPinned(WindowId(1), TabId(2), pinned));
+    assert_eq!(parse_command("pin\t1\t2"), set(true));
+    assert_eq!(parse_command("unpin\t1\t2"), set(false));
+    assert_eq!(parse_command("pin\t1"), None);
+}
+
+#[test]
+fn history_jumps_name_one_entry() {
+    use shell::{parse_history_jump, parse_page_control};
+    assert_eq!(
+        parse_history_jump("go\t4\t8\t17\n"),
+        Some((WindowId(4), TabId(8), 17))
+    );
+    for bad in [
+        "go\t4\t8",
+        "go\t4\t8\t-1",
+        "go\t4\t8\t1\t2",
+        "back\t4\t8\t1",
+    ] {
+        assert_eq!(parse_history_jump(bad), None);
+    }
+    assert_eq!(parse_page_control("go\t4\t8\t17"), None);
+    assert_eq!(parse_command("go\t4\t8\t17"), None);
 }

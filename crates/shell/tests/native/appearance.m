@@ -133,7 +133,8 @@ static void checkWindow(BOOL dark, BOOL viaWindow) {
     NSRect inShell=[ntp convertRect:search toView:nil];
     expectColor(sample(rep,shell,NSMidX(inShell),NSHeight(shell.bounds)-NSMidY(inShell)),ThemeNewTabSearch,dark,"new tab search box");
     NSTextField *ntpField=[ntp viewWithTag:1];
-    assert(ThemeIsDark(ntpField.effectiveAppearance)==dark);
+    // The box is white in Dark too, so its caret must stay dark.
+    assert(!ThemeIsDark(ntpField.effectiveAppearance));
     save(rep,@"newtab",dark);
     [ntp removeFromSuperview];
 
@@ -241,11 +242,13 @@ int main(void) {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     previewDir=NSProcessInfo.processInfo.environment[@"SHELL_PREVIEW_DIR"];
-    // Every name resolves differently per appearance.
+    // Every name resolves differently per appearance, except in the new-tab
+    // search box, which is white in both.
     NSAppearance *aqua=[NSAppearance appearanceNamed:NSAppearanceNameAqua], *darkAqua=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     for (NSInteger i=0;i<ThemeColorCount;i++) {
         ThemeColorName n=(ThemeColorName)i;
-        assert(ThemeTable[n].light!=ThemeTable[n].dark);
+        BOOL box=n==ThemeNewTabSearch || n==ThemeNewTabText || n==ThemeNewTabHint;
+        assert((ThemeTable[n].light==ThemeTable[n].dark)==box);
         // The dynamic color resolves to the table entry in each appearance.
         __block NSColor *resolved;
         [darkAqua performAsCurrentDrawingAppearance:^{ resolved=[ThemeColor(n) colorUsingColorSpace:NSColorSpace.sRGBColorSpace]; }];

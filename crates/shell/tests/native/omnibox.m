@@ -29,10 +29,10 @@ int main(void) {
     // Drain the main queue through the AppKit run loop. A missing blur
     // notification or deferred restoration must time out and fail.
     NSDate *deadline=[NSDate dateWithTimeIntervalSinceNow:2];
-    while (![s.address.stringValue isEqual:@"https://example.org"] && [deadline timeIntervalSinceNow]>0) {
+    while (![s.address.stringValue isEqual:@"example.org"] && [deadline timeIntervalSinceNow]>0) {
         CFRunLoopRunInMode(kCFRunLoopDefaultMode,0.01,true);
     }
-    assert([s.address.stringValue isEqual:@"https://example.org"]);
+    assert([s.address.stringValue isEqual:@"example.org"]);
     NSEvent *cmdL=[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:w.windowNumber context:nil characters:@"l" charactersIgnoringModifiers:@"l" isARepeat:NO keyCode:37];
     assert([s key:cmdL]);
     assert([s.address.stringValue isEqual:@"private draft"]);
