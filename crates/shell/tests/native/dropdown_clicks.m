@@ -13,6 +13,13 @@ static NSString *result;
 @end
 static void sink(const char *cmd) { result=@(cmd); }
 static void download(ShellView *s,NSView *a){result=@"downloads";}
+static void hover(DropdownRow *row) {
+    NSPoint point=[row convertPoint:NSMakePoint(40,NSMidY(row.bounds)) toView:nil];
+    NSEvent *move=[NSEvent mouseEventWithType:NSEventTypeMouseMoved location:point
+        modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+        windowNumber:row.window.windowNumber context:nil eventNumber:1 clickCount:0 pressure:0];
+    [row.dropdown mouseMoved:move];
+}
 static void draw(NSView *v,NSString *name) {
     NSString *directory=NSProcessInfo.processInfo.environment[@"SHELL_PREVIEW_DIR"];
     if(!directory.length) return;
@@ -123,7 +130,8 @@ int main(void) {
         [s apply:data]; [s layoutSubtreeIfNeeded];
         click([s viewWithTag:35],nil);
         assert(s.dropdown.rows.count==7);
-        s.dropdown.highlight=s.dropdown.rows.lastObject;
+        hover(s.dropdown.rows.lastObject);
+        assert(s.dropdown.highlight==s.dropdown.rows.lastObject);
         draw(s,[NSString stringWithFormat:@"groups%@.png",width]);
         for(int j=1;j<7;j++){
             click(s.dropdown.rows[j],nil);
@@ -155,6 +163,14 @@ int main(void) {
         // click leaves the menu open.
         click([s viewWithTag:30],nil);
         assert(!s.dropdown.rows[7].enabled && !s.dropdown.rows[5].enabled);
+        hover(s.dropdown.rows[7]);
+        assert(!s.dropdown.highlight);
+        s.dropdown.highlight=s.dropdown.rows[4];
+        NSEvent *down=[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+            modifierFlags:0 timestamp:0 windowNumber:w.windowNumber context:nil
+            characters:@"\uF701" charactersIgnoringModifiers:@"\uF701" isARepeat:NO keyCode:125];
+        assert([s.dropdown handleKey:down]);
+        assert(s.dropdown.highlight==s.dropdown.rows[8]); // skip disabled, zoom and Print
         click(s.dropdown.rows[7],nil);
         assert(s.dropdown.superview);
         // More Tools ▸ Search Tabs….
@@ -173,6 +189,20 @@ int main(void) {
     assert(NSContainsRect(s.bounds,s.dropdown.frame));
     DropdownRow *last=s.dropdown.rows.lastObject;
     assert(last.toolTip.length);
+    // Scroll one row without moving the pointer. The old highlight must
+    // change immediately, then yield to the keyboard until the mouse moves.
+    hover(s.dropdown.rows[1]);
+    assert(s.dropdown.highlight==s.dropdown.rows[1]);
+    [s.dropdown.documentView scrollPoint:NSMakePoint(0,28)];
+    assert(s.dropdown.highlight==s.dropdown.rows[2]);
+    NSEvent *up=[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+        modifierFlags:0 timestamp:0 windowNumber:w.windowNumber context:nil
+        characters:@"\uF700" charactersIgnoringModifiers:@"\uF700" isARepeat:NO keyCode:126];
+    assert([s.dropdown handleKey:up]);
+    hover(s.dropdown.rows[2]); // Same coordinates as before the key.
+    assert(s.dropdown.highlight==s.dropdown.rows[1]);
+    hover(s.dropdown.rows[3]);
+    assert(s.dropdown.highlight==s.dropdown.rows[3]);
     [last scrollRectToVisible:last.bounds];
     click(last,nil);
     click(s.dropdown.rows.lastObject,@"select\t1\t32");

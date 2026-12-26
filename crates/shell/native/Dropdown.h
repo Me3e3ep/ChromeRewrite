@@ -55,15 +55,13 @@ static NSImage *dropdownIcon(NSString *name) {
 @property(nonatomic,weak) DropdownAnchor *anchor;
 @property(nonatomic,strong) NSArray<DropdownRow *> *rows;
 @property(nonatomic,weak) DropdownRow *highlight;
+@property(nonatomic) BOOL keyboardSelection, pointerInside;
+@property(nonatomic) NSPoint pointerLocation;
 -(BOOL)handleKey:(NSEvent *)event;
 -(void)show:(NSMenu *)page;
 @end
 
 @implementation DropdownRow
--(void)mouseEntered:(NSEvent *)event { self.dropdown.highlight=self; }
--(void)mouseExited:(NSEvent *)event {
-    if (self.dropdown.highlight==self) self.dropdown.highlight=nil;
-}
 -(NSDictionary *)textStyle {
     NSColor *ink=ThemeColor(self.item.enabled ? ThemeMenuText : ThemeIconDisabled);
     return @{NSFontAttributeName:[NSFont systemFontOfSize:13],NSForegroundColorAttributeName:ink};
@@ -82,8 +80,14 @@ static NSImage *dropdownIcon(NSString *name) {
 }
 -(void)drawRect:(NSRect)dirty {
     // A row that embeds controls (the zoom row) highlights only its controls.
-    if (!self.item.view && (self.dropdown.highlight==self || self.highlighted)) {
-        [ThemeColor(ThemeMenuHover) setFill]; NSRectFillUsingOperation(self.bounds,NSCompositingOperationSourceOver);
+    if (self.enabled && !self.item.view && (self.dropdown.highlight==self || self.highlighted)) {
+        [ThemeColor(self.highlighted ? ThemeAnchorHover : ThemeMenuHover) setFill];
+        NSRectFillUsingOperation(self.bounds,NSCompositingOperationSourceOver);
+        if (self.dropdown.keyboardSelection && self.dropdown.highlight==self) {
+            [ThemeColor(ThemeFocusRing) setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(3,5,3,NSHeight(self.bounds)-10)
+                xRadius:1.5 yRadius:1.5] fill];
+        }
     }
     CGFloat center=NSMidY(self.bounds);
     NSDictionary *style=self.textStyle;
@@ -125,7 +129,43 @@ static NSImage *dropdownIcon(NSString *name) {
     self.anchor.menuOpen=self.superview!=nil;
     self.anchor.needsDisplay=YES;
 }
+// Track the viewport once. Scrolling changes the row under a stationary
+// pointer without a mouse move, and keyboard reveals must not steal focus.
+-(void)refreshHover {
+    if (!self.pointerInside || self.keyboardSelection || !self.superview) return;
+    NSView *hit=[self hitTest:[self.superview convertPoint:self.pointerLocation fromView:nil]];
+    DropdownRow *row=[hit isKindOfClass:DropdownRow.class] ? (DropdownRow *)hit : nil;
+    self.highlight=row.enabled && !row.item.view ? row : nil;
+}
+-(void)mouseMoved:(NSEvent *)event {
+    if (self.keyboardSelection && self.pointerInside && NSEqualPoints(self.pointerLocation,event.locationInWindow)) return;
+    self.pointerInside=YES;
+    self.pointerLocation=event.locationInWindow;
+    if (self.keyboardSelection) self.highlight.needsDisplay=YES;
+    self.keyboardSelection=NO;
+    [self refreshHover];
+}
+-(void)mouseEntered:(NSEvent *)event {
+    if (!self.keyboardSelection) [self mouseMoved:event];
+}
+-(void)mouseExited:(NSEvent *)event {
+    self.pointerInside=NO;
+    if (!self.keyboardSelection) self.highlight=nil;
+}
+-(void)reflectScrolledClipView:(NSClipView *)clip {
+    [super reflectScrolledClipView:clip];
+    if (clip==self.contentView) [self refreshHover];
+}
+-(void)scrollWheel:(NSEvent *)event {
+    self.keyboardSelection=NO;
+    self.highlight=nil;
+    self.pointerInside=YES;
+    self.pointerLocation=event.locationInWindow;
+    [super scrollWheel:event];
+    [self refreshHover];
+}
 -(void)setHighlight:(DropdownRow *)row {
+    if (_highlight==row) return;
     [_highlight setNeedsDisplay:YES];
     _highlight=row;
     [row setNeedsDisplay:YES];
@@ -171,7 +211,6 @@ static NSImage *dropdownIcon(NSString *name) {
         }
         if ([row.title sizeWithAttributes:@{NSFontAttributeName:[NSFont systemFontOfSize:13]}].width>width-68)
             row.toolTip=row.title;
-        [row addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseEnteredAndExited|NSTrackingActiveInKeyWindow|NSTrackingInVisibleRect owner:row userInfo:nil]];
         [doc addSubview:row]; [rows addObject:row]; y+=height;
     }
     self.rows=rows;
@@ -180,6 +219,20 @@ static NSImage *dropdownIcon(NSString *name) {
     doc.frame=NSMakeRect(0,0,width,y+11);
     self.documentView=doc;
     [doc scrollPoint:NSZeroPoint];
+    if (!previous) {
+        [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
+            options:NSTrackingMouseEnteredAndExited|NSTrackingMouseMoved|NSTrackingActiveInKeyWindow|NSTrackingInVisibleRect
+            owner:self userInfo:nil]];
+        // Animate only the initial paint. The final frame and all targets are
+        // already in place, including during the first click or key event.
+        if (!NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion && self.window.visible) {
+            self.alphaValue=0.86;
+            [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
+                context.duration=0.09;
+                self.animator.alphaValue=1;
+            } completionHandler:nil];
+        }
+    }
     // Return to the exact group, including duplicate names and scrolled lists.
     if (page==self.root && previous && previous!=page) {
         for (DropdownRow *row in rows) {
@@ -199,6 +252,7 @@ static NSImage *dropdownIcon(NSString *name) {
     [NSApp sendAction:item.action to:item.target from:item];
 }
 -(BOOL)handleKey:(NSEvent *)event {
+    self.keyboardSelection=YES;
     NSInteger count=self.rows.count;
     NSInteger index=self.highlight ? [self.rows indexOfObject:self.highlight] : -1;
     switch (event.keyCode) {
@@ -211,8 +265,14 @@ static NSImage *dropdownIcon(NSString *name) {
         case 125: case 126: case 48: {
             BOOL up=event.keyCode==126 || (event.keyCode==48 && (event.modifierFlags & NSEventModifierFlagShift));
             if (up && index<0) index=0;
-            self.highlight=self.rows[(index+count+(up ? -1 : 1))%count];
-            [self.highlight scrollRectToVisible:self.highlight.bounds];
+            for (NSInteger i=0;i<count;i++) {
+                index=(index+count+(up ? -1 : 1))%count;
+                DropdownRow *row=self.rows[index];
+                if (!row.enabled || row.item.view) continue;
+                self.highlight=row;
+                [row scrollRectToVisible:row.bounds];
+                break;
+            }
             return YES;
         }
         default: [self removeFromSuperview]; return NO;
