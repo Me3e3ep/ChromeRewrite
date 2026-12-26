@@ -66,13 +66,6 @@ static NSColor *surface(void) { return ThemeColor(ThemeToolbar); }
 // Count model tabs, including hidden members represented by one collapsed chip.
 static NSUInteger dropIndex(ShellView *shell, CGFloat x, NSString *skipTab, NSString *skipGroup);
 static void StripDragTrack(NSView *source, NSEvent *down);
-// Scroll the strip while a drag holds the pointer, in strip coordinates, at either edge.
-static void scrollDuringDrag(NSView *strip, NSPoint q) {
-    NSRect visible=strip.visibleRect;
-    if (q.y<0 || q.y>40) return;
-    if (q.x<NSMinX(visible)+12) [strip scrollPoint:NSMakePoint(NSMinX(visible)-24,0)];
-    else if (q.x>NSMaxX(visible)-12) [strip scrollPoint:NSMakePoint(NSMinX(visible)+24,0)];
-}
 #import "IconBacking.h"
 // The one place that draws a tab's icon in the strip, 16 points at `slot`.
 // The site's own icon comes first, then the bundled one, then the globe.
@@ -263,7 +256,8 @@ static BOOL reduceMotion(void) { return NSWorkspace.sharedWorkspace.accessibilit
 -(NSView *)hitTest:(NSPoint)point { return nil; }
 -(NSTimeInterval)elapsed { return NSProcessInfo.processInfo.systemUptime-self.startedAt; }
 -(BOOL)onScreen {
-    return self.window && (self.window.occlusionState & NSWindowOcclusionStateVisible) && !self.hiddenOrHasHiddenAncestor;
+    return self.window && (self.window.occlusionState & NSWindowOcclusionStateVisible) &&
+        !self.hiddenOrHasHiddenAncestor && NSIntersectsRect(self.bounds,self.visibleRect);
 }
 +(void)updateTimer {
     BOOL visible=NO;
@@ -1491,6 +1485,8 @@ static NSColor *securityDangerColor(void) {
     }
     [self.pinnedViewport updateEdges];
     [self.viewport updateEdges];
+    // A clipped spinner has no timer to wake it up when it scrolls back.
+    if (liveThrobbers.count && (note || !throbberTimer)) [TabThrobber updateTimer];
 }
 -(NSArray<NSView *> *)stripViews {
     NSArray *pinned=self.pinnedStrip.subviews;

@@ -29,7 +29,12 @@ static void drag(ShellView *shell,NSUInteger index,CGFloat x,CGFloat y,NSString 
     NSView *parent=shell.superview;
     assert([shell hitTest:[parent convertPoint:start fromView:nil]]==source);
     command=nil;
-    window.events=[@[mouse(window,NSEventTypeLeftMouseDragged,end),mouse(window,NSEventTypeLeftMouseUp,end)] mutableCopy];
+    window.events=[NSMutableArray arrayWithObject:mouse(window,NSEventTypeLeftMouseDragged,end)];
+    // Hold the pointer at the edge for roughly 60 ms.
+    for (int i=1;i<=4;i++) [window.events addObject:[NSEvent otherEventWithType:NSEventTypePeriodic
+        location:NSZeroPoint modifierFlags:0 timestamp:i*.015 windowNumber:window.windowNumber
+        context:nil subtype:0 data1:0 data2:0]];
+    [window.events addObject:mouse(window,NSEventTypeLeftMouseUp,end)];
     [source mouseDown:mouse(window,NSEventTypeLeftMouseDown,start)];
     NSLog(@"Drag %lu -> %.0f: %@ (expected %@)",(unsigned long)index,x,command,expected);
     assert(expected ? [command isEqual:expected] : !command);
