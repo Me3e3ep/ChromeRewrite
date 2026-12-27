@@ -1822,6 +1822,7 @@ static NSImage *iconForShell(NSString *address) { return SiteIconForAddress(addr
 @property(nonatomic, strong) WKWebView *fixture;
 @property(nonatomic, strong) QuitGuard *quitGuard;
 @property(nonatomic) BOOL smokeQuitWarning;
+@property(nonatomic) BOOL pendingLaunch;
 @end
 @implementation BrowserHost
 // Runs inside [app run], after browser_run sets `smoke` and before any window.
@@ -1857,7 +1858,10 @@ static NSImage *iconForShell(NSString *address) { return SiteIconForAddress(addr
     siteDataRemoved = forgetIcons;
     command(@"menus");
     // Offers to restore the windows saved at the last quit, or opens a window.
-    command(smoke ? @"window" : @"launch");
+    // With open -g, defer both the first window and the restore prompt.
+    self.pendingLaunch = !smoke && !NSApp.active &&
+        [NSProcessInfo.processInfo.arguments containsObject:@"--background"];
+    if (!self.pendingLaunch) command(smoke ? @"window" : @"launch");
     if (smoke) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45*NSEC_PER_SEC),dispatch_get_main_queue(), ^{
             fprintf(stderr,"Timed out waiting for WebKit\n"); finishSmoke(1);
@@ -1891,7 +1895,7 @@ static NSImage *iconForShell(NSString *address) { return SiteIconForAddress(addr
             pollActivity();
             command(@"idle");
         }];
-        [NSApp activateIgnoringOtherApps:YES];
+        if (!self.pendingLaunch) [NSApp activateIgnoringOtherApps:YES];
     }
 }
 - (void)bookmark:(id)sender {
@@ -1949,7 +1953,13 @@ static NSImage *iconForShell(NSString *address) { return SiteIconForAddress(addr
     }
 }
 // Saves PDF positions, then the windows, tabs and groups for the next launch.
+- (void)applicationDidBecomeActive:(NSNotification *)note {
+    if (!self.pendingLaunch) return;
+    self.pendingLaunch = NO;
+    command(@"launch");
+}
 - (void)applicationWillTerminate:(NSNotification *)note {
+    if (self.pendingLaunch) return; // Preserve the previous session if never shown.
     command(@"save-positions");
     command(@"session-quit-save");
     FullscreenLeaveAll();
@@ -2065,6 +2075,7 @@ static NSImage *iconForShell(NSString *address) { return SiteIconForAddress(addr
     command([@"closewindow\t" stringByAppendingString:shell.wid]);
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)visible {
+    if (self.pendingLaunch) return NO; // Activation handles the initial Dock click.
     if (!visible) command(@"window");
     return YES;
 }
