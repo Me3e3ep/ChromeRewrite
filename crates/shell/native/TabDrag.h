@@ -376,7 +376,7 @@ static void StripDragTrack(NSView *source, NSEvent *down) {
                 continue;
             }
             if (n.type==NSEventTypePeriodic) {
-                if (!drag) continue;
+                if (!drag || !periodic) continue;
                 NSView *strip=drag.container;
                 // AppKit's real periodic events can report a zero timestamp.
                 NSTimeInterval now=n.timestamp>0 ? n.timestamp : NSProcessInfo.processInfo.systemUptime;
@@ -398,6 +398,14 @@ static void StripDragTrack(NSView *source, NSEvent *down) {
             }
             if (n.type==NSEventTypeLeftMouseDragged) {
                 if (!drag) continue;
+                // Another tracking loop may own AppKit's periodic events.
+                // Only in that case integrate motion from pointer timestamps.
+                if (!periodic) {
+                    NSView *strip=drag.container;
+                    NSTimeInterval elapsed=MAX(0,n.timestamp-lastTick);
+                    lastTick=MAX(lastTick,n.timestamp);
+                    advanceDragScroll(strip,[strip convertPoint:last fromView:nil],elapsed,&remainder);
+                }
                 [drag moveTo:last];
                 continue;
             }

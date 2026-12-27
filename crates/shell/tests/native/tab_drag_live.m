@@ -18,6 +18,12 @@
 -(BOOL)testFullMotion { return NO; }
 @end
 
+@implementation NSEvent (UnavailablePeriodicEvents)
++(void)testUnavailablePeriodicAfterDelay:(NSTimeInterval)delay withPeriod:(NSTimeInterval)period {
+    [NSException raise:NSInternalInconsistencyException format:@"Periodic events already in use"];
+}
+@end
+
 // Feeds the tracking loop queued events; a queued block runs as a probe after
 // the loop has handled the event before it.
 @interface DragWindow : NSWindow
@@ -533,7 +539,7 @@ static void enqueueDrop(const char *raw) {
         receive(line.UTF8String);
     });
 }
-static void checkDropStaysInView(BOOL queued) {
+static void checkDropStaysInView(BOOL queued, BOOL fallback) {
     NSMutableArray *many=[NSMutableArray array];
     for (int i=1;i<=120;i++) [many addObject:@[[NSString stringWithFormat:@"%d",i],@""]];
     reset(many);
@@ -556,6 +562,9 @@ static void checkDropStaysInView(BOOL queued) {
     [steps addObject:^{ assert(NSMinX(host.strip.visibleRect)==0); }];
     // A stationary pointer continues to scroll without more mouse events.
     for (int i=1;i<=30;i++) {
+        if (fallback) [steps addObject:[NSEvent mouseEventWithType:NSEventTypeLeftMouseDragged location:at(edge,16)
+            modifierFlags:0 timestamp:i/60.0 windowNumber:window.windowNumber context:nil eventNumber:1 clickCount:1 pressure:1]];
+        // In fallback mode this belongs to the other tracking loop.
         [steps addObject:[NSEvent otherEventWithType:NSEventTypePeriodic location:NSZeroPoint
             modifierFlags:0 timestamp:i/60.0 windowNumber:window.windowNumber context:nil subtype:0 data1:0 data2:0]];
     }
@@ -641,8 +650,13 @@ int main(void) {
         checkCollapsedNeighbour();
         checkBand();
         checkChipVisibility();
-        checkDropStaysInView(NO);
-        checkDropStaysInView(YES);
+        checkDropStaysInView(NO,NO);
+        checkDropStaysInView(YES,NO);
+        Method start=class_getClassMethod(NSEvent.class,@selector(startPeriodicEventsAfterDelay:withPeriod:));
+        Method unavailable=class_getClassMethod(NSEvent.class,@selector(testUnavailablePeriodicAfterDelay:withPeriod:));
+        method_exchangeImplementations(start,unavailable);
+        checkDropStaysInView(NO,YES);
+        method_exchangeImplementations(start,unavailable);
         // Narrower tabs.
         [window setContentSize:NSMakeSize(640,340)]; [host layout];
         checkTabFollows();
