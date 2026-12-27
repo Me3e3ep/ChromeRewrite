@@ -309,6 +309,18 @@ int main(void) {
     assert(NSEqualRects(button(shell,@"2").throbber.frame,button(shell,@"2").iconRect));
     spin(0.4);
     save(shell,@"tab-states-narrow.png");
+    for (int i=41;i<=120;i++) [many addObject:tab(i,@"Extra",@"r")];
+    [shell apply:many];
+    [shell layoutSubtreeIfNeeded];
+    assert(shell.viewport.overflows);
+    // Occlusion alone cannot tell that the sole spinner is outside the strip.
+    assert(throbberTimer);
+    [shell.viewport scrollTo:shell.viewport.length animated:NO];
+    spin(0.1);
+    assert(!button(shell,@"2").throbber.onScreen && !throbberTimer);
+    [shell.viewport scrollTo:0 animated:NO];
+    spin(0.1);
+    assert(button(shell,@"2").throbber.onScreen && throbberTimer);
 
     // Group chips keep their button through collapse and expand.
     NSString *(^member)(int,NSString *,NSString *)=^NSString *(int id, NSString *collapsed, NSString *state) {

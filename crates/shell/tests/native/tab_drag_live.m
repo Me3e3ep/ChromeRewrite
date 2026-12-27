@@ -18,6 +18,12 @@
 -(BOOL)testFullMotion { return NO; }
 @end
 
+@implementation NSEvent (UnavailablePeriodicEvents)
++(void)testUnavailablePeriodicAfterDelay:(NSTimeInterval)delay withPeriod:(NSTimeInterval)period {
+    [NSException raise:NSInternalInconsistencyException format:@"Periodic events already in use"];
+}
+@end
+
 // Feeds the tracking loop queued events; a queued block runs as a probe after
 // the loop has handled the event before it.
 @interface DragWindow : NSWindow
@@ -533,16 +539,39 @@ static void enqueueDrop(const char *raw) {
         receive(line.UTF8String);
     });
 }
-static void checkDropStaysInView(BOOL queued) {
+static void checkDropStaysInView(BOOL queued, BOOL fallback) {
     NSMutableArray *many=[NSMutableArray array];
     for (int i=1;i<=120;i++) [many addObject:@[[NSString stringWithFormat:@"%d",i],@""]];
     reset(many);
     selectedTab=@"3"; [host apply:snapshot()];
     [host.strip scrollPoint:NSZeroPoint];
+    // Bound a stalled tick and let a left-edge hold reverse direction.
+    CGFloat remainder=0;
+    assert(advanceDragScroll(host.strip,NSMakePoint(NSMaxX(host.strip.visibleRect),16),1,&remainder));
+    assert(near(NSMinX(host.strip.visibleRect),20));
+    assert(!advanceDragScroll(host.strip,NSMakePoint(NSMidX(host.strip.visibleRect),16),1,&remainder));
+    assert(!advanceDragScroll(host.strip,NSMakePoint(NSMinX(host.strip.visibleRect),50),1,&remainder));
+    assert(advanceDragScroll(host.strip,NSMakePoint(NSMinX(host.strip.visibleRect),16),1,&remainder));
+    assert(near(NSMinX(host.strip.visibleRect),0));
     TabButton *t2=tab(@"2");
+    CGFloat grab=NSWidth(t2.frame)/2;
     CGFloat edge=NSMaxX(host.strip.visibleRect)-4;
     NSMutableArray *steps=[@[moved(NSMidX(t2.frame)+20)] mutableCopy];
+    // A burst of input with no elapsed time must not fling the strip.
     for (int i=0;i<40;i++) [steps addObject:moved(edge)];
+    [steps addObject:^{ assert(NSMinX(host.strip.visibleRect)==0); }];
+    // A stationary pointer continues to scroll without more mouse events.
+    for (int i=1;i<=30;i++) {
+        if (fallback) [steps addObject:[NSEvent mouseEventWithType:NSEventTypeLeftMouseDragged location:at(edge,16)
+            modifierFlags:0 timestamp:i/60.0 windowNumber:window.windowNumber context:nil eventNumber:1 clickCount:1 pressure:1]];
+        // In fallback mode this belongs to the other tracking loop.
+        [steps addObject:[NSEvent otherEventWithType:NSEventTypePeriodic location:NSZeroPoint
+            modifierFlags:0 timestamp:i/60.0 windowNumber:window.windowNumber context:nil subtype:0 data1:0 data2:0]];
+    }
+    [steps addObject:^{
+        assert(fabs(NSMinX(host.strip.visibleRect)-208)<2);
+        assert(near(NSMinX(t2.frame)+grab-NSMinX(host.strip.visibleRect),edge));
+    }];
     [steps addObject:up(edge)];
     if (queued) ShellSetQueuedCommandSink(enqueueDrop);
     press(t2,NSMidX(t2.frame),steps);
@@ -621,8 +650,13 @@ int main(void) {
         checkCollapsedNeighbour();
         checkBand();
         checkChipVisibility();
-        checkDropStaysInView(NO);
-        checkDropStaysInView(YES);
+        checkDropStaysInView(NO,NO);
+        checkDropStaysInView(YES,NO);
+        Method start=class_getClassMethod(NSEvent.class,@selector(startPeriodicEventsAfterDelay:withPeriod:));
+        Method unavailable=class_getClassMethod(NSEvent.class,@selector(testUnavailablePeriodicAfterDelay:withPeriod:));
+        method_exchangeImplementations(start,unavailable);
+        checkDropStaysInView(NO,YES);
+        method_exchangeImplementations(start,unavailable);
         // Narrower tabs.
         [window setContentSize:NSMakeSize(640,340)]; [host layout];
         checkTabFollows();

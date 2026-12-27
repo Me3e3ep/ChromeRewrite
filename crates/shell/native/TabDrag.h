@@ -20,7 +20,30 @@
 // then the session lays the live order over it again.
 
 static const CGFloat StripDragThreshold=10, StripDragMagnetism=15;
-static const NSTimeInterval StripSlideDuration=0.16, StripScrollInterval=0.05;
+static const NSTimeInterval StripSlideDuration=0.16;
+
+// Integrate edge motion only on tracking ticks. Pointer events can arrive
+// hundreds of times per second, or stop entirely while the pointer rests.
+// Ramp speed toward the edge and discard stalled time instead of jumping.
+static BOOL advanceDragScroll(NSView *strip, NSPoint point, NSTimeInterval elapsed, CGFloat *remainder) {
+    StripViewport *viewport=(StripViewport *)strip.superview;
+    NSRect visible=viewport.bounds;
+    CGFloat band=MIN(24,NSWidth(visible)/2);
+    if (!viewport.overflows || band<=0 || point.y<0 || point.y>NSHeight(visible)) {
+        *remainder=0;
+        return NO;
+    }
+    CGFloat left=point.x-NSMinX(visible), right=NSMaxX(visible)-point.x;
+    CGFloat depth=MAX(0,MIN(1,1-MIN(left,right)/band));
+    CGFloat speed=(left<right ? -1 : 1)*600*depth*depth;
+    if (!speed || speed*(*remainder)<0) *remainder=0;
+    CGFloat distance=*remainder + speed*MAX(0,MIN(elapsed,1.0/30));
+    CGFloat step=trunc(distance);
+    *remainder=distance-step;
+    if (!step) return NO;
+    [viewport scrollTo:NSMinX(visible)+step animated:NO];
+    return NSMinX(viewport.bounds)!=NSMinX(visible);
+}
 
 @interface StripDragUnit : NSObject
 @property(nonatomic,copy) NSArray<NSView *> *views;
@@ -59,6 +82,8 @@ static const NSTimeInterval StripSlideDuration=0.16, StripScrollInterval=0.05;
 @property(nonatomic,copy) NSArray<StripDragUnit *> *units;
 @property(nonatomic) CGFloat blockWidth, grab, pointer;
 @property(nonatomic) NSUInteger originalSlot;
+@property(nonatomic) CGFloat gapOrigin;
+@property(nonatomic) BOOL hasGap;
 @property(nonatomic,strong) NSMapTable<NSView *, NSArray *> *slides;
 @end
 
@@ -121,7 +146,7 @@ static NSUInteger modelMembers(ShellView *shell, NSString *gid) {
     CGFloat width=0;
     for (NSView *v in block) { [offsets addObject:@(width)]; width+=NSWidth(v.frame); }
     self.block=block; self.offsets=offsets; self.units=units;
-    self.blockWidth=width; self.originalSlot=slot;
+    self.blockWidth=width; self.originalSlot=slot; self.hasGap=NO;
     self.grab=MIN(MAX(0,self.grab),width);
     if (self.tid) {
         self.originalGroup=@"";
@@ -140,6 +165,7 @@ static NSUInteger modelMembers(ShellView *shell, NSString *gid) {
     [self.slides setObject:@[[NSValue valueWithRect:view.frame],[NSValue valueWithRect:target],@(NSProcessInfo.processInfo.systemUptime)] forKey:view];
 }
 -(void)tick {
+    if (!self.slides.count) return;
     NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
     BOOL movedChip=NO;
     for (NSView *view in [[self.slides keyEnumerator] allObjects]) {
@@ -188,14 +214,21 @@ static NSUInteger modelMembers(ShellView *shell, NSString *gid) {
         CGFloat a=0;
         for (StripDragUnit *u in self.units) { if (left>a+u.width/2) slot++; else break; a+=u.width; }
     }
-    CGFloat x=0, gap=0;
-    for (NSUInteger i=0;i<=self.units.count;i++) {
-        if (i==slot) { gap=x; x+=self.blockWidth; }
-        if (i==self.units.count) break;
-        for (NSView *v in self.units[i].views) {
-            [self slide:v to:NSMakeRect(x,NSMinY(v.frame),NSWidth(v.frame),NSHeight(v.frame)) animated:animated];
-            x+=NSWidth(v.frame);
+    // Within one slot, only the dragged block moves. Neighboring tabs
+    // already have their slide targets until a slot change or model rebuild.
+    CGFloat gap=self.gapOrigin;
+    if (!self.hasGap || slot!=self.slot) {
+        CGFloat x=0;
+        for (NSUInteger i=0;i<=self.units.count;i++) {
+            if (i==slot) { gap=x; x+=self.blockWidth; }
+            if (i==self.units.count) break;
+            for (NSView *v in self.units[i].views) {
+                [self slide:v to:NSMakeRect(x,NSMinY(v.frame),NSWidth(v.frame),NSHeight(v.frame)) animated:animated];
+                x+=NSWidth(v.frame);
+            }
         }
+        self.gapOrigin=gap;
+        self.hasGap=YES;
     }
     if (!self.attached) left=gap;
     for (NSUInteger i=0;i<self.block.count;i++) {
@@ -319,7 +352,8 @@ static void StripDragTrack(NSView *source, NSEvent *down) {
     NSPoint start=down.locationInWindow, last=start;
     __block StripDrag *drag=nil;
     BOOL periodic=NO;
-    NSTimeInterval scrolled=0;
+    NSTimeInterval lastTick=0;
+    CGFloat remainder=0;
     void (^begin)(void)=^{
         drag=[[StripDrag alloc] initWithShell:shell tab:chip ? nil : ((TabButton *)source).tid group:chip ? ((GroupButton *)source).gid : nil];
         if (![drag capture]) { drag=nil; return; }
@@ -342,20 +376,21 @@ static void StripDragTrack(NSView *source, NSEvent *down) {
                 continue;
             }
             if (n.type==NSEventTypePeriodic) {
-                if (!drag) continue;
-                NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
-                if (now-scrolled>=StripScrollInterval) {
-                    NSView *strip=drag.container;
-                    NSRect visible=strip.visibleRect;
-                    scrollDuringDrag(strip,[strip convertPoint:last fromView:nil]);
-                    if (!NSEqualRects(visible,strip.visibleRect)) { scrolled=now; [drag moveTo:last]; }
-                }
-                [drag tick];
+                if (!drag || !periodic) continue;
+                NSView *strip=drag.container;
+                // AppKit's real periodic events can report a zero timestamp.
+                NSTimeInterval now=n.timestamp>0 ? n.timestamp : NSProcessInfo.processInfo.systemUptime;
+                NSTimeInterval elapsed=now-lastTick;
+                lastTick=now;
+                if (advanceDragScroll(strip,[strip convertPoint:last fromView:nil],elapsed,&remainder))
+                    [drag moveTo:last];
+                else [drag tick];
                 continue;
             }
             last=n.locationInWindow;
             if (!drag && !onClose && hypot(last.x-start.x,last.y-start.y)>StripDragThreshold) {
                 begin();
+                lastTick=n.timestamp;
                 if (drag && !periodic) {
                     @try { [NSEvent startPeriodicEventsAfterDelay:0 withPeriod:1.0/60]; periodic=YES; }
                     @catch (NSException *e) {}
@@ -363,10 +398,14 @@ static void StripDragTrack(NSView *source, NSEvent *down) {
             }
             if (n.type==NSEventTypeLeftMouseDragged) {
                 if (!drag) continue;
-                NSView *strip=drag.container;
-                NSRect visible=strip.visibleRect;
-                scrollDuringDrag(strip,[strip convertPoint:last fromView:nil]);
-                if (!NSEqualRects(visible,strip.visibleRect)) scrolled=NSProcessInfo.processInfo.systemUptime;
+                // Another tracking loop may own AppKit's periodic events.
+                // Only in that case integrate motion from pointer timestamps.
+                if (!periodic) {
+                    NSView *strip=drag.container;
+                    NSTimeInterval elapsed=MAX(0,n.timestamp-lastTick);
+                    lastTick=MAX(lastTick,n.timestamp);
+                    advanceDragScroll(strip,[strip convertPoint:last fromView:nil],elapsed,&remainder);
+                }
                 [drag moveTo:last];
                 continue;
             }
