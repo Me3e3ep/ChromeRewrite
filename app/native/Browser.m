@@ -1111,8 +1111,12 @@ static ShellView *frontShell(void) {
     return nil;
 }
 
+// A Dock reopen can arrive before the queued restore prompt appears.
+static BOOL restorePromptPending;
+
 // The previous quit saved these windows. Ask after the Rust call returns.
 void offer_restore(uint32_t windowCount, uint32_t tabCount) {
+    restorePromptPending = YES;
     dispatch_async(dispatch_get_main_queue(), ^{
         NSAlert *alert = [NSAlert new];
         alert.messageText = @"Restore your windows from last time?";
@@ -1134,6 +1138,7 @@ void offer_restore(uint32_t windowCount, uint32_t tabCount) {
             if (answer == NSAlertSecondButtonReturn) command(@"session-forget-last");
             command(@"window");
         }
+        restorePromptPending = NO;
     });
 }
 
@@ -2075,7 +2080,7 @@ static NSImage *iconForShell(NSString *address) { return SiteIconForAddress(addr
     command([@"closewindow\t" stringByAppendingString:shell.wid]);
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)visible {
-    if (self.pendingLaunch) return NO; // Activation handles the initial Dock click.
+    if (self.pendingLaunch || restorePromptPending) return NO;
     if (!visible) command(@"window");
     return YES;
 }
